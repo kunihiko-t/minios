@@ -13,13 +13,15 @@ const SBI_SYSTEM_RESET: usize = 0;
 #[cfg(any(
     feature = "qemu-test-smp-boot",
     feature = "qemu-test-smp-timer",
-    feature = "qemu-test-smp-ipi"
+    feature = "qemu-test-smp-ipi",
+    feature = "qemu-test-smp-irq"
 ))]
 const SBI_EXT_HSM: usize = 0x0048_534d;
 #[cfg(any(
     feature = "qemu-test-smp-boot",
     feature = "qemu-test-smp-timer",
-    feature = "qemu-test-smp-ipi"
+    feature = "qemu-test-smp-ipi",
+    feature = "qemu-test-smp-irq"
 ))]
 const SBI_HSM_HART_START: usize = 0;
 // SBI仕様がIPI拡張に割り当てた拡張ID ("sPI") と`send_ipi`の関数IDである。
@@ -52,7 +54,8 @@ pub fn set_timer(deadline: u64) -> Result<usize, SbiError> {
 #[cfg(any(
     feature = "qemu-test-smp-boot",
     feature = "qemu-test-smp-timer",
-    feature = "qemu-test-smp-ipi"
+    feature = "qemu-test-smp-ipi",
+    feature = "qemu-test-smp-irq"
 ))]
 pub fn hart_start(hart_id: usize, start_addr: usize, opaque: usize) -> Result<usize, SbiError> {
     sbi_call(hart_id, start_addr, opaque, SBI_HSM_HART_START, SBI_EXT_HSM).into_result()

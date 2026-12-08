@@ -177,18 +177,27 @@ impl KernelMapPlan {
     }
 
     /// PLICのMMIO窓 (4 KiB整列のベース) をS-mode R+Wで追加する。
-    /// `MachineSpec::plic_base`を渡し、device slotsとは別の末尾slotへ置く。
+    /// `MachineSpec::plic_base`と、boot hartのS-mode context番号
+    /// (`MachineSpec::plic_s_context`) を渡し、device slotsとは別の末尾slotへ置く。
     /// PLICのregisterは散在しており、優先度 (先頭4 KiB) とenable bitmap
-    /// (0x2000付近)、context 1のthreshold/claim block (0x20_1000付近) までを
-    /// 連続した窓としてmapする。既存mappingとの重複は拒否する。
-    pub fn with_plic_page(mut self, base: usize) -> Result<Self, KernelMapError> {
-        /// driverが触れるPLIC registerを全て含む窓の長さ。
-        /// context 1のclaim block末尾 (base + 0x20_2000) までを含める。
-        const PLIC_WINDOW_LEN: usize = 0x20_2000;
+    /// (0x2000から、contextごとに0x80 byte)、`context`のthreshold/claim block
+    /// (0x20_0000 + context×0x1000) までを連続した窓としてmapする。QEMU `virt`の
+    /// hart 1でbootするとcontextは3になり、窓はhart 0のときより2 block長い。
+    /// 既存mappingとの重複と、窓がaddress空間を越える`context`は拒否する。
+    pub fn with_plic_page(mut self, base: usize, context: usize) -> Result<Self, KernelMapError> {
+        /// threshold/claim blockが始まるoffsetと、contextごとのblock長。
+        const CONTEXT_BLOCKS: usize = 0x20_0000;
+        const CONTEXT_BLOCK_LEN: usize = 0x1000;
         if base == 0 || !base.is_multiple_of(PAGE_SIZE) {
             return Err(KernelMapError::InvalidDeviceRange);
         }
-        let range = base..base + PLIC_WINDOW_LEN;
+        let end = context
+            .checked_add(1)
+            .and_then(|blocks| blocks.checked_mul(CONTEXT_BLOCK_LEN))
+            .and_then(|len| len.checked_add(CONTEXT_BLOCKS))
+            .and_then(|len| base.checked_add(len))
+            .ok_or(KernelMapError::InvalidDeviceRange)?;
+        let range = base..end;
         let overlaps = self.ranges.iter().any(|existing| {
             existing.addresses.start < range.end && range.start < existing.addresses.end
         });
@@ -392,6 +401,37 @@ mod tests {
         // slot超過
         assert_eq!(
             plan.with_device_pages(&[0x1000_1000; 9]),
+            Err(KernelMapError::InvalidDeviceRange)
+        );
+    }
+
+    // Catches mapping only up to hart 0's claim block: a kernel booted on
+    // hart 1 of QEMU `virt` claims through context 3 at base + 0x20_3004,
+    // which must lie inside the window while the following block stays
+    // unmapped. Unaligned bases and windows past the address space fail.
+    #[test]
+    fn kernel_plan_maps_the_plic_up_to_the_boot_context() {
+        let sections = fixture_sections();
+        let plan = KernelMapPlan::new(&sections, 0x8021_5000, 0x8780_0000, 0x1000_0000).unwrap();
+        let rw = Some(PageFlags::supervisor_rw());
+
+        let hart0 = plan.clone().with_plic_page(0x0c00_0000, 1).unwrap();
+        assert_eq!(hart0.flags_at(0x0c20_1004), rw);
+        assert_eq!(hart0.flags_at(0x0c20_2000), None);
+
+        let hart1 = plan.clone().with_plic_page(0x0c00_0000, 3).unwrap();
+        assert_eq!(hart1.flags_at(0x0c00_002c), rw);
+        assert_eq!(hart1.flags_at(0x0c00_2180), rw);
+        assert_eq!(hart1.flags_at(0x0c20_3004), rw);
+        assert_eq!(hart1.flags_at(0x0c20_4000), None);
+        assert!(hart1.mappings().all(|mapping| !mapping.flags().user()));
+
+        assert_eq!(
+            plan.clone().with_plic_page(0x0c00_0000, usize::MAX),
+            Err(KernelMapError::InvalidDeviceRange)
+        );
+        assert_eq!(
+            plan.with_plic_page(0x0c00_0800, 1),
             Err(KernelMapError::InvalidDeviceRange)
         );
     }

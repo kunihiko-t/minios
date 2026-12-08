@@ -18,7 +18,9 @@ static mut MACHINE: MachineSpec = MachineSpec {
     virtio_mmio_irq: [0; minios_kernel::fdt::VIRTIO_MMIO_MAX],
     virtio_mmio_count: 0,
     plic_base: 0x0c00_0000,
+    plic_s_contexts: [None; minios_kernel::fdt::PLIC_HARTS_MAX],
     rtc_base: 0,
+    rtc_irq: 0,
 };
 
 /// `kernel_main`が一度だけ呼ぶ。OpenSBIの`a1`が指すDTBを解析し、

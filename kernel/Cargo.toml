@@ -33,6 +33,9 @@ qemu-test-smp-timer = []
 # `-smp 2`環境でboot hartがSBI IPI経由のsoftware割り込みをsecondary
 # hartへ届けられることを確かめる。
 qemu-test-smp-ipi = []
+# `-smp 2`環境でsecondary hartが、FDTから引いた自分のS-mode contextで
+# PLIC割り込みを受けられることを確かめる。
+qemu-test-smp-irq = []
 qemu-test-fdt = []
 qemu-test-heap = []
 qemu-test-virtio = []
