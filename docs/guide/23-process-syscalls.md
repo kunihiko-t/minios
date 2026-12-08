@@ -107,6 +107,8 @@ trap窓の内側で`Vec::remove`すれば要素がずれて、dispatch中のproc
 `Killed`は`is_runnable`を満たさないためpick対象外であり、stdin・pid・pipe・timer待ちのprocessでも回収できます。
 `cargo xtask test proc-kill`は、stdin待ちで止まった二つのvictimへのkill、waitpidでのcode75の回収と`ECHILD`、errno契約（self`EINVAL`・不在`ECHILD`・再kill`Ok`）をQEMUで確認します。
 killerはkillの前に`procinfo`でprocess tableを読み、waiterが`waitpid`、victim二つがstdin待ち、自分が実行中としてpid順に並ぶことも確かめます。
+waiterが`waitpid`を呼ぶ前や、victimが`r1`を書いてからstdin待ちへ入る前にtimerでpreemptされると、killerが先に走ってもその相手はrunnableのまま残ります。
+そのためkillerは、全員が待ちへ入るまで`yield`で順番を譲ってから表を確かめます（上限64回）。
 
 ### exec
 
