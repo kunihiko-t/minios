@@ -87,16 +87,13 @@ pub fn realtime_millis_at(origin_nanos: u64, origin_time: u64, now: u64, timebas
     u64::try_from(nanos / 1_000_000).unwrap_or(u64::MAX)
 }
 
-/// 現在processをdispatchした時刻（`time` CSR）。run loopが`__run_user`の
-/// 直前に`start_quantum`で書き、U-mode中のtimer割り込みが`quantum_expired`で
-/// 読む。同時にdispatchされるprocessは1つだけである。
-#[cfg(target_arch = "riscv64")]
-static QUANTUM_START: AtomicU64 = AtomicU64::new(0);
-
-/// 今からdispatchするprocessの持ち時間を始める。
+/// 今からdispatchするprocessの持ち時間を始める。dispatchした時刻（`time`
+/// CSR）は呼び出したhartの`hart::HartLocal`へ置き、そのhartのU-mode中の
+/// timer割り込みが`quantum_expired`で読む。hartごとに持つため、二つの
+/// hartが別々のprocessを実行しても互いの持ち時間を書き換えない。
 #[cfg(target_arch = "riscv64")]
 pub fn start_quantum() {
-    QUANTUM_START.store(crate::arch::riscv64::csr::read_time(), Ordering::Relaxed);
+    crate::hart::current().start_quantum(crate::arch::riscv64::csr::read_time());
 }
 
 /// dispatchしてから1 tick分の時間が経ったか。tickは時刻を数えるために毎回
@@ -106,7 +103,7 @@ pub fn start_quantum() {
 #[cfg(target_arch = "riscv64")]
 pub fn quantum_expired() -> bool {
     quantum_elapsed(
-        QUANTUM_START.load(Ordering::Relaxed),
+        crate::hart::current().quantum_start(),
         crate::arch::riscv64::csr::read_time(),
         TIMEBASE.load(Ordering::Relaxed) / TICKS_PER_SECOND,
     )

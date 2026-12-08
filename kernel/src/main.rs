@@ -140,6 +140,8 @@ mod console;
 mod drivers;
 #[cfg(target_arch = "riscv32")]
 mod drivers;
+#[cfg(target_arch = "riscv64")]
+mod hart;
 #[cfg(target_arch = "riscv32")]
 mod storage {
     pub use minios_kernel::storage::{SectorReader, fat32, sd};
@@ -540,24 +542,10 @@ unsafe impl core::alloc::GlobalAlloc for KernelHeap {
 #[global_allocator]
 static KERNEL_HEAP: KernelHeap = KernelHeap::empty();
 
-// handlerへ渡す実行中imageのaddress spaceとframe store。test probeと
-// production payload pathの両方が使う。
-// Safety: `__run_user`の直前にrunnerが設定し、handlerだけが解参照する。
-// kernelへ戻った直後にrunnerが0へ戻す。
+// handlerへ渡す実行中imageのaddress space、frame store、`ReturnToKernel`の
+// 理由（`USER_RUN_OUTCOME_*`）は`hart::HartLocal`がhartごとに持つ。test
+// probeとproduction payload pathの両方が使う。
 // user-mode実行基盤はRV64のQEMU運用の仕組みであり、RV32実機では使わない。
-#[cfg(target_arch = "riscv64")]
-static mut USER_SYSCALL_PROBE_SPACE: usize = 0;
-#[cfg(target_arch = "riscv64")]
-static mut USER_SYSCALL_PROBE_MEMORY: usize = 0;
-
-#[cfg(target_arch = "riscv64")]
-static USER_EXIT_CODE: AtomicUsize = AtomicUsize::new(usize::MAX);
-#[cfg(target_arch = "riscv64")]
-static USER_RUN_OUTCOME: AtomicUsize = AtomicUsize::new(USER_RUN_OUTCOME_NONE);
-#[cfg(target_arch = "riscv64")]
-static USER_FATAL_SCAUSE: AtomicUsize = AtomicUsize::new(0);
-#[cfg(target_arch = "riscv64")]
-static USER_FATAL_STVAL: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "riscv64")]
 const USER_RUN_OUTCOME_NONE: usize = 0;
 #[cfg(target_arch = "riscv64")]
@@ -613,6 +601,8 @@ unsafe extern "C" {
 pub extern "C" fn kernel_main(hart_id: usize, dtb: usize) -> ! {
     // パニック診断が起動ハートを識別できるよう、ほかの初期化より前に記録する。
     BOOT_HART_ID.store(hart_id, Ordering::Relaxed);
+    // user実行状態を引く`tp`を、このhartの`HartLocal`へ向ける。
+    hart::init_boot();
     // OpenSBIがa1で渡すDTBからRAM、UART、timebaseを発見する。
     // 失敗時はQEMU `virt`既定値のUART経由でpanic診断を出して停止する。
     let machine = match machine::discover(dtb) {

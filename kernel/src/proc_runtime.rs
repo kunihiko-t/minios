@@ -165,12 +165,6 @@ pub(crate) unsafe fn close_net_stack() {
     unsafe { *&raw mut NET_STACK = None };
 }
 
-/// 現在trap中のprocess。fd tableは`Process`が所有するため、handlerは
-/// このpointer経由でだけ現在processのfdへ触れる。run loopが
-/// `__run_user`の直前に設定し、復帰後にnullへ戻す。
-#[cfg(target_arch = "riscv64")]
-static mut CURRENT_PROC: *mut Process = core::ptr::null_mut();
-
 /// 実行中のprocess table。`unlink`のfd失効は全processのfd tableを走査
 /// する必要があるため、handlerはこのpointer経由でだけtableへ触れる。
 /// run loopがdispatch開始前に設定し、終了後にnullへ戻す。
@@ -183,17 +177,19 @@ static mut PROC_TABLE_PTR: *mut ProcessTable = core::ptr::null_mut();
 #[cfg(target_arch = "riscv64")]
 static mut KERNEL_MAP_PLAN_PTR: *const minios_kernel::vm::kernel::KernelMapPlan = core::ptr::null();
 
-/// run loopが`__run_user`の直前と復帰後に呼び、fd opの対象processを指す。
-/// `null`は「trap中のprocessなし」を意味する。
+/// run loopが`__run_user`の直前と復帰後に呼び、このhartでtrap中の
+/// processを指す。fd tableは`Process`が所有するため、handlerはこのpointer
+/// 経由でだけ現在processのfdへ触れる。`null`は「trap中のprocessなし」を
+/// 意味する。値は`hart::HartLocal`にあり、他のhartの実行中processとは
+/// 混ざらない。
 ///
 /// # Safety
 ///
-/// `USER_SYSCALL_PROBE_*`と同じ契約: 実行窓のhandlerだけが読む値であり、
-/// kernelへ戻るたびにnullへ戻すこと。
+/// `hart::HartLocal`のuser実行状態と同じ契約: 実行窓のhandlerだけが読む
+/// 値であり、kernelへ戻るたびにnullへ戻すこと。
 #[cfg(target_arch = "riscv64")]
-#[allow(clippy::deref_addrof)]
 pub(crate) unsafe fn set_current_process(process: *mut Process) {
-    unsafe { *&raw mut CURRENT_PROC = process };
+    hart::current().set_current_process(process);
 }
 
 /// run loopがdispatch loopの開始前と終了後に呼び、fd失効の走査対象を指す。
@@ -221,7 +217,7 @@ pub(crate) unsafe fn alloc_file_fd(
     desc: minios_kernel::storage::fat32::FileDesc,
     writable: bool,
 ) -> Result<usize, isize> {
-    let process = unsafe { *&raw const CURRENT_PROC };
+    let process = hart::current().current_process();
     let Some(process) = (unsafe { process.as_mut() }) else {
         return Err(minios_abi::syscall::ENOSYS);
     };
@@ -240,7 +236,7 @@ pub(crate) unsafe fn alloc_file_fd(
 pub(crate) unsafe fn fd_entry_mut(
     fd: usize,
 ) -> Option<&'static mut minios_kernel::process::FdEntry> {
-    let process = unsafe { *&raw const CURRENT_PROC };
+    let process = hart::current().current_process();
     unsafe { process.as_mut() }?.fd_mut(fd)
 }
 
@@ -254,7 +250,7 @@ pub(crate) unsafe fn fd_entry_mut(
 #[cfg(target_arch = "riscv64")]
 #[allow(clippy::deref_addrof)]
 pub(crate) unsafe fn close_file_fd(fd: usize) -> bool {
-    let process = unsafe { *&raw const CURRENT_PROC };
+    let process = hart::current().current_process();
     let Some(process) = (unsafe { process.as_mut() }) else {
         return false;
     };
@@ -283,7 +279,7 @@ pub(crate) unsafe fn close_file_fd(fd: usize) -> bool {
 #[cfg(target_arch = "riscv64")]
 #[allow(clippy::deref_addrof)]
 pub(crate) unsafe fn dup2_fd(oldfd: usize, newfd: usize) -> Result<usize, isize> {
-    let process = unsafe { *&raw const CURRENT_PROC };
+    let process = hart::current().current_process();
     let Some(process) = (unsafe { process.as_mut() }) else {
         return Err(minios_abi::syscall::ENOSYS);
     };
@@ -309,7 +305,7 @@ pub(crate) unsafe fn dup2_fd(oldfd: usize, newfd: usize) -> Result<usize, isize>
 #[cfg(target_arch = "riscv64")]
 #[allow(clippy::deref_addrof)]
 pub(crate) unsafe fn resolve_path(path: &str) -> Result<alloc::string::String, isize> {
-    let process = unsafe { *&raw const CURRENT_PROC };
+    let process = hart::current().current_process();
     let cwd = unsafe { process.as_ref() }.map_or("", |process| process.cwd());
     minios_kernel::path::resolve(cwd, path)
 }
@@ -323,7 +319,7 @@ pub(crate) unsafe fn resolve_path(path: &str) -> Result<alloc::string::String, i
 #[cfg(target_arch = "riscv64")]
 #[allow(clippy::deref_addrof)]
 pub(crate) unsafe fn current_cwd() -> alloc::string::String {
-    let process = unsafe { *&raw const CURRENT_PROC };
+    let process = hart::current().current_process();
     unsafe { process.as_ref() }
         .map_or_else(alloc::string::String::new, |process| process.cwd().into())
 }
@@ -336,7 +332,7 @@ pub(crate) unsafe fn current_cwd() -> alloc::string::String {
 #[cfg(target_arch = "riscv64")]
 #[allow(clippy::deref_addrof)]
 pub(crate) unsafe fn set_current_cwd(cwd: alloc::string::String) -> Result<(), isize> {
-    let process = unsafe { *&raw const CURRENT_PROC };
+    let process = hart::current().current_process();
     match unsafe { process.as_mut() } {
         Some(process) => {
             process.set_cwd(cwd);
@@ -355,7 +351,7 @@ pub(crate) unsafe fn set_current_cwd(cwd: alloc::string::String) -> Result<(), i
 #[cfg(target_arch = "riscv64")]
 #[allow(clippy::deref_addrof)]
 pub(crate) unsafe fn fd_cloexec(fd: usize) -> Result<bool, isize> {
-    let process = unsafe { *&raw const CURRENT_PROC };
+    let process = hart::current().current_process();
     match unsafe { process.as_ref() } {
         Some(process) => process.cloexec(fd),
         None => Err(minios_abi::syscall::ENOSYS),
@@ -371,7 +367,7 @@ pub(crate) unsafe fn fd_cloexec(fd: usize) -> Result<bool, isize> {
 #[cfg(target_arch = "riscv64")]
 #[allow(clippy::deref_addrof)]
 pub(crate) unsafe fn set_fd_cloexec(fd: usize, on: bool) -> Result<(), isize> {
-    let process = unsafe { *&raw const CURRENT_PROC };
+    let process = hart::current().current_process();
     match unsafe { process.as_mut() } {
         Some(process) => process.set_cloexec(fd, on),
         None => Err(minios_abi::syscall::ENOSYS),
@@ -395,7 +391,7 @@ pub(crate) unsafe fn create_pipe() -> Result<(usize, usize), isize> {
     let Some(table) = (unsafe { table.as_mut() }) else {
         return Err(ENOSYS);
     };
-    let process = unsafe { *&raw const CURRENT_PROC };
+    let process = hart::current().current_process();
     let Some(process) = (unsafe { process.as_mut() }) else {
         return Err(ENOSYS);
     };
@@ -527,7 +523,7 @@ pub(crate) unsafe fn set_kernel_map_plan(plan: *const minios_kernel::vm::kernel:
 #[cfg(target_arch = "riscv64")]
 #[allow(clippy::deref_addrof)]
 pub(crate) unsafe fn current_pid() -> Option<usize> {
-    let process = unsafe { *&raw const CURRENT_PROC };
+    let process = hart::current().current_process();
     unsafe { process.as_ref() }.map(Process::pid)
 }
 
@@ -542,15 +538,15 @@ pub(crate) unsafe fn current_pid() -> Option<usize> {
 #[cfg(target_arch = "riscv64")]
 #[allow(clippy::deref_addrof)]
 pub(crate) unsafe fn block_current_on_io() {
-    let process = unsafe { *&raw const CURRENT_PROC };
+    let process = hart::current().current_process();
     if let Some(process) = unsafe { process.as_mut() } {
         process.block_on_io();
     }
 }
 
 /// ELFを新processとして読み込む。kernel mappingは`KERNEL_MAP_PLAN_PTR`、
-/// user memoryは`USER_SYSCALL_PROBE_MEMORY`、frameは`GlobalFrames`を使う。
-/// `USER_SYSCALL_PROBE_MEMORY`を指す`&`参照はこの呼び出し中に再使用
+/// user memoryはこのhartの`user_memory`、frameは`GlobalFrames`を使う。
+/// `user_memory`を指す`&`参照はこの呼び出し中に再使用
 /// されないため、実行窓の排他契約で`&mut`へ変換できる。
 ///
 /// # Safety
@@ -576,11 +572,11 @@ pub(crate) unsafe fn spawn_process(
             image: None,
         });
     };
-    let memory = unsafe { &mut *(USER_SYSCALL_PROBE_MEMORY as *mut IdentityFrameStore) };
+    let memory = unsafe { &mut *(hart::current().user_memory() as *mut IdentityFrameStore) };
     let mut frames = GlobalFrames;
-    // callerのfd tableをsnapshotで引き継ぐ。`CURRENT_PROC`はsyscall経路では
+    // callerのfd tableをsnapshotで引き継ぐ。`current_process`はsyscall経路では
     // 必ず設定済みだが、未設定でも空tableでspawnできる形にする。
-    let caller = unsafe { *&raw const CURRENT_PROC };
+    let caller = hart::current().current_process();
     let file_fds = unsafe { caller.as_ref() }
         .map_or_else(minios_kernel::process::FileFdTable::new, |process| {
             process.file_fds_snapshot()
@@ -686,7 +682,7 @@ pub(crate) unsafe fn proc_info(
 ///
 /// # Safety
 ///
-/// trap handlerの実行窓からのみ呼ぶこと。`CURRENT_PROC`やdispatch中の
+/// trap handlerの実行窓からのみ呼ぶこと。`current_process`やdispatch中の
 /// 他processへのpointerが`Vec::remove`でずれないよう、ここではmark
 /// だけを行い`take`しない。
 #[cfg(target_arch = "riscv64")]
@@ -711,7 +707,7 @@ pub(crate) unsafe fn kill_pid(target: usize) -> Result<(), isize> {
 /// # Safety
 ///
 /// trap handlerの実行窓からのみ呼ぶこと。`spawn_process`と同じく
-/// `KERNEL_MAP_PLAN_PTR`と`USER_SYSCALL_PROBE_MEMORY`を使う。
+/// `KERNEL_MAP_PLAN_PTR`とこのhartの`user_memory`を使う。
 #[cfg(target_arch = "riscv64")]
 #[allow(clippy::deref_addrof)]
 pub(crate) unsafe fn exec_current_process(
@@ -723,7 +719,7 @@ pub(crate) unsafe fn exec_current_process(
 > {
     use minios_kernel::process::SpawnError;
 
-    let process = unsafe { *&raw const CURRENT_PROC };
+    let process = hart::current().current_process();
     let Some(process) = (unsafe { process.as_mut() }) else {
         return Err(minios_kernel::process::SpawnFailure {
             error: SpawnError::OutOfFrames,
@@ -737,7 +733,7 @@ pub(crate) unsafe fn exec_current_process(
             image: None,
         });
     };
-    let memory = unsafe { &mut *(USER_SYSCALL_PROBE_MEMORY as *mut IdentityFrameStore) };
+    let memory = unsafe { &mut *(hart::current().user_memory() as *mut IdentityFrameStore) };
     let mut frames = GlobalFrames;
     let context = process.exec(name, elf, &[], &mut frames, memory, plan.blocks())?;
     // 新imageへ切り替わった後でだけclose-on-execのfdを閉じる。失敗した
@@ -758,7 +754,7 @@ pub(crate) unsafe fn exec_current_process(
 }
 
 /// 現在processのbreakを動かす (`sbrk` syscall)。frameは`GlobalFrames`、
-/// page tableへの書き込みは`USER_SYSCALL_PROBE_MEMORY`を使う。
+/// page tableへの書き込みはこのhartの`user_memory`を使う。
 /// 新しいPTEはactiveなuser satpへ入るため、戻る前にTLBを無効化する。
 ///
 /// # Safety
@@ -767,11 +763,11 @@ pub(crate) unsafe fn exec_current_process(
 #[cfg(target_arch = "riscv64")]
 #[allow(clippy::deref_addrof)]
 pub(crate) unsafe fn sbrk_current_process(increment: isize) -> Result<u64, isize> {
-    let process = unsafe { *&raw const CURRENT_PROC };
+    let process = hart::current().current_process();
     let Some(process) = (unsafe { process.as_mut() }) else {
         return Err(minios_abi::syscall::ENOSYS);
     };
-    let memory = unsafe { &mut *(USER_SYSCALL_PROBE_MEMORY as *mut IdentityFrameStore) };
+    let memory = unsafe { &mut *(hart::current().user_memory() as *mut IdentityFrameStore) };
     let mut frames = GlobalFrames;
     let result = process.sbrk(increment, &mut frames, memory);
     // Safety: S-modeのtrap窓で、変更したpage tableの古い翻訳を捨てるだけである。
@@ -789,7 +785,7 @@ pub(crate) unsafe fn sbrk_current_process(increment: isize) -> Result<u64, isize
 #[cfg(target_arch = "riscv64")]
 #[allow(clippy::deref_addrof)]
 pub(crate) unsafe fn sleep_current_process(millis: usize) -> Result<(), isize> {
-    let process = unsafe { *&raw const CURRENT_PROC };
+    let process = hart::current().current_process();
     let Some(process) = (unsafe { process.as_mut() }) else {
         return Err(minios_abi::syscall::ENOSYS);
     };

@@ -149,11 +149,11 @@ pub(crate) fn run_user_mode_probe_test(
 
     #[cfg(feature = "qemu-test-user-syscall")]
     {
-        // Safety: 参照を作るだけで解参照しない。handlerはprobe実行中だけ使う。
-        unsafe {
-            USER_SYSCALL_PROBE_SPACE = image.address_space() as *const _ as usize;
-            USER_SYSCALL_PROBE_MEMORY = memory as *const IdentityFrameStore as usize;
-        }
+        // addressを置くだけで解参照しない。handlerはprobe実行中だけ使う。
+        hart::current().set_user_image(
+            image.address_space() as *const _ as usize,
+            memory as *const IdentityFrameStore as usize,
+        );
     }
 
     // Supervisor timer割り込みは分類上Fatalとなる。probeはticksに依存しないため、
@@ -231,15 +231,15 @@ pub(crate) fn run_user_exit_test(
         Err(error) => fatal_qemu_test(format_args!("user-exit run build: {error:?}")),
     };
 
-    USER_EXIT_CODE.store(usize::MAX, Ordering::Relaxed);
-    USER_RUN_OUTCOME.store(USER_RUN_OUTCOME_NONE, Ordering::Relaxed);
-    USER_FATAL_SCAUSE.store(0, Ordering::Relaxed);
-    USER_FATAL_STVAL.store(0, Ordering::Relaxed);
-    // Safety: pointer値を保存するだけでここでは解参照しない。handlerだけが
+    hart::current().reset_outcome();
+    // pointer値を保存するだけでここでは解参照しない。handlerだけが
     // assemblyの実行窓で読み、kernelへ戻った直後に両方をclearする。
+    hart::current().set_user_image(
+        run.address_space() as *const _ as usize,
+        run.memory() as *const IdentityFrameStore as usize,
+    );
+    // Safety: 実行窓の前でhandlerはまだstagingを借りていない。
     unsafe {
-        USER_SYSCALL_PROBE_SPACE = run.address_space() as *const _ as usize;
-        USER_SYSCALL_PROBE_MEMORY = run.memory() as *const IdentityFrameStore as usize;
         USER_STDIN_STAGING = StdinStaging::new();
     }
 
@@ -269,24 +269,19 @@ pub(crate) fn run_user_exit_test(
         if assembly_exit != RunExit::ReturnToKernel {
             return RunOutcome::Fatal;
         }
-        match USER_RUN_OUTCOME.load(Ordering::Relaxed) {
-            USER_RUN_OUTCOME_EXIT => {
-                RunOutcome::Exit(USER_EXIT_CODE.load(Ordering::Relaxed) as u32)
-            }
+        match hart::current().outcome() {
+            USER_RUN_OUTCOME_EXIT => RunOutcome::Exit(hart::current().exit_code() as u32),
             USER_RUN_OUTCOME_FATAL_TRAP
             | USER_RUN_OUTCOME_SINK_FAILURE
             | USER_RUN_OUTCOME_SOURCE_FAILURE => RunOutcome::Fatal,
             _ => RunOutcome::Fatal,
         }
     });
-    // Safety: handlerが今後走らないkernel側へ戻ったため、danglingになり得る
+    // handlerが今後走らないkernel側へ戻ったため、danglingになり得る
     // pointer値を解放前に無効化する。
-    unsafe {
-        USER_SYSCALL_PROBE_SPACE = 0;
-        USER_SYSCALL_PROBE_MEMORY = 0;
-    }
+    hart::current().clear_user_image();
 
-    let outcome_kind = USER_RUN_OUTCOME.load(Ordering::Relaxed);
+    let outcome_kind = hart::current().outcome();
     let completion = match completion {
         Ok(completion) => completion,
         Err(error) => {
@@ -323,10 +318,9 @@ pub(crate) fn run_user_exit_test(
             fatal_qemu_test(format_args!("user-exit source failure after cleanup"))
         }
         RunCompletion::Fatal if outcome_kind == USER_RUN_OUTCOME_FATAL_TRAP => {
+            let (scause, stval) = hart::current().fatal();
             fatal_qemu_test(format_args!(
-                "user-exit fatal after cleanup: scause={:#018x} stval={:#018x}",
-                USER_FATAL_SCAUSE.load(Ordering::Relaxed),
-                USER_FATAL_STVAL.load(Ordering::Relaxed)
+                "user-exit fatal after cleanup: scause={scause:#018x} stval={stval:#018x}"
             ))
         }
         RunCompletion::Fatal => fatal_qemu_test(format_args!(
