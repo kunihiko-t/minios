@@ -68,10 +68,12 @@ fn main(_args: Args) -> i32 {
     assert_eq!(kill(getpid()), Err(Errno(EINVAL)));
     assert_eq!(kill(99), Err(Errno(ECHILD)));
     // stdin待ちで止まっているvictim二つへ終了要求。tableに残る間の
-    // 二度目のkillもidempotentに0を返す。
+    // 二度目のkillもidempotentに0を返す。二つのkillの間にrun loopが回収を
+    // 済ませることもあり（timerで順番を失ったときや、2 hartでもう一方の
+    // hartが回収したとき）、そのときpidは不在としてECHILDになる。
     for pid in [1, 2] {
         assert_eq!(kill(pid), Ok(()));
-        assert_eq!(kill(pid), Ok(()));
+        assert!(matches!(kill(pid), Ok(()) | Err(Errno(ECHILD))));
     }
     // victimはrun loopが回収するまで`killed`で残る。回収済みなら一覧に無い。
     for info in processes() {
