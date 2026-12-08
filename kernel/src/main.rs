@@ -161,6 +161,8 @@ mod qemu_test;
 #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 mod shell;
 #[cfg(target_arch = "riscv64")]
+mod smp;
+#[cfg(target_arch = "riscv64")]
 mod time;
 #[cfg(target_arch = "riscv64")]
 mod user_probe;
@@ -602,7 +604,7 @@ pub extern "C" fn kernel_main(hart_id: usize, dtb: usize) -> ! {
     // パニック診断が起動ハートを識別できるよう、ほかの初期化より前に記録する。
     BOOT_HART_ID.store(hart_id, Ordering::Relaxed);
     // user実行状態を引く`tp`を、このhartの`HartLocal`へ向ける。
-    hart::init_boot();
+    hart::init_boot(hart_id);
     // OpenSBIがa1で渡すDTBからRAM、UART、timebaseを発見する。
     // 失敗時はQEMU `virt`既定値のUART経由でpanic診断を出して停止する。
     let machine = match machine::discover(dtb) {
@@ -853,7 +855,7 @@ pub extern "C" fn kernel_main(hart_id: usize, dtb: usize) -> ! {
     }
 
     if let Some(payload) = payload {
-        payload::run_boot_payload(&kernel_space, &plan, &mut frames, &mut memory, payload);
+        payload::run_boot_payload(&kernel_space, &plan, &mut memory, payload);
     }
 
     crate::println!("MiniOS booting...");

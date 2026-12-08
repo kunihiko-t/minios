@@ -39,6 +39,9 @@ qemu-test-smp-irq = []
 # `-smp 2`環境で二つのhartが同時にkernel heapを使っても、割り当てが
 # 重ならず、frame poolからの成長と返却も壊れないことを確かめる。
 qemu-test-smp-heap = []
+# `-smp 2`環境のpayloadで、二つのhartが同時にuser processを実行したことを
+# payloadの終わりにmarkerで報告する。
+qemu-test-smp-sched = []
 qemu-test-fdt = []
 qemu-test-heap = []
 qemu-test-virtio = []

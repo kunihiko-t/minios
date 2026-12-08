@@ -10,6 +10,7 @@
 //! ここに置くのは、dispatch loopが`__run_user`の直前に書いてそのhartの
 //! trap handlerが読む値と、handlerが書いてdispatch loopが読む値である。
 //! 二つのhartが同時にuser processを実行しても、互いの値を上書きしない。
+//! slot 0はboot hart、slot 1は`smp::start`で起こすsecondary hartである。
 
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
@@ -22,7 +23,16 @@ pub(crate) const MAX_HARTS: usize = 2;
 
 /// hart 1個分のuser実行状態。各fieldはそのhart自身だけが読み書きするため、
 /// atomicは`static`へ置くためのinterior mutabilityとしてだけ使う。
+/// dispatchの回数だけは、payloadの終わりにboot hartが全slotを読む。
 pub(crate) struct HartLocal {
+    /// `HARTS`内の位置。0がboot hart。
+    slot: usize,
+    /// SBIが渡したhart id。boot hartの値から、起こすsecondary hartを決める。
+    hart_id: AtomicUsize,
+    /// このhartが`__run_user`でprocessを実行した回数。
+    dispatches: AtomicUsize,
+    /// 直前にdispatchしたpid。`usize::MAX`はまだ一度もない。
+    last_pid: AtomicUsize,
     /// 実行中imageのaddress space（`AddressSpace`のaddress）。0は実行窓の外。
     user_space: AtomicUsize,
     /// handlerがuser memoryの読み書きに使う`IdentityFrameStore`のaddress。
@@ -41,8 +51,12 @@ pub(crate) struct HartLocal {
 }
 
 impl HartLocal {
-    const fn new() -> Self {
+    const fn new(slot: usize) -> Self {
         Self {
+            slot,
+            hart_id: AtomicUsize::new(usize::MAX),
+            dispatches: AtomicUsize::new(0),
+            last_pid: AtomicUsize::new(usize::MAX),
             user_space: AtomicUsize::new(0),
             user_memory: AtomicUsize::new(0),
             current_process: AtomicPtr::new(core::ptr::null_mut()),
@@ -52,6 +66,35 @@ impl HartLocal {
             fatal_scause: AtomicUsize::new(0),
             fatal_stval: AtomicUsize::new(0),
         }
+    }
+
+    /// `HARTS`内の位置。BKLの所有者の記録などに使う。
+    pub(crate) const fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// timer tickを数えるboot hartなら`true`。
+    pub(crate) const fn is_boot(&self) -> bool {
+        self.slot == 0
+    }
+
+    /// SBIが渡したhart id。
+    pub(crate) fn hart_id(&self) -> usize {
+        self.hart_id.load(Ordering::Relaxed)
+    }
+
+    /// `pid`のdispatchを数え、このhartが直前と別のprocessへ切り替えたなら
+    /// `true`を返す。最初のdispatchは切り替えに数えない。
+    pub(crate) fn record_dispatch(&self, pid: usize) -> bool {
+        self.dispatches.fetch_add(1, Ordering::Relaxed);
+        let last = self.last_pid.swap(pid, Ordering::Relaxed);
+        last != usize::MAX && last != pid
+    }
+
+    /// このhartが`__run_user`でprocessを実行した回数。
+    #[cfg(feature = "qemu-test-smp-sched")]
+    pub(crate) fn dispatches(&self) -> usize {
+        self.dispatches.load(Ordering::Relaxed)
     }
 
     /// `__run_user`の直前に、handlerが使うaddress spaceとframe storeの
@@ -140,16 +183,29 @@ impl HartLocal {
     }
 }
 
-static HARTS: [HartLocal; MAX_HARTS] = [const { HartLocal::new() }; MAX_HARTS];
+static HARTS: [HartLocal; MAX_HARTS] = [HartLocal::new(0), HartLocal::new(1)];
 
 /// boot hartの`tp`を最初のslotへ向ける。`kernel_main`の最初に呼ぶ。
-pub(crate) fn init_boot() {
-    enter(0);
+pub(crate) fn init_boot(hart_id: usize) {
+    enter(0, hart_id);
+}
+
+/// secondary hartの`tp`を二つ目のslotへ向ける。secondary hartの入口で、
+/// `current`を使う他のどの処理よりも先に呼ぶ。
+pub(crate) fn init_secondary(hart_id: usize) {
+    enter(1, hart_id);
+}
+
+/// 全slot。payloadの終わりにboot hartがdispatchの回数を集める。
+#[cfg(feature = "qemu-test-smp-sched")]
+pub(crate) fn all() -> &'static [HartLocal] {
+    &HARTS
 }
 
 /// 呼び出したhartの`tp`を`slot`番目の`HartLocal`へ向ける。
-fn enter(slot: usize) {
+fn enter(slot: usize, hart_id: usize) {
     let local = &HARTS[slot];
+    local.hart_id.store(hart_id, Ordering::Relaxed);
     // Safety: compilerは`tp`を割り当てず、kernelの他のcodeも書かない。
     // 以後このhartの`current`は`local`を返す。
     unsafe {

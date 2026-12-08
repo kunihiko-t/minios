@@ -284,6 +284,7 @@ impl Phase {
             Self::Qemu(qemu::TestKind::SmpIpi) => "QEMU smp-ipi test".to_owned(),
             Self::Qemu(qemu::TestKind::SmpIrq) => "QEMU smp-irq test".to_owned(),
             Self::Qemu(qemu::TestKind::SmpHeap) => "QEMU smp-heap test".to_owned(),
+            Self::Qemu(qemu::TestKind::SmpSched) => "QEMU smp-sched test".to_owned(),
             _ => unreachable!("Cargo phases returned above"),
         }
     }
@@ -347,6 +348,7 @@ fn test_phases() -> Vec<Phase> {
         Phase::Qemu(qemu::TestKind::SmpIpi),
         Phase::Qemu(qemu::TestKind::SmpIrq),
         Phase::Qemu(qemu::TestKind::SmpHeap),
+        Phase::Qemu(qemu::TestKind::SmpSched),
     ]
 }
 
@@ -356,7 +358,7 @@ fn two_hart_kinds() -> Vec<qemu::TestKind> {
     test_phases()
         .into_iter()
         .filter_map(|phase| match phase {
-            Phase::Qemu(kind) if !kind.starts_a_secondary_hart() => Some(kind),
+            Phase::Qemu(kind) if !kind.requires_two_harts() => Some(kind),
             _ => None,
         })
         .collect()
@@ -368,7 +370,7 @@ fn on_two_harts(phases: Vec<Phase>) -> Vec<Phase> {
     phases
         .into_iter()
         .map(|phase| match phase {
-            Phase::Qemu(kind) if !kind.starts_a_secondary_hart() => Phase::QemuOnTwoHarts(kind),
+            Phase::Qemu(kind) if !kind.requires_two_harts() => Phase::QemuOnTwoHarts(kind),
             phase => phase,
         })
         .collect()
@@ -445,6 +447,7 @@ fn check_phases() -> Vec<Phase> {
         Phase::Qemu(qemu::TestKind::SmpIpi),
         Phase::Qemu(qemu::TestKind::SmpIrq),
         Phase::Qemu(qemu::TestKind::SmpHeap),
+        Phase::Qemu(qemu::TestKind::SmpSched),
         Phase::QemuAllOnTwoHarts,
     ]
 }
@@ -656,6 +659,7 @@ fn phase_plan_for(command: &Command) -> Option<Vec<Phase>> {
         Command::Test(TestFilter::SmpIpi) => Some(vec![Phase::Qemu(qemu::TestKind::SmpIpi)]),
         Command::Test(TestFilter::SmpIrq) => Some(vec![Phase::Qemu(qemu::TestKind::SmpIrq)]),
         Command::Test(TestFilter::SmpHeap) => Some(vec![Phase::Qemu(qemu::TestKind::SmpHeap)]),
+        Command::Test(TestFilter::SmpSched) => Some(vec![Phase::Qemu(qemu::TestKind::SmpSched)]),
         Command::TestOnTwoHarts(filter) => {
             phase_plan_for(&Command::Test(*filter)).map(on_two_harts)
         }
@@ -812,6 +816,7 @@ mod tests {
                 Phase::Qemu(qemu::TestKind::SmpIpi),
                 Phase::Qemu(qemu::TestKind::SmpIrq),
                 Phase::Qemu(qemu::TestKind::SmpHeap),
+                Phase::Qemu(qemu::TestKind::SmpSched),
             ]
         );
     }
@@ -908,6 +913,7 @@ mod tests {
             Phase::Qemu(qemu::TestKind::SmpIpi),
             Phase::Qemu(qemu::TestKind::SmpIrq),
             Phase::Qemu(qemu::TestKind::SmpHeap),
+            Phase::Qemu(qemu::TestKind::SmpSched),
             Phase::QemuAllOnTwoHarts,
         ];
         assert_eq!(check_phases(), expected);
@@ -997,7 +1003,7 @@ mod tests {
             &plan[host_tests_end + 7..host_tests_end + 7 + expected.len()],
             expected
         );
-        assert_eq!(plan.len(), 70);
+        assert_eq!(plan.len(), 71);
     }
 
     // `check`の2 hart段階は、`check`が1 hartで通す全QEMU testのうち`smp-*`
@@ -1008,7 +1014,7 @@ mod tests {
         let single_hart: Vec<_> = plan
             .iter()
             .filter_map(|phase| match phase {
-                Phase::Qemu(kind) if !kind.starts_a_secondary_hart() => Some(*kind),
+                Phase::Qemu(kind) if !kind.requires_two_harts() => Some(*kind),
                 _ => None,
             })
             .collect();
@@ -1029,7 +1035,7 @@ mod tests {
         assert_eq!(plan.len(), single.len());
         for (two, one) in plan.iter().zip(&single) {
             match one {
-                Phase::Qemu(kind) if !kind.starts_a_secondary_hart() => {
+                Phase::Qemu(kind) if !kind.requires_two_harts() => {
                     assert_eq!(*two, Phase::QemuOnTwoHarts(*kind));
                 }
                 // host testと、元から2 hartで起動する`smp-*`はそのまま実行する。

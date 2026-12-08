@@ -145,10 +145,23 @@ pub fn init(timebase_hz: u64) -> Result<(), minios_kernel::sbi::SbiError> {
     Ok(())
 }
 
+/// timer割り込みを受けたhartが次のtickを予約する。`TICKS`を進めるのは
+/// boot hartだけで、secondary hartは自分のtimerを張り直すだけである。
+/// 両方のhartが数えると、経過時間が2倍の速さで進んでしまう。
 #[cfg(target_arch = "riscv64")]
 pub fn handle_interrupt() -> Result<(), minios_kernel::sbi::SbiError> {
-    // シングルハートのハンドラーだけが書き込み、読み手は経過値だけを観測するため、`Relaxed`で十分である。
-    TICKS.fetch_add(1, Ordering::Relaxed);
+    if crate::hart::current().is_boot() {
+        // 書き込むのはboot hartのhandlerだけで、読み手は経過値だけを観測するため、`Relaxed`で十分である。
+        TICKS.fetch_add(1, Ordering::Relaxed);
+    }
+    schedule_next()
+}
+
+/// secondary hartの最初のtickを予約する。`sie`の許可は呼び出し側が
+/// trap入口と合わせて設定し、`sstatus.SIE`は立てない（dispatch loopは
+/// S-mode割り込みを遮断したまま`sip`をpollする）。
+#[cfg(target_arch = "riscv64")]
+pub fn start_secondary() -> Result<(), minios_kernel::sbi::SbiError> {
     schedule_next()
 }
 

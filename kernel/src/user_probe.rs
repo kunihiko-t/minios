@@ -180,6 +180,8 @@ pub(crate) fn run_user_mode_probe_test(
             trap_stack_top,
         )
     };
+    // handlerは`ReturnToKernel`でBKLを持ったまま戻る。
+    crate::smp::unlock();
 
     #[cfg(feature = "qemu-test-user-entry")]
     {
@@ -266,6 +268,9 @@ pub(crate) fn run_user_exit_test(
                 launch.kernel_stack_top(),
             )
         };
+        // handlerは`ReturnToKernel`でBKLを持ったまま戻る。次の`__run_user`の
+        // trapが同じhartでlockを待ち続けないよう、ここで手放す。
+        crate::smp::unlock();
         if assembly_exit != RunExit::ReturnToKernel {
             return RunOutcome::Fatal;
         }

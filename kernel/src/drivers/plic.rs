@@ -193,12 +193,6 @@ pub fn take_blk_io_notified() -> bool {
     BLK_IO_NOTIFIED.swap(false, Ordering::Relaxed)
 }
 
-/// `BLK_IO_NOTIFIED`を消費せず読む。blocked待機loopのbreak条件に使い、
-/// flagの消費自体は起床判定を行うdispatch loopへ委ねる。
-pub fn blk_io_notified() -> bool {
-    BLK_IO_NOTIFIED.load(Ordering::Relaxed)
-}
-
 /// これまでにclaimしたvirtio割り込みの回数。`irq-blk`検査が、
 /// disk I/Oの完了がpollingではなく割り込み経由だったことを観測する。
 #[cfg(feature = "qemu-test-irq-blk")]

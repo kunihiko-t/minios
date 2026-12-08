@@ -10,21 +10,7 @@ const SBI_TIME_SET_TIMER: usize = 0;
 const SBI_EXT_SYSTEM_RESET: usize = 0x5352_5354;
 const SBI_SYSTEM_RESET: usize = 0;
 // SBI仕様がHSM拡張に割り当てた拡張ID ("HSM") と`hart_start`の関数IDである。
-#[cfg(any(
-    feature = "qemu-test-smp-boot",
-    feature = "qemu-test-smp-timer",
-    feature = "qemu-test-smp-ipi",
-    feature = "qemu-test-smp-irq",
-    feature = "qemu-test-smp-heap"
-))]
 const SBI_EXT_HSM: usize = 0x0048_534d;
-#[cfg(any(
-    feature = "qemu-test-smp-boot",
-    feature = "qemu-test-smp-timer",
-    feature = "qemu-test-smp-ipi",
-    feature = "qemu-test-smp-irq",
-    feature = "qemu-test-smp-heap"
-))]
 const SBI_HSM_HART_START: usize = 0;
 // SBI仕様がIPI拡張に割り当てた拡張ID ("sPI") と`send_ipi`の関数IDである。
 #[cfg(feature = "qemu-test-smp-ipi")]
@@ -53,13 +39,6 @@ pub fn set_timer(deadline: u64) -> Result<usize, SbiError> {
 
 /// `hart_id`のhartを`start_addr`のS-mode entryで起動する。`opaque`は
 /// 起動されたhartの`a1`へ届く。SBI HSMの`hart_start` (FID 0) である。
-#[cfg(any(
-    feature = "qemu-test-smp-boot",
-    feature = "qemu-test-smp-timer",
-    feature = "qemu-test-smp-ipi",
-    feature = "qemu-test-smp-irq",
-    feature = "qemu-test-smp-heap"
-))]
 pub fn hart_start(hart_id: usize, start_addr: usize, opaque: usize) -> Result<usize, SbiError> {
     sbi_call(hart_id, start_addr, opaque, SBI_HSM_HART_START, SBI_EXT_HSM).into_result()
 }
