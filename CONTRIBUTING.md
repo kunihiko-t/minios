@@ -18,15 +18,17 @@ cargo xtask check
 
 ## parserのfuzz検査
 
-FAT32 volume parser、ELF headerとload plan、boot payloadのmanifest経路に対して、`cargo xtask fuzz`で決定性の変異入力を流せます。
+FAT32 volume parser、ELF headerとload plan、boot payloadのmanifest経路、network stackの受信frame処理に対して、`cargo xtask fuzz`で決定性の変異入力を流せます。
 QEMUもゲスト用toolchainも要りません。
 
 ```sh
 cargo xtask fuzz --target fat32
 cargo xtask fuzz --target elf --seed 9 --iters 100000
+cargo xtask fuzz --target net --iters 200000
 ```
 
-対象は`fat32`、`elf`、`boot-payload`の三つで、入力は`xtask/corpus/<target>/`のseedを乱数seedで変異させて作ります。
+対象は`fat32`、`elf`、`boot-payload`、`net`の四つで、入力は`xtask/corpus/<target>/`のseedを乱数seedで変異させて作ります。
+`net`の入力は「little-endianの2 byte長とethernet frame」の繰り返しで、UDP socketを二つ開いたstackへ順に受信させ、積まれたdatagramを取り出すまでを一連で試します。
 同じseedは同じ入力列を生成します。
 panic、入力あたりtimeout（`--input-timeout`、既定5秒）、allocation上限（`--alloc-cap`、既定16 MiB）の超過だけをfindingとして報告し、parserが返す通常のerrorはfindingに含めません。
 
