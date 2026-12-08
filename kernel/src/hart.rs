@@ -196,8 +196,8 @@ pub(crate) fn init_secondary(hart_id: usize) {
     enter(1, hart_id);
 }
 
-/// 全slot。payloadの終わりにboot hartがdispatchの回数を集める。
-#[cfg(feature = "qemu-test-smp-sched")]
+/// 全slot。IPIの送り先のhart idを引き、payloadの終わりにはboot hartが
+/// dispatchの回数を集める。
 pub(crate) fn all() -> &'static [HartLocal] {
     &HARTS
 }

@@ -13,17 +13,22 @@ pub enum TrapAction {
     /// U-mode実行中のsupervisor external割り込み。contextは変更せず、
     /// kernel側でPLICのclaim/dispatchを済ませてから同じprocessへ戻る。
     External,
+    /// U-mode実行中のsupervisor software割り込み。別のhartがSBI IPIで
+    /// 送ったもので、contextは変更せず、kernel側で`sip.SSIP`を下ろしてから
+    /// 同じprocessへ戻る。
+    Software,
     /// 継続できない例外または割り込み。原因CSR値をそのまま保持する。
     Fatal { scause: usize, stval: usize },
 }
 
-/// U-mode `ecall`とsupervisor timer/external割り込みだけを継続可能と判定し、
-/// それ以外を`Fatal`へ分類する。
+/// U-mode `ecall`とsupervisor timer/external/software割り込みだけを継続可能と
+/// 判定し、それ以外を`Fatal`へ分類する。
 ///
 /// 割り込みbitなし・原因code 8・保存済み`sstatus.SPP=0`の三つが揃った場合だけ
 /// `sepc`を4 byte進めて`SystemCall`を返す。U-modeからのsupervisor timer
 /// 割り込み (interrupt bit付き原因code 5) はcontextを触らず`Timer`を返し、
-/// supervisor external割り込み (原因code 9) は`External`を返す。
+/// supervisor external割り込み (原因code 9) は`External`を、supervisor
+/// software割り込み (原因code 1) は`Software`を返す。
 /// それ以外の例外と割り込みは、CSR値を変更せずに`Fatal`へ渡す。
 pub fn classify_user_trap(context: &mut UserContext, scause: usize, stval: usize) -> TrapAction {
     let interrupt = 1_usize << (usize::BITS - 1);
@@ -33,6 +38,9 @@ pub fn classify_user_trap(context: &mut UserContext, scause: usize, stval: usize
     }
     if scause == interrupt | 9 && from_user {
         return TrapAction::External;
+    }
+    if scause == interrupt | 1 && from_user {
+        return TrapAction::Software;
     }
     if scause & interrupt == 0 && scause & !interrupt == 8 && from_user {
         let resumed = context
@@ -86,9 +94,10 @@ mod tests {
             assert_eq!(context.registers_for_test(), before);
         }
 
-        // supervisor timerとexternal以外の割り込み (software等) はFatalのまま。
+        // supervisor timer・external・software以外の割り込み（counter
+        // overflow等）はFatalのまま。
         {
-            let cause = 1_usize;
+            let cause = 13_usize;
             let scause = (1_usize << (usize::BITS - 1)) | cause;
             let mut context = UserContext::patterned_for_test(0x0010_0300);
             assert_eq!(
@@ -163,6 +172,35 @@ mod tests {
             classify_user_trap(&mut context, external, 0),
             TrapAction::Fatal {
                 scause: external,
+                stval: 0
+            }
+        );
+    }
+
+    // Catches an IPI that lands while a process runs being treated as a
+    // fault or advancing sepc: the kernel clears SSIP and resumes the same
+    // context, so it must stay untouched.
+    #[test]
+    fn user_software_interrupt_preserves_context() {
+        let software = (1_usize << (usize::BITS - 1)) | 1;
+        let mut context = UserContext::patterned_for_test(0x0010_0c00);
+        let before = context.registers_for_test();
+
+        assert_eq!(
+            classify_user_trap(&mut context, software, 0),
+            TrapAction::Software
+        );
+        assert_eq!(context.sepc(), 0x0010_0c00);
+        assert_eq!(context.registers_for_test(), before);
+
+        // S-mode (SPP=1) からのsoftware割り込みはこの入口には来ないはずで、
+        // 無条件に再開させずFatalへ回す。
+        let mut context = UserContext::patterned_for_test(0x0010_0d00);
+        context.set_sstatus_for_test(context.sstatus() | SSTATUS_SPP);
+        assert_eq!(
+            classify_user_trap(&mut context, software, 0),
+            TrapAction::Fatal {
+                scause: software,
                 stval: 0
             }
         );

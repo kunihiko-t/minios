@@ -542,6 +542,38 @@ fn pick_next_skips_processes_running_on_a_hart() {
     assert_eq!(table.pick_next(), Some(0));
 }
 
+// Catches the IPI path waking the idle hart for nothing, or missing work
+// it should pick up: only runnable, reapable or due work that no hart is
+// running counts.
+#[test]
+fn waiting_work_counts_only_what_no_hart_is_running() {
+    let mut fixture = SpawnFixture::new();
+    let mut table = ProcessTable::new();
+    assert!(!table.has_waiting_work(0));
+
+    for name in ["running", "blocked", "sleeper"] {
+        table.insert(fixture.spawn(name)).expect("insert process");
+    }
+    table.get_mut(0).unwrap().set_on_cpu(true);
+    table.get_mut(1).unwrap().block_on_stdin();
+    table.get_mut(2).unwrap().block_until(10);
+    // 実行中、stdin待ち、期限前のsleepだけなら、起こす理由はない。
+    assert!(!table.has_waiting_work(9));
+    // 期限に達したsleepは、loop先頭の`wake_sleepers`が拾う仕事である。
+    assert!(table.has_waiting_work(10));
+
+    table.get_mut(1).unwrap().wake();
+    assert!(table.has_waiting_work(0));
+    table.get_mut(1).unwrap().set_on_cpu(true);
+    assert!(!table.has_waiting_work(0));
+
+    // 実行中のprocessがkillされても、そのhartが戻るまでは回収できない。
+    table.mark_killed(1, 0).expect("kill the running process");
+    assert!(!table.has_waiting_work(0));
+    table.get_mut(0).unwrap().set_on_cpu(false);
+    assert!(table.has_waiting_work(0));
+}
+
 // Catches a hart reaping a process that another hart is still running:
 // a kill that lands while the victim is dispatched must wait for the
 // victim's hart to hand it back before the run loop collects it.

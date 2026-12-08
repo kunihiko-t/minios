@@ -502,6 +502,21 @@ pub(crate) unsafe fn relocate_file_fds(
     }
 }
 
+/// idleで眠るもう一方のhartを、tableにどのhartも手を付けていない仕事が
+/// あればIPIで起こす。tableの無いprobeの実行窓では何もしない。
+///
+/// # Safety
+///
+/// BKLを持つtrap handlerの実行窓からのみ呼ぶこと。
+#[cfg(target_arch = "riscv64")]
+#[allow(clippy::deref_addrof)]
+pub(crate) unsafe fn wake_idle_hart_for_waiting_work() {
+    let table = unsafe { *&raw const PROC_TABLE_PTR };
+    if let Some(table) = unsafe { table.as_ref() } {
+        crate::smp::wake_idle_hart(|| table.has_waiting_work(crate::time::ticks()));
+    }
+}
+
 /// run loopがdispatch loopの開始前と終了後に呼び、`spawn`が複写する
 /// kernel mapping計画を指す。
 ///

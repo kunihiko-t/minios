@@ -170,9 +170,10 @@ pub(crate) fn run_boot_payload(
         arch::riscv64::csr::write_sstatus(sstatus & !SSTATUS_SIE);
         arch::riscv64::csr::write_stvec(__user_trap_entry as *const () as usize);
         // timer割り込みに加えてexternal割り込みもU-mode実行窓へ配送する。
-        // 届いたIRQは`handle_user_trap`のExternal分岐がclaimする。
+        // 届いたIRQは`handle_user_trap`のExternal分岐がclaimする。software
+        // 割り込みは、idleで眠るこのhartを別のhartがIPIで起こすために許可する。
         let sie = arch::riscv64::csr::read_sie();
-        arch::riscv64::csr::write_sie(sie | SIE_STIE | SIE_SEIE);
+        arch::riscv64::csr::write_sie(sie | SIE_STIE | SIE_SEIE | crate::smp::SOFTWARE_INTERRUPT);
         USER_STDIN_STAGING = StdinStaging::new();
     }
 
@@ -286,7 +287,18 @@ pub(crate) fn run_boot_payload(
             );
         }
     }
-    #[cfg(not(feature = "qemu-test-smp-sched"))]
+    #[cfg(feature = "qemu-test-smp-wake")]
+    {
+        // idleで眠っていたhartが、仕事を見つけた別のhartのIPIで起きた
+        // ことの観測marker。tickでしか起きない実装では0のままになる。
+        let wakes = crate::smp::ipi_wakes();
+        if harts == 2 && wakes > 0 {
+            crate::println!("[MINIOS_TEST] smp-wake: ok harts={harts} ipi_wakes={wakes}");
+        } else {
+            crate::println!("[MINIOS_TEST] smp-wake: failed harts={harts} ipi_wakes={wakes}");
+        }
+    }
+    #[cfg(not(any(feature = "qemu-test-smp-sched", feature = "qemu-test-smp-wake")))]
     let _ = harts;
     let after = frames.stats();
     if after != before {
@@ -321,11 +333,11 @@ extern "C" fn secondary_main(hart_id: usize) -> ! {
     // Safety: HSMが起こした直後のS-modeで、このhartだけのCSRを書く。
     // sscratch=0はS-mode実行中を示し、S-modeのtrapをuser trap入口の
     // kernel trap経路へ送る。sstatus.SIEはHSMの規約で0のままであり、
-    // U-mode実行窓のtimer割り込みだけを`sie.STIE`で許可する。
+    // U-mode実行窓のtimer割り込みと、idleを起こすIPIだけを許可する。
     unsafe {
         core::arch::asm!("csrw sscratch, zero", options(nomem, nostack));
         arch::riscv64::csr::write_stvec(__user_trap_entry as *const () as usize);
-        arch::riscv64::csr::write_sie(SIE_STIE);
+        arch::riscv64::csr::write_sie(SIE_STIE | crate::smp::SOFTWARE_INTERRUPT);
     }
     crate::smp::lock();
     let scheduler = SCHEDULER.load(Ordering::Acquire);
@@ -439,12 +451,16 @@ unsafe fn dispatch(scheduler: *mut Scheduler, pid: usize, frames: &mut GlobalFra
         // 戻るたびに消す。processは`on_cpu`の間このhartだけが実行し、
         // `Box`の確保先はtableの詰め直しで動かない。
         unsafe { set_current_process(process) };
-        (
+        let entry = (
             process.context_ptr(),
             process.user_satp(),
             kernel_satp,
             process.kernel_stack_top(),
-        )
+        );
+        // このhartが選んだ後も仕事が残り、もう一方のhartがidleで眠って
+        // いれば、IPIで起こして拾わせる。
+        crate::smp::wake_idle_hart(|| state.table.has_waiting_work(time::ticks()));
+        entry
     };
     time::start_quantum();
     crate::smp::unlock();
@@ -561,20 +577,23 @@ unsafe fn dispatch(scheduler: *mut Scheduler, pid: usize, frames: &mut GlobalFra
 /// trapせず`sip.STIP`がpendingになるだけでtickは進まない。external割り込みも
 /// 同様にSEIPへ積まれ、loop先頭の`console::stdin_pending`がclaimする。
 /// `wfi`はsstatus.SIEに依らずsieで許可されたpending割り込みで起床するため、
-/// UART受信（boot hartだけ）か次のtickで必ず戻る。別のhartがprocessを
-/// 起こしたことには、遅くとも次のtickで気づく。
+/// UART受信（boot hartだけ）、別のhartのIPI、次のtickのどれかで必ず戻る。
+/// 別のhartは、どのhartも手を付けていない仕事を見つけるとIPIを送るため、
+/// 次のtickを待たずに起きる。
 ///
 /// 起床源がpendingのまま残っても、眠る前に必ずBKLを手放す。stdinのbyteを
 /// 別のhartで実行中のprocessが読むまで待つ間、lockを持ったまま回り続けると、
 /// そのprocessのtrapがlockを取れずに止まってしまう。
 #[cfg(target_arch = "riscv64")]
 fn idle() {
+    crate::smp::enter_idle();
     crate::smp::unlock();
-    // Safety: STIE（boot hartはSEIEも）を立てた`wfi`であり、timerか
-    // externalのpending割り込みが起床させる。PLIC未初期化のmachineでは
-    // timer割り込みだけが起床源となる。
+    // Safety: STIEとSSIE（boot hartはSEIEも）を立てた`wfi`であり、timer、
+    // 別のhartのIPI、externalのいずれかのpending割り込みが起床させる。
+    // PLIC未初期化のmachineではexternalは起床源にならない。
     unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
     crate::smp::lock();
+    crate::smp::leave_idle();
     if time::interrupt_pending()
         && let Err(error) = time::handle_interrupt()
     {
