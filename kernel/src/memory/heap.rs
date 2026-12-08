@@ -78,6 +78,11 @@ pub struct Heap {
     init_start: usize,
 }
 
+// Safety: `Heap`が持つpointerは、管理を任された領域の中の空きブロックだけを
+// 指す。hartやthreadに固有の状態は持たないため、値ごと別のhartやthreadへ
+// 渡してよい。共有して使うときの排他は呼び出し側（kernelの`SpinLock`）が担う。
+unsafe impl Send for Heap {}
+
 impl Heap {
     /// 管理領域を持たない空のヒープを作る。`init`するまで`alloc`は失敗する。
     pub const fn empty() -> Self {

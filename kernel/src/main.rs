@@ -205,6 +205,8 @@ use minios_kernel::memory::{
 };
 #[cfg(target_arch = "riscv64")]
 use minios_kernel::process::{Process, ProcessTable};
+#[cfg(target_arch = "riscv64")]
+use minios_kernel::spin::SpinLock;
 #[cfg(all(target_arch = "riscv64", feature = "qemu-test-user-exit"))]
 use minios_kernel::user::run::{RunCompletion, RunOutcome, UserRun};
 #[cfg(target_arch = "riscv64")]
@@ -237,40 +239,21 @@ const UNKNOWN_HART_ID: usize = usize::MAX;
 #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 static BOOT_HART_ID: AtomicUsize = AtomicUsize::new(UNKNOWN_HART_ID);
 
-/// `Heap`をspin lockで包んだglobal allocator。
-/// 単一ハートかつ「割り込みハンドラー内では割り当てない」規約を前提にする。
-/// 割り込み内で割り当てると、lock保持者を待つspinがそのままdeadlockする。
+/// `Heap`を`SpinLock`で包んだglobal allocator。lockはhart間の排他を担うが
+/// 割り込みは止めないため、「割り込みハンドラー内では割り当てない」規約を
+/// 前提にする。割り込み内で割り当てると、同じhartのlock保持者を待つspinが
+/// そのままdeadlockする。
 #[cfg(target_arch = "riscv64")]
-struct KernelHeap {
-    locked: core::sync::atomic::AtomicBool,
-    heap: core::cell::UnsafeCell<minios_kernel::memory::heap::Heap>,
-}
-
-#[cfg(target_arch = "riscv64")]
-// Safety: 単一ハート上で`locked`が排他アクセスを保証する。
-unsafe impl Sync for KernelHeap {}
+struct KernelHeap(SpinLock<minios_kernel::memory::heap::Heap>);
 
 #[cfg(target_arch = "riscv64")]
 impl KernelHeap {
     const fn empty() -> Self {
-        Self {
-            locked: core::sync::atomic::AtomicBool::new(false),
-            heap: core::cell::UnsafeCell::new(minios_kernel::memory::heap::Heap::empty()),
-        }
+        Self(SpinLock::new(minios_kernel::memory::heap::Heap::empty()))
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut minios_kernel::memory::heap::Heap) -> R) -> R {
-        while self
-            .locked
-            .swap(true, core::sync::atomic::Ordering::Acquire)
-        {
-            core::hint::spin_loop();
-        }
-        // Safety: `locked`を取得したためheapへの排他アクセスが成り立つ。
-        let result = f(unsafe { &mut *self.heap.get() });
-        self.locked
-            .store(false, core::sync::atomic::Ordering::Release);
-        result
+        f(&mut self.0.lock())
     }
 
     /// ヒープ領域を登録する。起動直後の一度だけ呼ぶ。
@@ -286,35 +269,23 @@ impl KernelHeap {
         self.with(|heap| unsafe { heap.init(start, len) })
     }
 
-    #[cfg(feature = "qemu-test-heap")]
+    #[cfg(any(feature = "qemu-test-heap", feature = "qemu-test-smp-heap"))]
     fn stats(&self) -> minios_kernel::memory::heap::HeapStats {
         self.with(|heap| heap.stats())
     }
 }
 
-/// `FrameAllocator`をspin lockで包んだ大域frame供給元。
-/// `KernelHeap`と同じ単一ハート・割り込み内不使用の規約を前提にする。
-/// lock順序はheap→framesの一方向だけを許し、frame側の臨界区間は
+/// `FrameAllocator`を`SpinLock`で包んだ大域frame供給元。`init`までは空で、
+/// その間の操作は割り当てずに失敗を返す。`KernelHeap`と同じく割り込み内では
+/// 使わない。lock順序はheap→framesの一方向だけを許し、frame側の臨界区間は
 /// heapを割り当てないbitmap操作に限るため循環しない。
 #[cfg(target_arch = "riscv64")]
-struct LockedFrames {
-    locked: core::sync::atomic::AtomicBool,
-    ready: core::sync::atomic::AtomicBool,
-    allocator: core::cell::UnsafeCell<core::mem::MaybeUninit<FrameAllocator<512>>>,
-}
-
-#[cfg(target_arch = "riscv64")]
-// Safety: 単一ハート上で`locked`が排他アクセスを保証する。
-unsafe impl Sync for LockedFrames {}
+struct LockedFrames(SpinLock<Option<FrameAllocator<512>>>);
 
 #[cfg(target_arch = "riscv64")]
 impl LockedFrames {
     const fn empty() -> Self {
-        Self {
-            locked: core::sync::atomic::AtomicBool::new(false),
-            ready: core::sync::atomic::AtomicBool::new(false),
-            allocator: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),
-        }
+        Self(SpinLock::new(None))
     }
 
     /// 管理範囲を登録する。起動直後の一度だけ呼ぶ。
@@ -323,30 +294,15 @@ impl LockedFrames {
     ///
     /// `FrameAllocator::new`と同じ排他性の契約を呼び出し側が保証する。
     unsafe fn init(&self, base: usize, end: usize) -> Result<(), FrameError> {
-        // Safety: 起動直後の単一実行であり、`ready`公開前に他の参照はない。
+        // Safety: 呼び出し側が`FrameAllocator::new`の契約を保証する。
         let allocator = unsafe { FrameAllocator::new(base, end) }?;
-        // Safety: 同上。
-        unsafe { (*self.allocator.get()).write(allocator) };
-        self.ready
-            .store(true, core::sync::atomic::Ordering::Release);
+        *self.0.lock() = Some(allocator);
         Ok(())
     }
 
+    /// 初期化済みならlockを取ったallocatorで`f`を呼ぶ。未初期化なら`None`。
     fn with<R>(&self, f: impl FnOnce(&mut FrameAllocator<512>) -> R) -> Option<R> {
-        if !self.ready.load(core::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        while self
-            .locked
-            .swap(true, core::sync::atomic::Ordering::Acquire)
-        {
-            core::hint::spin_loop();
-        }
-        // Safety: `locked`を取得し、`ready`以後はallocatorが初期化済みである。
-        let result = f(unsafe { (*self.allocator.get()).assume_init_mut() });
-        self.locked
-            .store(false, core::sync::atomic::Ordering::Release);
-        Some(result)
+        self.0.lock().as_mut().map(f)
     }
 }
 
@@ -383,15 +339,11 @@ impl minios_kernel::memory::frame::FrameSource for GlobalFrames {
     }
 
     fn deallocate_recoverable(&mut self, frame: PhysFrame) -> Result<(), (FrameError, PhysFrame)> {
-        if !GLOBAL_FRAMES
-            .ready
-            .load(core::sync::atomic::Ordering::Acquire)
-        {
-            return Err((FrameError::WrongAllocator, frame));
+        // 未初期化でもframeを呼び出し側へ返せるよう、`with`を通さずに判定する。
+        match GLOBAL_FRAMES.0.lock().as_mut() {
+            Some(frames) => frames.deallocate_recoverable(frame),
+            None => Err((FrameError::WrongAllocator, frame)),
         }
-        GLOBAL_FRAMES
-            .with(|frames| frames.deallocate_recoverable(frame))
-            .expect("allocator is initialized once ready is set")
     }
 
     fn allocator_id(&self) -> u64 {
@@ -905,6 +857,11 @@ pub extern "C" fn kernel_main(hart_id: usize, dtb: usize) -> ! {
         qemu_test::smp_irq::run(hart_id, machine);
     }
 
+    #[cfg(feature = "qemu-test-smp-heap")]
+    {
+        qemu_test::smp_heap::run(hart_id);
+    }
+
     if let Some(payload) = payload {
         payload::run_boot_payload(&kernel_space, &plan, &mut frames, &mut memory, payload);
     }
@@ -1014,7 +971,8 @@ fn fatal_payload_error(arguments: core::fmt::Arguments<'_>) -> ! {
         feature = "qemu-test-smp-boot",
         feature = "qemu-test-smp-timer",
         feature = "qemu-test-smp-ipi",
-        feature = "qemu-test-smp-irq"
+        feature = "qemu-test-smp-irq",
+        feature = "qemu-test-smp-heap"
     )
 ))]
 fn successful_qemu_test_shutdown() -> ! {
@@ -1040,7 +998,8 @@ fn successful_qemu_test_shutdown() -> ! {
         feature = "qemu-test-smp-boot",
         feature = "qemu-test-smp-timer",
         feature = "qemu-test-smp-ipi",
-        feature = "qemu-test-smp-irq"
+        feature = "qemu-test-smp-irq",
+        feature = "qemu-test-smp-heap"
     )
 ))]
 fn fatal_qemu_test(arguments: core::fmt::Arguments<'_>) -> ! {
