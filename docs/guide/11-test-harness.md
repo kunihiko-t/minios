@@ -178,10 +178,11 @@ OpenSBIはどちらのhartでもkernelを起動し得るため、hart 0のcontex
 kernelは`__run_user`でprocessを実行中のhartの数とその最大値、hartごとのdispatch回数を数え、二つのhartが同時にU-modeでprocessを実行し、両方のhartがdispatchした場合だけ`[MINIOS_TEST] smp-sched: ok harts=2 parallel=2`で始まるマーカーを出します。
 harnessはマーカーに加えて、二つの`ProcExit`が終了コード0で届くこと、`spin done`が二回出ること、回収診断が`processes=2`を報告することを要求します。
 secondary hartがschedulerへ参加しない実装では、二つ目のprocessは一つ目の終了を待ってから同じhartで走るため、同時実行数が1のままでマーカーが出ません。
-`smp-wake`も`-smp 2`で起動し、stdin待ちへ入るvictimと、それをkillするkillerの二つのguestをpayloadとして並べます。
-killerは`procinfo`でvictimのstdin待ちを確かめ、もう一方のhartが選べるprocessを失ってidleの`wfi`で眠るのに十分な約30 ms、計算を続けてからkillします。kill後も`clock`以外のsyscallを挟まずに約100 ms計算を続けるため、killerのhartはその間victimを回収できません。
-kernelはidleのhartがIPIで起きた回数を数え、1回以上なら`[MINIOS_TEST] smp-wake: ok harts=2`で始まるマーカーを出します。
-harnessはマーカーに加えて、victimの`ProcExit`（終了コード75）がkillerの`ProcExit`（終了コード0）より先に届くこと、`killer done`が一回出ること、回収診断が`processes=2`を報告することを要求します。
+`smp-wake`も`-smp 2`で起動し、stdin待ちへ入るvictim三つと、それらを一つずつkillするkillerをpayloadとして並べます。
+killerは`procinfo`で三つのvictimのstdin待ちを確かめてから、もう一方のhartが選べるprocessを失ってidleの`wfi`で眠るのに十分な約30 msずつ計算を挟んでkillします。最後のkillの後も約100 ms計算を続けます。その間は`clock`以外のsyscallを挟まないため、killerのhartはvictimを回収できません。
+kernelは、idleのhartが次のtickより先にIPIで起きた回数を数えます。起きたときに`sip`のSSIPが立ち、STIPが立っていない回です。1回以上なら`[MINIOS_TEST] smp-wake: ok harts=2`で始まるマーカーを出します。
+IPIで起きた直後にtickが重なると、どちらで起きたかを見分けられません。最初のIPIの配送はQEMUが経路を初めて翻訳するため1 ms前後かかり、この重なりが起きやすくなります。そのためkillを三回に分けています。
+harnessはマーカーに加えて、三つのvictimの`ProcExit`（終了コード75）が全てkillerの`ProcExit`（終了コード0）より先に届くこと、`killer done`が一回出ること、回収診断が`processes=4`を報告することを要求します。
 IPIを送らない実装でも、眠っていたhartは次のtick（10 ms）で起きて回収します。回収の順序だけではIPIの有無を区別できないため、起床の経路はマーカーで確かめます。
 
 `cargo xtask test --smp 2 net-udp`のように`--smp 2`を付けると、`smp-*`以外のQEMU testも2 hartのQEMU `virt`で起動します。

@@ -3308,14 +3308,14 @@ fn verify_smp_sched_result(
     Ok(output.to_owned())
 }
 
-/// smp-wake検査: killerがstdin待ちのvictimをkillしたとき、idleで眠って
-/// いたもう一方のhartがIPIで起きて回収したことを確かめる。killerはkill
-/// の後も`clock`以外のsyscallを挟まずに計算を続け、自分のhartを手放さない。
-/// そのためvictimの`ProcExit`（code 75 = `EXIT_CODE_KILLED`）がkillerの
-/// `ProcExit`より先に届くことは、killerのhartでなく眠っていたhartが回収した
-/// 証拠になる。tickでも10 ms以内に起きるため、IPIで起きたことはkernelが
-/// 数えた起床回数のmarkerで確かめる。"killer done"、`processes=2`の報告も
-/// 要求する。
+/// smp-wake検査: killerがstdin待ちのvictim三つを一つずつkillしたとき、idleで
+/// 眠っていたもう一方のhartがIPIで起きて回収したことを確かめる。killerは
+/// killの間も後も`clock`以外のsyscallを挟まずに計算を続け、自分のhartを
+/// 手放さない。そのためvictimの`ProcExit`（code 75 = `EXIT_CODE_KILLED`）が
+/// 全てkillerの`ProcExit`より先に届くことは、killerのhartでなく眠っていた
+/// hartが回収した証拠になる。tickでも10 ms以内に起きるため、IPIで起きた
+/// ことは、kernelが次のtickより先のIPI起床を数えたmarkerで確かめる。
+/// "killer done"、`processes=4`の報告も要求する。
 const SMP_WAKE_MARKER: &str = "[MINIOS_TEST] smp-wake: ok harts=2";
 
 fn verify_smp_wake_result(
@@ -3357,10 +3357,17 @@ fn verify_smp_wake_result(
         .filter(|window| *window == DONE)
         .count();
     let summary_ok = last_diagnostic
-        .strip_prefix("\r\nMiniOS payload: ok processes=2 switches=")
+        .strip_prefix("\r\nMiniOS payload: ok processes=4 switches=")
         .and_then(|text| text.trim().parse::<usize>().ok())
         .is_some();
-    if exits != [(1, 75), (0, 0)] || done != 1 || !summary_ok || !output.contains(SMP_WAKE_MARKER) {
+    let killer_last = exits.last() == Some(&(0, 0));
+    exits.sort_unstable();
+    if exits != [(0, 0), (1, 75), (2, 75), (3, 75)]
+        || !killer_last
+        || done != 1
+        || !summary_ok
+        || !output.contains(SMP_WAKE_MARKER)
+    {
         return Err(invalid());
     }
     Ok(output.to_owned())
@@ -3698,7 +3705,8 @@ impl PayloadBundle {
         Self::create_with(smp_sched_bundle_bytes(&spin)?)
     }
 
-    /// smp-wake検査用: killer（pid 0）とstdin待ちのvictim（pid 1）を並べる。
+    /// smp-wake検査用: killer（pid 0）と、stdin待ちのvictim三つ（pid 1から3）を
+    /// 並べる。
     fn create_smp_wake() -> Result<Self, QemuError> {
         let killer = built_bin_elf_bytes(crate::guest::GUEST_SMP_WAKE)?;
         let victim = built_bin_elf_bytes(crate::guest::GUEST_SCHED_R)?;
@@ -3709,7 +3717,17 @@ impl PayloadBundle {
                 elf: &killer,
             },
             crate::bundle::BundleImage {
-                name: "victim",
+                name: "victim1",
+                args: &[],
+                elf: &victim,
+            },
+            crate::bundle::BundleImage {
+                name: "victim2",
+                args: &[],
+                elf: &victim,
+            },
+            crate::bundle::BundleImage {
+                name: "victim3",
                 args: &[],
                 elf: &victim,
             },
@@ -5778,10 +5796,10 @@ mod tests {
     }
 
     // Catches an smp-wake run whose idle hart was never woken by an IPI, whose
-    // victim was reaped only after the killer gave up its hart, which lost an
+    // victims were reaped only after the killer gave up its hart, which lost an
     // exit, or which did not finish the killer.
     #[test]
-    fn smp_wake_verification_requires_the_ipi_marker_and_an_early_reap() {
+    fn smp_wake_verification_requires_the_ipi_marker_and_early_reaps() {
         let frame = |kind: u8, payload: &[u8]| -> String {
             let mut bytes = b"MCF1".to_vec();
             bytes.push(kind);
@@ -5791,55 +5809,50 @@ mod tests {
             String::from_utf8_lossy(&bytes).into_owned()
         };
         let proc_exit = |pid: u32, code: u32| frame(8, &ProcExitPayload { pid, code }.encode());
+        // `exits`は届いた順に並べる。"killer done"はkillerの終了の直前に出る。
         let run = |marker: &str, exits: &[(u32, u32)], done: usize| {
             let mut output = String::from("OpenSBI\n");
             output.push_str(&String::from_utf8_lossy(PAYLOAD_READY_FRAME));
             output.push_str(&frame(6, b"MiniOS sched: spawned pid=0 name=killer\n"));
-            output.push_str(&frame(6, b"MiniOS sched: spawned pid=1 name=victim\n"));
-            output.push_str(&frame(2, b"r1\n"));
-            let (victim, killer): (Vec<_>, Vec<_>) = exits.iter().partition(|(pid, _)| *pid == 1);
-            for &(pid, code) in &victim {
-                output.push_str(&proc_exit(pid, code));
+            for pid in 1..=3 {
+                output.push_str(&frame(
+                    6,
+                    format!("MiniOS sched: spawned pid={pid} name=victim{pid}\n").as_bytes(),
+                ));
+                output.push_str(&frame(2, b"r1\n"));
             }
-            for _ in 0..done {
-                output.push_str(&frame(2, b"killer done\n"));
-            }
-            for &(pid, code) in &killer {
+            for &(pid, code) in exits {
+                if pid == 0 {
+                    for _ in 0..done {
+                        output.push_str(&frame(2, b"killer done\n"));
+                    }
+                }
                 output.push_str(&proc_exit(pid, code));
             }
             output.push_str(&frame(6, format!("{marker}\r\n").as_bytes()));
             output.push_str(&frame(
                 6,
-                b"\r\nMiniOS payload: ok processes=2 switches=2\n",
+                b"\r\nMiniOS payload: ok processes=4 switches=3\n",
             ));
             output
         };
-        let woken = "[MINIOS_TEST] smp-wake: ok harts=2 ipi_wakes=1";
+        let woken = "[MINIOS_TEST] smp-wake: ok harts=2 ipi_wakes=3";
+        let reaped_early = [(1, 75), (2, 75), (3, 75), (0, 0)];
         assert_eq!(
-            verify_smp_wake_result(TEST_COMMAND, Some(0), &run(woken, &[(1, 75), (0, 0)], 1))
+            verify_smp_wake_result(TEST_COMMAND, Some(0), &run(woken, &reaped_early, 1))
                 .map(|_| ()),
             Ok(())
         );
 
-        // killerの終了後に回収された列は、眠っていたhartが起きていない。
-        let mut late = String::from("OpenSBI\n");
-        late.push_str(&String::from_utf8_lossy(PAYLOAD_READY_FRAME));
-        late.push_str(&frame(2, b"killer done\n"));
-        late.push_str(&proc_exit(0, 0));
-        late.push_str(&proc_exit(1, 75));
-        late.push_str(&frame(6, format!("{woken}\r\n").as_bytes()));
-        late.push_str(&frame(
-            6,
-            b"\r\nMiniOS payload: ok processes=2 switches=2\n",
-        ));
-
         let ticked = "[MINIOS_TEST] smp-wake: failed harts=2 ipi_wakes=0";
         for output in [
-            run(ticked, &[(1, 75), (0, 0)], 1),
-            late,
-            run(woken, &[(0, 0)], 1),
-            run(woken, &[(1, 3), (0, 0)], 1),
-            run(woken, &[(1, 75), (0, 0)], 0),
+            // IPIで起きたhartがいない。
+            run(ticked, &reaped_early, 1),
+            // 最後のvictimがkillerの終了後に回収された。
+            run(woken, &[(1, 75), (2, 75), (0, 0), (3, 75)], 1),
+            run(woken, &[(1, 75), (2, 75), (0, 0)], 1),
+            run(woken, &[(1, 75), (2, 3), (3, 75), (0, 0)], 1),
+            run(woken, &reaped_early, 0),
         ] {
             assert!(matches!(
                 verify_smp_wake_result(TEST_COMMAND, Some(0), &output),
@@ -5847,7 +5860,7 @@ mod tests {
             ));
         }
         assert!(matches!(
-            verify_smp_wake_result(TEST_COMMAND, Some(1), &run(woken, &[(1, 75), (0, 0)], 1)),
+            verify_smp_wake_result(TEST_COMMAND, Some(1), &run(woken, &reaped_early, 1)),
             Err(QemuError::Failed { .. })
         ));
     }

@@ -289,8 +289,9 @@ pub(crate) fn run_boot_payload(
     }
     #[cfg(feature = "qemu-test-smp-wake")]
     {
-        // idleで眠っていたhartが、仕事を見つけた別のhartのIPIで起きた
-        // ことの観測marker。tickでしか起きない実装では0のままになる。
+        // idleで眠っていたhartが、仕事を見つけた別のhartのIPIで、次の
+        // tickより先に起きたことの観測marker。tickでしか起きない実装では
+        // 0のままになる。
         let wakes = crate::smp::ipi_wakes();
         if harts == 2 && wakes > 0 {
             crate::println!("[MINIOS_TEST] smp-wake: ok harts={harts} ipi_wakes={wakes}");
