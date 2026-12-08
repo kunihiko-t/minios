@@ -83,7 +83,8 @@ impl FusedIterator for Args {}
 /// `_start`と`panic_handler`を生成し、`$main`を入口にする。
 ///
 /// `$main`は`fn(Args) -> i32`で、戻り値が`exit`の終了codeになる。panicは
-/// `FAILURE_EXIT`（70）で終了する。初期`sp`はkernelが16 byte整列済みで、
+/// 場所と内容をstderrへ書いてから`FAILURE_EXIT`（70）で終了する。
+/// 初期`sp`はkernelが16 byte整列済みで、
 /// `a0=argc`と`a1=argv`は第一・第二引数としてそのまま内部の入口関数へ流れる。
 #[macro_export]
 macro_rules! entry {
@@ -109,7 +110,8 @@ macro_rules! entry {
         }
 
         #[panic_handler]
-        fn __minios_guest_panic(_info: &::core::panic::PanicInfo<'_>) -> ! {
+        fn __minios_guest_panic(info: &::core::panic::PanicInfo<'_>) -> ! {
+            $crate::io::_report_panic(info);
             $crate::process::exit($crate::FAILURE_EXIT)
         }
     };

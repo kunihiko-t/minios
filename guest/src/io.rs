@@ -79,6 +79,25 @@ pub fn _print(fd: usize, args: fmt::Arguments<'_>) {
     }
 }
 
+/// panicの場所と内容をstderrへ1回だけ書く。`entry!`のpanic handlerが
+/// 終了前に呼ぶ。書けなくても再panicせず、書く途中のpanicで再び呼ばれた
+/// 場合は何もしないので、handlerはそのまま`FAILURE_EXIT`で終われる。
+#[doc(hidden)]
+pub fn _report_panic(info: &core::panic::PanicInfo<'_>) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if REPORTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let mut buffer = LineBuffer {
+        fd: STDERR,
+        len: 0,
+        bytes: [0; PRINT_BUFFER_LEN],
+    };
+    let _ = writeln!(buffer, "{info}").and_then(|()| buffer.flush());
+}
+
 #[doc(hidden)]
 pub const _STDOUT: usize = STDOUT;
 #[doc(hidden)]

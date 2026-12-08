@@ -56,7 +56,8 @@ kernelは`write` 1回を1 frameとしてhostへ送りますが、`core::fmt`は1
 [`fs`](../../guest/src/fs.rs)の`File`は`open`、`create`、`read`、`write`、`seek`、`pread`、`pwrite`、`stat`を持ち、dropで`close`します。
 [`process`](../../guest/src/process.rs)は`spawn`、`wait`、`exec`、`exit`、`pipe`、`dup2`などを提供します。
 失敗は負のerrnoを包んだ`Errno`として`Result`で返ります。
-panic handlerは終了code70で`exit`するため、`unwrap`や`assert!`の失敗も70になり、沈黙した停止や未定義の継続を作りません。
+panic handlerはpanicの場所と内容（`panicked at <file>:<行>:<列>:`の行に続くmessage）をstderrへ1回書いてから終了code70で`exit`します。
+`unwrap`や`assert!`の失敗も70になって失敗した場所がhost側の出力に残り、沈黙した停止や未定義の継続を作りません。
 
 第二のguestは[`guest/src/bin/stdin_cat.rs`](../../guest/src/bin/stdin_cat.rs)にあります。
 `sys_read`は`a0=0`（`STDIN`）、`a1=pointer`、`a2=len`、`a7=3`で`ecall`し、読んだbyte数、EOFの0、負のerrnoを受けます。
