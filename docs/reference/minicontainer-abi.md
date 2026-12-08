@@ -3,7 +3,7 @@
 この文書は、MiniOSとMiniContainerが共有するMiniContainer Guest ABI v1を定義します。
 整数は、特記しない限りlittle-endianで表現します。
 このABIの公開型と定数は`minios-abi` crateにあります。
-現行のminorは2であり、1.0と1.1との互換規約は末尾の互換性規約にまとめます。
+現行のminorは3（`minios-abi` 0.3.0）です。minorごとに加わった内容と、1.0から1.2との互換規約は末尾の互換性規約にまとめます。
 
 ## MiniBundle v1
 
@@ -15,7 +15,7 @@ Rustの構造体をそのままメモリーへ配置せず、各fieldを次のof
 | ---: | ---: | --- | --- |
 | 0 | 8 | `magic` | ASCII `MINICTR`と末尾NUL |
 | 8 | 2 | `abi_major` | `1` |
-| 10 | 2 | `abi_minor` | `2`。decoderは自身以下のminorを受理する |
+| 10 | 2 | `abi_minor` | `3`。decoderは自身以下のminorを受理する |
 | 12 | 2 | `header_len` | `96` |
 | 14 | 2 | `flags` | `0` |
 | 16 | 8 | `total_len` | headerを含むbundle全体の長さ |
@@ -121,7 +121,7 @@ EOFはstickyであり、EOF以後の`STDIN` frameが届いても入力は戻り�
 | 0 | 2 | `abi_major` | `u16` little-endian |
 | 2 | 2 | `abi_minor` | `u16` little-endian |
 
-したがって、ABI 1.2の`READY` payloadは`01 00 02 00`です。
+したがって、ABI 1.3の`READY` payloadは`01 00 03 00`です。
 ホストは`READY`のminorが1以上のときだけ`STDIN` frameを送ります。
 
 `PROC_EXIT` payloadの8バイトは、次の順序で符号なし整数を格納します。
@@ -185,11 +185,11 @@ syscall番号は`a7`、引数は`a0..a5`、戻り値は`a0`へ置きます。
 | 29 | `socket` | なし | UDP socketを開き、socket index（0から採番）を返す。file fdとは別の名前空間で、table満杯は`EMFILE`、network device未接続は`ENODEV` |
 | 30 | `sendto` | `a0=sock`、`a1=buffer pointer`、`a2=length`、`a3=sockaddr pointer` | `a1`の`a2` byteを`a3`の`SockAddr`宛にUDP datagramとして送る。戻り値は送信byte数。負のerrnoは`EBADF`/`EINVAL`/`EFAULT`/`ENODEV`/`EIO` |
 | 31 | `recvfrom` | `a0=sock`、`a1=buffer pointer`、`a2=length`、`a3=sockaddr pointer` | 受信queueから1 datagramを`a1`へ最大`a2` byte取り、`a3`へ送信元`SockAddr`を8 byteで書き戻す。戻り値は受信byte数。queueが空なら`waitpid`と同じ巻き戻し規約でcallerをblockし、datagram到着で同じecallが再実行される。負のerrnoは`EBADF`/`EINVAL`/`EFAULT`/`ENODEV`/`EIO` |
+| 32 | `fcntl` | `a0=fd`、`a1=command`、`a2=flags` | fdのfd flagを読み書きする。`a1`=`F_GETFD`（1）は現在のflag（`FD_CLOEXEC`（1）か0）を返し、`a1`=`F_SETFD`（2）は`a2`のflagを設定して0を返す。負のerrnoは`EBADF`（未割当か範囲外のfd）/`EINVAL`（未知のcommandか`FD_CLOEXEC`以外のflag bit） |
 | 33 | `chdir` | `a0=path pointer`、`a1=path length` | `path`のdirectoryを呼び出しprocessの作業directoryにして0を返す。負のerrnoは`ENOENT`/`ENOTDIR`/`EINVAL`/`EFAULT` |
 | 34 | `getcwd` | `a0=buffer pointer`、`a1=buffer length` | 作業directoryを`/`始まりの絶対pathとして`a0`へ書き、書いたbyte数を返す（NUL終端しない）。bufferが短いか長さ0なら`EINVAL`、書けなければ`EFAULT` |
 | 35 | `realtime` | なし | Unix epoch（1970-01-01 00:00:00 UTC）からの経過時間をmillisecondで返す。起動時にRTCを1回読み、以後は`time` CSRで進める。RTCを持たないmachineでは`ENODEV` |
 | 36 | `procinfo` | `a0=index`、`a1=out pointer` | process tableの`index`番目（pidの小さい順）のprocessを`a1`のuser bufferへ44 byteの`ProcInfo`として書き込み、`PROCINFO_LEN`（44）を返す。indexが末尾を越えれば0。負のerrnoは`EFAULT`/`ENOSYS`（process tableの無い単一processの経路） |
-| 32 | `fcntl` | `a0=fd`、`a1=command`、`a2=flags` | fdのfd flagを読み書きする。`a1`=`F_GETFD`（1）は現在のflag（`FD_CLOEXEC`（1）か0）を返し、`a1`=`F_SETFD`（2）は`a2`のflagを設定して0を返す。負のerrnoは`EBADF`（未割当か範囲外のfd）/`EINVAL`（未知のcommandか`FD_CLOEXEC`以外のflag bit） |
 
 `write`は、対象範囲がユーザー空間の読み取り可能ページにすべて含まれることを要求します。
 `read`は、対象範囲がユーザー空間の書き込み可能ページにすべて含まれることを要求し、範囲の検証を通ってから入力を消費します。
@@ -333,11 +333,27 @@ guestは書き換え前のスタックを読み取り専用の初期データと
 ## 互換性規約
 
 BootHeader decoderは`abi_major=1`かつ自身以下の`abi_minor`を受理します。
-現行kernelは1.0から1.2までのbundleをどれも実行でき、既存ホストの1.0 bundleと共存します。
+現行kernelは1.0から1.3までのbundleをどれも実行でき、既存ホストの1.0 bundleと共存します。
 header長、magic、flags、reserved、range layoutは表の値と規約どおりでなければなりません。
 Control frame decoderは定義済みの八つのkindだけを受理します。
 この文書にないfield、syscall番号、frame種別、非ゼロの予約値は推測して解釈しません。
 ホストは`READY`のminorで対応ABIを判定し、minor 0の相手へ`STDIN`を送りません。
 MiniOS release候補とMiniContainer release候補は、固定した相手のrelease artifactに対するABI互換性試験を通過してから公開します。
+
+### minorごとの追加
+
+minorは機能を足すときだけ上げ、既存のheader、frame、syscallの意味とbyte配置は変えません。
+
+| minor | `minios-abi` | 追加した内容 |
+| ---: | --- | --- |
+| 0 | 0.1.0、0.1.1 | MiniBundle v1、manifest v1、`READY`/`STDOUT`/`STDERR`/`EXIT`/`GUEST_ERROR`/`DIAGNOSTIC` frame、`write`（1）と`exit`（2） |
+| 1 | 0.2.0（minor 2と同時に公開） | `STDIN` frame（kind 7）と`read`（3） |
+| 2 | 0.2.0 | `PROC_EXIT` frame（kind 8）とmanifest v2（1 bundleに最大4 image） |
+| 3 | 0.3.0 | syscall 4から36（FAT32のfile・directory操作、`spawn`/`exec`/`waitpid`/`kill`、`pipe`/`dup2`/`fcntl`、`sbrk`、`clock`/`sleep`/`yield`、UDP socket、`chdir`/`getcwd`、`realtime`、`procinfo`）と、それらが使う定数と構造体（`Stat`、`DirEnt`、`SockAddr`、`ProcInfo`、`FD_TABLE_LEN`、errnoなど） |
+
+minor 3はheaderとframeを変えず、syscallだけを足します。
+1.2以前のkernelは4以上のsyscall番号に`ENOSYS`を返すため、guestは`ENOSYS`で機能の有無を判別できます。
+file系のsyscallはblock device、socket系はnetwork deviceが無いmachineでは`ENODEV`を返します。
+ホストは自身のminor以下の`READY`だけを受理するため、minor 3のkernelを使うホストは`minios-abi` 0.3.0以降へ更新します。
 
 [全体構成](architecture.md) | [QEMU `virt`のメモリーマップ](memory-map.md)

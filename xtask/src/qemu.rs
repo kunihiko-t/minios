@@ -40,9 +40,9 @@ const NET_PING_MARKER: &str = "[MINIOS_TEST] net-ping: ok";
 const SMP_BOOT_MARKER: &str = "[MINIOS_TEST] smp-boot: ok";
 const SMP_TIMER_MARKER: &str = "[MINIOS_TEST] smp-timer: ok";
 const SMP_IPI_MARKER: &str = "[MINIOS_TEST] smp-ipi: ok";
-const PAYLOAD_READY_FRAME: &[u8] = b"MCF1\x01\0\0\0\x04\0\0\0\x01\0\x02\0";
+const PAYLOAD_READY_FRAME: &[u8] = b"MCF1\x01\0\0\0\x04\0\0\0\x01\0\x03\0";
 /// Ready frameと同じbyte列の`&str`。live出力のwindow照合で待つ。
-const PAYLOAD_READY_TEXT: &str = "MCF1\x01\0\0\0\x04\0\0\0\x01\0\x02\0";
+const PAYLOAD_READY_TEXT: &str = "MCF1\x01\0\0\0\x04\0\0\0\x01\0\x03\0";
 /// payload-stdin検査の入力。2 frameのbyte列とEOFのStdin frameである。
 const STDIN_TEST_FRAMES: &[u8] =
     b"MCF1\x07\0\0\0\x02\0\0\0abMCF1\x07\0\0\0\x04\0\0\0cdefMCF1\x07\0\0\0\0\0\0\0";
