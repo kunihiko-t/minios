@@ -751,13 +751,17 @@ pub extern "C" fn kernel_main(hart_id: usize, dtb: usize) -> ! {
     let plan = plan
         .with_device_pages(&machine.virtio_mmio[..machine.virtio_mmio_count])
         .unwrap_or_else(|error| panic!("invalid device mapping plan: {error:?}"));
-    // PLICのMMIO pageはUART割り込みのclaim/completeに必要なため、device
-    // slotとは別の専用slotでS-mode R+Wとしてmapする。
-    let plan = if machine.plic_base != 0 {
-        plan.with_plic_page(machine.plic_base)
-            .unwrap_or_else(|error| panic!("invalid plic mapping plan: {error:?}"))
-    } else {
-        plan
+    // PLICのMMIO窓はUART割り込みのclaim/completeに必要なため、device
+    // slotとは別の専用slotでS-mode R+Wとしてmapする。窓はboot hartの
+    // S-mode context（FDTの`interrupts-extended`が示す番号）のclaim blockまで
+    // 含める。`-smp 2`ではOpenSBIがhart 1でkernelを起動することがあり、
+    // そのときcontextはhart 0の1ではなく3になる。
+    let plic_context = machine.plic_s_context(hart_id);
+    let plan = match plic_context {
+        Some(context) => plan
+            .with_plic_page(machine.plic_base, context)
+            .unwrap_or_else(|error| panic!("invalid plic mapping plan: {error:?}")),
+        None => plan,
     };
     // Safety: QEMU virt exposes managed_memory_start..machine.managed_end()
     // as valid RAM. Bare translation reaches it by identity before satp
@@ -797,11 +801,12 @@ pub extern "C" fn kernel_main(hart_id: usize, dtb: usize) -> ! {
     if let Err(error) = time::init(machine.timebase_hz) {
         fatal_timer_error("initial schedule", error);
     }
-    // PLICを持つmachine記述ではUARTの受信割り込みをS-modeへ配送し、
-    // 待機窓を`wfi`で眠らせられるようにする。PLICの無いmachineでは
-    // 割り込み経路を立てず、全てpollingのまま動く。
-    if machine.plic_base != 0 {
-        drivers::plic::init(machine.plic_base);
+    // boot hartのS-mode contextが分かるmachine記述ではUARTの受信割り込みを
+    // そのcontextへ配送し、待機窓を`wfi`で眠らせられるようにする。PLICが
+    // 無いか、boot hartのcontextを記述しないmachineでは割り込み経路を立てず、
+    // 全てpollingのまま動く。
+    if let Some(context) = plic_context {
+        drivers::plic::init(machine.plic_base, context);
         drivers::plic::enable(drivers::plic::UART_IRQ);
         drivers::uart::Uart::for_target().enable_rx_interrupt();
         const SIE_SEIE: usize = 1 << 9;
@@ -815,12 +820,12 @@ pub extern "C" fn kernel_main(hart_id: usize, dtb: usize) -> ! {
     }
     #[cfg(feature = "qemu-test-irq-uart")]
     {
-        // PLIC経路のread-back診断。base=0はFDTでPLIC未検出、enable/priority/
-        // ierの値は割り込み経路が実際に立ったかを示す。
-        let (base, enable, threshold, priority) = drivers::plic::debug_state();
+        // PLIC経路のread-back診断。base=0はFDTでPLICかboot hartのcontextが
+        // 未検出、enable/priority/ierの値は割り込み経路が実際に立ったかを示す。
+        let (base, context, enable, threshold, priority) = drivers::plic::debug_state();
         let ier = drivers::uart::Uart::for_target().ier();
         crate::println!(
-            "[MINIOS_TEST] plic: base={base:#x} enable={enable:#x} threshold={threshold} priority={priority} ier={ier:#x}"
+            "[MINIOS_TEST] plic: base={base:#x} context={context} enable={enable:#x} threshold={threshold} priority={priority} ier={ier:#x}"
         );
     }
     crate::println!("[ok] timer");
@@ -893,6 +898,11 @@ pub extern "C" fn kernel_main(hart_id: usize, dtb: usize) -> ! {
     #[cfg(feature = "qemu-test-smp-ipi")]
     {
         qemu_test::smp_ipi::run(hart_id);
+    }
+
+    #[cfg(feature = "qemu-test-smp-irq")]
+    {
+        qemu_test::smp_irq::run(hart_id, machine);
     }
 
     if let Some(payload) = payload {
@@ -1003,7 +1013,8 @@ fn fatal_payload_error(arguments: core::fmt::Arguments<'_>) -> ! {
         feature = "qemu-test-net-ping",
         feature = "qemu-test-smp-boot",
         feature = "qemu-test-smp-timer",
-        feature = "qemu-test-smp-ipi"
+        feature = "qemu-test-smp-ipi",
+        feature = "qemu-test-smp-irq"
     )
 ))]
 fn successful_qemu_test_shutdown() -> ! {
@@ -1028,7 +1039,8 @@ fn successful_qemu_test_shutdown() -> ! {
         feature = "qemu-test-net-ping",
         feature = "qemu-test-smp-boot",
         feature = "qemu-test-smp-timer",
-        feature = "qemu-test-smp-ipi"
+        feature = "qemu-test-smp-ipi",
+        feature = "qemu-test-smp-irq"
     )
 ))]
 fn fatal_qemu_test(arguments: core::fmt::Arguments<'_>) -> ! {

@@ -9,7 +9,8 @@
     feature = "qemu-test-net-ping",
     feature = "qemu-test-smp-boot",
     feature = "qemu-test-smp-timer",
-    feature = "qemu-test-smp-ipi"
+    feature = "qemu-test-smp-ipi",
+    feature = "qemu-test-smp-irq"
 ))]
 use super::*;
 
@@ -904,7 +905,8 @@ fn fatal_memory_test() -> ! {
     any(
         feature = "qemu-test-smp-boot",
         feature = "qemu-test-smp-timer",
-        feature = "qemu-test-smp-ipi"
+        feature = "qemu-test-smp-ipi",
+        feature = "qemu-test-smp-irq"
     )
 ))]
 pub(crate) mod smp {
@@ -942,6 +944,12 @@ pub(crate) mod smp {
         )
     }
 
+    /// `-smp 2`でboot側でない方のhart id。OpenSBIはどちらのhartでもkernelを
+    /// 起動し得るため、boot hartから決める。
+    pub(crate) fn secondary_of(boot_hart: usize) -> usize {
+        if boot_hart == 0 { 1 } else { 0 }
+    }
+
     /// QEMU `virt`の`-smp 2`でboot側でないhartを起動し、`a0`=hart idを
     /// 保ったまま`main`へ入らせる。戻り値は起動したhart id。
     pub(crate) fn start(
@@ -949,7 +957,7 @@ pub(crate) mod smp {
         main: extern "C" fn(usize) -> !,
     ) -> Result<usize, arch::riscv64::sbi::SbiError> {
         SECONDARY_MAIN.store(main as usize, Ordering::Relaxed);
-        let secondary = if boot_hart == 0 { 1 } else { 0 };
+        let secondary = secondary_of(boot_hart);
         // Safety: SECONDARY_STACKはこのtest専用の静的領域で、起動される
         // secondary hartだけがstackとして使う。参照は作らずraw pointerで
         // 渡す。
@@ -1202,6 +1210,127 @@ pub(crate) mod smp_ipi {
             fatal_qemu_test(format_args!("smp-ipi: wrong hart id"));
         }
         crate::println!("[MINIOS_TEST] smp-ipi: ok");
+        successful_qemu_test_shutdown()
+    }
+}
+
+#[cfg(all(target_arch = "riscv64", feature = "qemu-test-smp-irq"))]
+pub(crate) mod smp_irq {
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+    use minios_kernel::fdt::MachineSpec;
+
+    use super::smp;
+    use super::*;
+
+    const SIE_SEIE: usize = 1 << 9;
+    const SIP_SEIP: usize = 1 << 9;
+
+    /// boot hartが`hart_start`の前に書く受け取り設定。`CONTEXT`をRelease
+    /// storeで最後に公開し、secondaryはそれをAcquireで読んでから残りを読む。
+    static CONTEXT: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static RTC_BASE: AtomicUsize = AtomicUsize::new(0);
+    static RTC_IRQ: AtomicU32 = AtomicU32::new(0);
+    /// secondaryがclaimしたsource番号。
+    static CLAIMED: AtomicU32 = AtomicU32::new(0);
+    static DONE: AtomicBool = AtomicBool::new(false);
+
+    /// secondary hartが自分のS-mode contextだけにRTC sourceを開き、alarmを
+    /// 過去の時刻で発火させて、自分の`sip.SEIP`が立つのを待つ。`sstatus.SIE`は
+    /// 0のままなのでtrapには入らず、`sie.SEIE`の割り込みがpendingになると
+    /// `wfi`が戻る。contextを取り違えると割り込みは別hartへ届き、このhartの
+    /// `SEIP`は立たない。secondaryはbare mode（satp=0）で動くため、boot hartが
+    /// mapしないRTCのregisterにも直接触れる。
+    extern "C" fn secondary_main(hart_id: usize) -> ! {
+        use arch::riscv64::csr;
+
+        let context = drivers::plic::Context::new(CONTEXT.load(Ordering::Acquire));
+        let rtc = RTC_BASE.load(Ordering::Relaxed);
+        context.open();
+        context.enable(RTC_IRQ.load(Ordering::Relaxed));
+        // Safety: `sstatus.SIE`は0のまま`SEIE`だけを立てる。trapは起きず、
+        // `wfi`の起床条件が増えるだけである。
+        unsafe { csr::write_sie(csr::read_sie() | SIE_SEIE) };
+        // Safety: `rtc`はFDTが報告したGoldfish RTCのMMIO baseで、このhartは
+        // bare modeなので物理addressのまま書ける。
+        unsafe { drivers::goldfish_rtc::raise_alarm_now(rtc) };
+        while csr::read_sip() & SIP_SEIP == 0 {
+            // Safety: `SEIE`を立てた`wfi`なので、external割り込みのpendingで戻る。
+            unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
+        }
+        let source = context.claim();
+        // Safety: 上と同じRTC registerである。level割り込みなので、lineを
+        // 下げてからcompleteしないと同じsourceが再びpendingになる。
+        unsafe { drivers::goldfish_rtc::clear_alarm_interrupt(rtc) };
+        if source != 0 {
+            context.complete(source);
+        }
+        // Safety: 立てた`SEIE`を降ろし、park中の`wfi`を起こさないようにする。
+        unsafe { csr::write_sie(csr::read_sie() & !SIE_SEIE) };
+        crate::println!(
+            "[MINIOS_TEST] smp-irq: secondary claimed source={source} hart={hart_id} context={}",
+            context.index()
+        );
+        CLAIMED.store(source, Ordering::Relaxed);
+        DONE.store(true, Ordering::Release);
+        loop {
+            // Safety: `sie`の割り込みは全て降ろしてあり、`wfi`は参照を持たない。
+            unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
+        }
+    }
+
+    /// `-smp 2`環境で、secondary hartがFDTの`interrupts-extended`から引いた
+    /// 自分のS-mode contextでPLIC割り込み（Goldfish RTCのalarm）をclaimする
+    /// ことをdeadline内に観測する。どちらのhartでbootしても、boot hartとは
+    /// 別のcontextを使うことも確かめる。
+    pub(crate) fn run(boot_hart: usize, machine: &MachineSpec) {
+        let secondary = smp::secondary_of(boot_hart);
+        if machine.rtc_base == 0 || machine.rtc_irq == 0 {
+            fatal_qemu_test(format_args!(
+                "smp-irq: no goldfish RTC interrupt in the FDT"
+            ));
+        }
+        let (Some(boot_context), Some(context)) = (
+            machine.plic_s_context(boot_hart),
+            machine.plic_s_context(secondary),
+        ) else {
+            fatal_qemu_test(format_args!(
+                "smp-irq: no S-mode PLIC context for hart {boot_hart} or {secondary}"
+            ));
+        };
+        if boot_context == context {
+            fatal_qemu_test(format_args!(
+                "smp-irq: harts {boot_hart} and {secondary} share PLIC context {context}"
+            ));
+        }
+        RTC_BASE.store(machine.rtc_base, Ordering::Relaxed);
+        RTC_IRQ.store(machine.rtc_irq, Ordering::Relaxed);
+        CONTEXT.store(context, Ordering::Release);
+        if let Err(error) = smp::start(boot_hart, secondary_main) {
+            fatal_qemu_test(format_args!(
+                "smp-irq: hart_start boot={boot_hart}: {error:?}"
+            ));
+        }
+        let deadline = time::ticks() + 100;
+        while !DONE.load(Ordering::Acquire) {
+            if time::ticks() >= deadline {
+                fatal_qemu_test(format_args!(
+                    "smp-irq: hart {secondary} saw no interrupt on context {context} (pending={})",
+                    drivers::plic::is_pending(machine.rtc_irq)
+                ));
+            }
+        }
+        let claimed = CLAIMED.load(Ordering::Relaxed);
+        if claimed != machine.rtc_irq {
+            fatal_qemu_test(format_args!(
+                "smp-irq: hart {secondary} claimed source {claimed}, expected {}",
+                machine.rtc_irq
+            ));
+        }
+        crate::println!(
+            "[MINIOS_TEST] smp-irq: boot hart={boot_hart} context={boot_context} secondary hart={secondary} context={context}"
+        );
+        crate::println!("[MINIOS_TEST] smp-irq: ok");
         successful_qemu_test_shutdown()
     }
 }

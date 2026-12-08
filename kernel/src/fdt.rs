@@ -29,6 +29,15 @@ const MAX_DEPTH: usize = 8;
 /// node名とproperty名の読み取り上限。QEMUが出す名前はすべてこれより短い。
 const MAX_NAME: usize = 64;
 
+/// PLIC contextを記録するhart idの上限。MiniOSはこれ以上のhart idでは
+/// 動かないため、`interrupts-extended`のうち該当hartを指す組は読み飛ばす。
+pub const PLIC_HARTS_MAX: usize = 8;
+/// PLIC仕様が定めるcontext数の上限。これ以上の位置にある組は採らない。
+const PLIC_CONTEXTS_MAX: usize = 15_872;
+/// RISC-Vの割り込みcauseでS-mode external割り込みを表す番号。PLICの
+/// `interrupts-extended`は各contextを`<cpu-intcのphandle cause>`で記述する。
+const IRQ_S_EXT: u32 = 9;
+
 const HEADER_LEN: usize = 40;
 
 /// DTBから取り出したmachine記述。
@@ -53,10 +62,17 @@ pub struct MachineSpec {
     /// PLICを持たないmachine記述では0となり、その場合kernelは割り込み
     /// 経路を初期化せずpollingだけで動く。
     pub plic_base: usize,
+    /// PLICの`interrupts-extended`から読んだ、hart idごとのS-mode context番号。
+    /// indexがhart id（[`PLIC_HARTS_MAX`]未満）で、FDTがそのhartのS-mode
+    /// external割り込みを記述しない場合は`None`。
+    pub plic_s_contexts: [Option<usize>; PLIC_HARTS_MAX],
     /// `google,goldfish-rtc`互換の先頭nodeのregベース。RTCを持たない
     /// machine記述では0となり、kernelは実時刻を返せない（`realtime`が
     /// `ENODEV`）。
     pub rtc_base: usize,
+    /// `rtc_base`のnodeが持つ`interrupts`の先頭cell（PLIC source番号）。
+    /// RTCが無いか`interrupts`を持たない場合は0。
+    pub rtc_irq: u32,
 }
 
 /// QEMU virtが提供するvirtio-mmio transportのslot数。
@@ -77,17 +93,22 @@ pub enum FdtError {
 
 /// 走査中のnodeひとつ分の状態。`reg`の解読には親nodeのcellsを使う。
 #[derive(Default)]
-struct NodeScan {
+struct NodeScan<'a> {
     name_is_memory: bool,
     name_is_cpus: bool,
     device_is_memory: bool,
+    device_is_cpu: bool,
     has_ns16550: bool,
     is_virtio_mmio: bool,
     has_plic: bool,
     has_goldfish_rtc: bool,
+    is_cpu_intc: bool,
     reg_cells: (u32, u32),
     reg_first: Option<(u64, u64)>,
     irq_first: Option<u32>,
+    interrupt_cells: Option<u32>,
+    phandle: Option<u32>,
+    interrupts_extended: Option<&'a [u8]>,
     timebase: Option<u32>,
 }
 
@@ -121,6 +142,16 @@ impl MachineSpec {
     /// FDTが置かれるRAM最後の予約領域。
     pub fn fdt_region(&self) -> Range<usize> {
         self.ram.end - FDT_RESERVED_LEN..self.ram.end
+    }
+
+    /// `hart`のS-mode external割り込みを受けるPLIC context番号。PLICが無いか、
+    /// FDTが`hart`のS-mode接続を記述しないmachineでは`None`を返し、kernelは
+    /// そのhartで割り込み経路を立てずpollingだけで動く。
+    pub fn plic_s_context(&self, hart: usize) -> Option<usize> {
+        if self.plic_base == 0 {
+            return None;
+        }
+        self.plic_s_contexts.get(hart).copied().flatten()
     }
 }
 
@@ -226,8 +257,48 @@ fn compatible_has_goldfish_rtc(value: &[u8]) -> bool {
         .any(|entry| entry == b"google,goldfish-rtc")
 }
 
-fn device_type_is_memory(value: &[u8]) -> bool {
-    value == b"memory" || value == b"memory\0"
+fn compatible_has_cpu_intc(value: &[u8]) -> bool {
+    value
+        .split(|byte| *byte == 0)
+        .any(|entry| entry == b"riscv,cpu-intc")
+}
+
+fn device_type_is(value: &[u8], expected: &[u8]) -> bool {
+    value.strip_suffix(b"\0").unwrap_or(value) == expected
+}
+
+/// PLICの`interrupts-extended`を`<phandle cause>`の組として読み、各組の位置を
+/// context番号とする。S-mode external（cause 9）を指す組が、phandleの指す
+/// cpu-intcを持つhartのS-mode contextになる。
+///
+/// `intc_harts`は`#interrupt-cells = <1>`を確かめたcpu-intcの
+/// `(phandle, hart id)`だけを持つ。参照先がそこに無い組に出会ったら、以降の
+/// 組の区切りを確かめられないため解読をやめ、残りのhartは`None`のままにする。
+/// 組に割り切れない長さの値も壊れた記述として扱い、どのhartも決めない。
+fn plic_s_contexts(
+    interrupts_extended: &[u8],
+    intc_harts: &[(u32, usize)],
+) -> [Option<usize>; PLIC_HARTS_MAX] {
+    let mut contexts = [None; PLIC_HARTS_MAX];
+    let (pairs, rest) = interrupts_extended.as_chunks::<8>();
+    if !rest.is_empty() {
+        return contexts;
+    }
+    for (context, pair) in pairs.iter().take(PLIC_CONTEXTS_MAX).enumerate() {
+        let [p0, p1, p2, p3, c0, c1, c2, c3] = *pair;
+        let phandle = u32::from_be_bytes([p0, p1, p2, p3]);
+        let cause = u32::from_be_bytes([c0, c1, c2, c3]);
+        let Some(&(_, hart)) = intc_harts.iter().find(|(known, _)| *known == phandle) else {
+            break;
+        };
+        if cause == IRQ_S_EXT
+            && let Some(slot) = contexts.get_mut(hart)
+            && slot.is_none()
+        {
+            *slot = Some(context);
+        }
+    }
+    contexts
 }
 
 fn walk_structure(structure: &[u8], strings: &[u8]) -> Result<MachineSpec, FdtError> {
@@ -236,7 +307,7 @@ fn walk_structure(structure: &[u8], strings: &[u8]) -> Result<MachineSpec, FdtEr
     // cells[depth]はその深さのnodeが子に与えるcells。nodeの`reg`自体は
     // 親のcellsで解読するため、BEGIN時点の親cellsを`reg_cells`へ写す。
     let mut cells = [(2u32, 2u32); MAX_DEPTH];
-    let mut scans: [Option<NodeScan>; MAX_DEPTH] = Default::default();
+    let mut scans: [Option<NodeScan<'_>>; MAX_DEPTH] = Default::default();
     let mut ram: Option<(u64, u64)> = None;
     let mut uart: Option<u64> = None;
     let mut timebase: Option<u32> = None;
@@ -244,7 +315,13 @@ fn walk_structure(structure: &[u8], strings: &[u8]) -> Result<MachineSpec, FdtEr
     let mut virtio_mmio_irq = [0u32; VIRTIO_MMIO_MAX];
     let mut virtio_mmio_count = 0usize;
     let mut plic: Option<u64> = None;
+    let mut plic_contexts: Option<&[u8]> = None;
     let mut rtc: Option<u64> = None;
+    let mut rtc_irq = 0u32;
+    // `#interrupt-cells = <1>`を確かめたcpu-intcの`(phandle, hart id)`。
+    // PLICの`interrupts-extended`はこのphandleでhartを指す。
+    let mut intc_harts = [(0u32, 0usize); PLIC_HARTS_MAX];
+    let mut intc_count = 0usize;
 
     loop {
         let token = read_be32(structure, cursor).map_err(|_| FdtError::BadStructure)?;
@@ -295,9 +372,27 @@ fn walk_structure(structure: &[u8], strings: &[u8]) -> Result<MachineSpec, FdtEr
                 }
                 if scan.has_plic && plic.is_none() {
                     plic = scan.reg_first.map(|(address, _)| address);
+                    plic_contexts = scan.interrupts_extended;
                 }
                 if scan.has_goldfish_rtc && rtc.is_none() {
                     rtc = scan.reg_first.map(|(address, _)| address);
+                    rtc_irq = scan.irq_first.unwrap_or(0);
+                }
+                // cpu-intcは`/cpus/cpu@N`の子nodeであり、親の`reg`がhart idを
+                // 持つ。FDTではpropertyが子nodeより前に並ぶため、親の`reg`は
+                // この時点で読み終えている。
+                if scan.is_cpu_intc
+                    && scan.interrupt_cells == Some(1)
+                    && let Some(phandle) = scan.phandle
+                    && let Some(Some(cpu)) = scans.get(depth - 1)
+                    && cpu.device_is_cpu
+                    && let Some((hart, _)) = cpu.reg_first
+                    && let Ok(hart) = usize::try_from(hart)
+                    && hart < PLIC_HARTS_MAX
+                    && intc_count < PLIC_HARTS_MAX
+                {
+                    intc_harts[intc_count] = (phandle, hart);
+                    intc_count += 1;
                 }
                 if scan.is_virtio_mmio
                     && virtio_mmio_count < VIRTIO_MMIO_MAX
@@ -331,15 +426,22 @@ fn walk_structure(structure: &[u8], strings: &[u8]) -> Result<MachineSpec, FdtEr
                     "reg" => {
                         scan.reg_first = Some(decode_reg(value, scan.reg_cells)?);
                     }
-                    "device_type" => scan.device_is_memory = device_type_is_memory(value),
+                    "device_type" => {
+                        scan.device_is_memory = device_type_is(value, b"memory");
+                        scan.device_is_cpu = device_type_is(value, b"cpu");
+                    }
                     "compatible" => {
                         scan.has_ns16550 = compatible_has_ns16550(value);
                         scan.is_virtio_mmio = compatible_has_virtio_mmio(value);
                         scan.has_plic = compatible_has_plic(value);
                         scan.has_goldfish_rtc = compatible_has_goldfish_rtc(value);
+                        scan.is_cpu_intc = compatible_has_cpu_intc(value);
                     }
                     "timebase-frequency" => scan.timebase = Some(read_be32(value, 0)?),
                     "interrupts" => scan.irq_first = Some(read_be32(value, 0)?),
+                    "#interrupt-cells" => scan.interrupt_cells = Some(read_be32(value, 0)?),
+                    "phandle" | "linux,phandle" => scan.phandle = Some(read_be32(value, 0)?),
+                    "interrupts-extended" => scan.interrupts_extended = Some(value),
                     _ => {}
                 }
             }
@@ -373,11 +475,18 @@ fn walk_structure(structure: &[u8], strings: &[u8]) -> Result<MachineSpec, FdtEr
             Some(address) => usize::try_from(address).map_err(|_| FdtError::BadStructure)?,
             None => 0,
         },
+        // cpu-intcは`/soc`のPLICより後に現れることもあるため、全nodeを
+        // 読み終えてからphandleを解決する。
+        plic_s_contexts: match plic_contexts {
+            Some(value) => plic_s_contexts(value, &intc_harts[..intc_count]),
+            None => [None; PLIC_HARTS_MAX],
+        },
         // RTCも必須ではない。無いmachineでは実時刻だけが使えない。
         rtc_base: match rtc {
             Some(address) => usize::try_from(address).map_err(|_| FdtError::BadStructure)?,
             None => 0,
         },
+        rtc_irq,
     })
 }
 
@@ -387,7 +496,7 @@ mod tests {
 
     use std::vec::Vec;
 
-    use super::{FDT_RESERVED_LEN, FdtError, MachineSpec};
+    use super::{FDT_RESERVED_LEN, FdtError, MachineSpec, PLIC_HARTS_MAX};
     use minios_abi::boot::BUNDLE_MAX_LEN;
 
     struct Prop {
@@ -422,22 +531,93 @@ mod tests {
         value
     }
 
-    /// QEMU `virt` `-m 128M`が渡すDTBと同じ形を組み立てる。
+    /// cpu nodeひとつ分の記述。`intc_cells`は子のcpu-intcが宣言する
+    /// `#interrupt-cells`で、cpu node自身のphandleはcpu-intcのものと区別する。
+    struct Cpu {
+        hart: u32,
+        cpu_phandle: u32,
+        intc_phandle: u32,
+        intc_cells: u32,
+    }
+
+    fn cpu(hart: u32, cpu_phandle: u32, intc_phandle: u32) -> Cpu {
+        Cpu {
+            hart,
+            cpu_phandle,
+            intc_phandle,
+            intc_cells: 1,
+        }
+    }
+
+    /// 組み立てるDTBの形。`qemu()`はQEMU `virt -smp 2 -m 128M`が渡すDTBと
+    /// 同じ形で、phandleも実機の値を使う。
+    struct Layout {
+        timebase: bool,
+        uart: bool,
+        rtc: bool,
+        cpus: Vec<Cpu>,
+        /// PLICの`interrupts-extended`のcell列。`None`ならpropertyを置かない。
+        plic_contexts: Option<Vec<u32>>,
+        /// `/soc`を`/cpus`より前に置き、PLICがcpu-intcを前方参照する形にする。
+        soc_first: bool,
+    }
+
+    impl Layout {
+        fn qemu() -> Self {
+            Self {
+                timebase: true,
+                uart: true,
+                rtc: true,
+                cpus: std::vec![cpu(0, 3, 4), cpu(1, 1, 2)],
+                // hartごとにM-mode external (11) とS-mode external (9) の
+                // contextがこの順で並ぶ。
+                plic_contexts: Some(std::vec![4, 11, 4, 9, 2, 11, 2, 9]),
+                soc_first: false,
+            }
+        }
+    }
+
+    /// QEMU `virt`が渡すDTBと同じ形を組み立てる。
     /// `timebase`と`uart`を外せるのは、欠落経路の再現のためである。
     fn qemu_virt_dtb() -> Vec<u8> {
-        qemu_virt_dtb_with(true, true)
+        layout_dtb(&Layout::qemu())
     }
 
     fn qemu_virt_dtb_with(with_timebase: bool, with_uart: bool) -> Vec<u8> {
-        qemu_virt_dtb_full(with_timebase, with_uart, true)
+        layout_dtb(&Layout {
+            timebase: with_timebase,
+            uart: with_uart,
+            ..Layout::qemu()
+        })
     }
 
-    fn qemu_virt_dtb_full(with_timebase: bool, with_uart: bool, with_rtc: bool) -> Vec<u8> {
+    fn cpu_node(cpu: &Cpu) -> Node {
+        Node {
+            name: std::boxed::Box::leak(std::format!("cpu@{}", cpu.hart).into_boxed_str()),
+            props: std::vec![
+                prop("phandle", be32(cpu.cpu_phandle)),
+                prop("device_type", b"cpu\0".to_vec()),
+                prop("reg", be32(cpu.hart)),
+            ],
+            children: std::vec![Node {
+                name: "interrupt-controller",
+                props: std::vec![
+                    prop("#interrupt-cells", be32(cpu.intc_cells)),
+                    prop("interrupt-controller", std::vec![]),
+                    prop("compatible", b"riscv,cpu-intc\0".to_vec()),
+                    prop("phandle", be32(cpu.intc_phandle)),
+                ],
+                children: std::vec![],
+            }],
+        }
+    }
+
+    fn layout_dtb(layout: &Layout) -> Vec<u8> {
         let mut cpus_props = std::vec![
             prop("#address-cells", be32(1)),
             prop("#size-cells", be32(0)),
         ];
-        if with_timebase {
+        if layout.timebase {
             cpus_props.push(prop("timebase-frequency", be32(10_000_000)));
         }
         let mut soc_children = std::vec![];
@@ -450,7 +630,7 @@ mod tests {
             ],
             children: std::vec![],
         });
-        if with_uart {
+        if layout.uart {
             soc_children.push(Node {
                 name: "serial@10000000",
                 props: std::vec![
@@ -460,25 +640,64 @@ mod tests {
                 children: std::vec![],
             });
         }
-        if with_rtc {
+        if layout.rtc {
             soc_children.push(Node {
                 name: "rtc@101000",
                 props: std::vec![
                     prop("interrupts", be32(11)),
+                    prop("interrupt-parent", be32(5)),
                     prop("reg", reg((2, 2), 0x0010_1000, 0x1000)),
                     prop("compatible", b"google,goldfish-rtc\0".to_vec()),
                 ],
                 children: std::vec![],
             });
         }
+        let mut plic_props = std::vec![
+            prop("phandle", be32(5)),
+            prop("reg", reg((2, 2), 0x0c00_0000, 0x0600_0000)),
+        ];
+        if let Some(cells) = &layout.plic_contexts {
+            let value = cells.iter().flat_map(|cell| cell.to_be_bytes()).collect();
+            plic_props.push(prop("interrupts-extended", value));
+        }
+        plic_props.push(prop("interrupt-controller", std::vec![]));
+        plic_props.push(prop(
+            "compatible",
+            b"sifive,plic-1.0.0\0riscv,plic0\0".to_vec(),
+        ));
+        plic_props.push(prop("#interrupt-cells", be32(1)));
         soc_children.push(Node {
             name: "plic@c000000",
-            props: std::vec![
-                prop("reg", reg((2, 2), 0x0c00_0000, 0x0600_0000)),
-                prop("compatible", b"riscv,plic0\0".to_vec()),
-            ],
+            props: plic_props,
             children: std::vec![],
         });
+        let memory = Node {
+            name: "memory@80000000",
+            props: std::vec![
+                prop("device_type", b"memory\0".to_vec()),
+                prop("reg", reg((2, 2), 0x8000_0000, 0x0800_0000)),
+            ],
+            children: std::vec![],
+        };
+        let cpus = Node {
+            name: "cpus",
+            props: cpus_props,
+            children: layout.cpus.iter().map(cpu_node).collect(),
+        };
+        let soc = Node {
+            name: "soc",
+            props: std::vec![
+                prop("#address-cells", be32(2)),
+                prop("#size-cells", be32(2)),
+                prop("compatible", b"simple-bus\0".to_vec()),
+            ],
+            children: soc_children,
+        };
+        let children = if layout.soc_first {
+            std::vec![memory, soc, cpus]
+        } else {
+            std::vec![memory, cpus, soc]
+        };
         build_dtb(&Node {
             name: "",
             props: std::vec![
@@ -486,34 +705,7 @@ mod tests {
                 prop("#size-cells", be32(2)),
                 prop("compatible", b"riscv-virtio\0".to_vec()),
             ],
-            children: std::vec![
-                Node {
-                    name: "memory@80000000",
-                    props: std::vec![
-                        prop("device_type", b"memory\0".to_vec()),
-                        prop("reg", reg((2, 2), 0x8000_0000, 0x0800_0000)),
-                    ],
-                    children: std::vec![],
-                },
-                Node {
-                    name: "cpus",
-                    props: cpus_props,
-                    children: std::vec![Node {
-                        name: "cpu@0",
-                        props: std::vec![prop("device_type", b"cpu\0".to_vec())],
-                        children: std::vec![],
-                    }],
-                },
-                Node {
-                    name: "soc",
-                    props: std::vec![
-                        prop("#address-cells", be32(2)),
-                        prop("#size-cells", be32(2)),
-                        prop("compatible", b"simple-bus\0".to_vec()),
-                    ],
-                    children: soc_children,
-                },
-            ],
+            children,
         })
     }
 
@@ -608,14 +800,119 @@ mod tests {
         assert_eq!(spec.virtio_mmio_irq[..spec.virtio_mmio_count], [1]);
         assert_eq!(spec.plic_base, 0x0c00_0000);
         assert_eq!(spec.rtc_base, 0x0010_1000);
+        assert_eq!(spec.rtc_irq, 11);
+    }
+
+    // Catches hardcoding context 1 (hart 0's S-mode) or mistaking a cpu
+    // node's own phandle for its cpu-intc's: under `-smp 2` OpenSBI can boot
+    // the kernel on hart 1, whose S-mode context on QEMU `virt` is 3.
+    #[test]
+    fn plic_s_contexts_come_from_interrupts_extended() {
+        let spec = MachineSpec::from_dtb(&qemu_virt_dtb()).unwrap();
+        assert_eq!(spec.plic_s_context(0), Some(1));
+        assert_eq!(spec.plic_s_context(1), Some(3));
+        assert_eq!(spec.plic_s_context(2), None);
+        assert_eq!(spec.plic_s_context(PLIC_HARTS_MAX), None);
+    }
+
+    // Catches deriving the context from the hart id, or resolving phandles
+    // before `/cpus` has been read: this PLIC precedes `/cpus` and lists
+    // hart 1 first, so hart 1 owns context 1 and hart 0 owns context 3.
+    #[test]
+    fn plic_s_contexts_follow_the_listed_order_even_before_cpus() {
+        let spec = MachineSpec::from_dtb(&layout_dtb(&Layout {
+            plic_contexts: Some(std::vec![2, 11, 2, 9, 4, 11, 4, 9]),
+            soc_first: true,
+            ..Layout::qemu()
+        }))
+        .unwrap();
+        assert_eq!(spec.plic_s_context(0), Some(3));
+        assert_eq!(spec.plic_s_context(1), Some(1));
+    }
+
+    // Catches trusting a specifier whose cell count was never checked: a
+    // pair naming an unknown parent, or a cpu-intc without
+    // `#interrupt-cells = <1>`, stops decoding, so a later hart stays unset
+    // instead of taking a misaligned context. An unconnected context
+    // (`0xffffffff`) still occupies its slot in the count.
+    #[test]
+    fn plic_s_contexts_stop_at_an_unverified_parent() {
+        let unknown = MachineSpec::from_dtb(&layout_dtb(&Layout {
+            plic_contexts: Some(std::vec![4, 0xffff_ffff, 4, 9, 7, 9, 2, 9]),
+            ..Layout::qemu()
+        }))
+        .unwrap();
+        assert_eq!(unknown.plic_s_context(0), Some(1));
+        assert_eq!(unknown.plic_s_context(1), None);
+
+        let two_cells = MachineSpec::from_dtb(&layout_dtb(&Layout {
+            cpus: std::vec![
+                Cpu {
+                    intc_cells: 2,
+                    ..cpu(0, 3, 4)
+                },
+                cpu(1, 1, 2),
+            ],
+            ..Layout::qemu()
+        }))
+        .unwrap();
+        assert_eq!(two_cells.plic_s_context(0), None);
+        assert_eq!(two_cells.plic_s_context(1), None);
+    }
+
+    // Catches decoding a truncated trailing pair, and handing out a context
+    // when the PLIC itself is unusable: a value that is not whole pairs
+    // decides no hart, and a spec without a PLIC base has no context at all.
+    #[test]
+    fn plic_s_contexts_need_whole_pairs_and_a_plic() {
+        let partial = MachineSpec::from_dtb(&layout_dtb(&Layout {
+            plic_contexts: Some(std::vec![4, 11, 4, 9, 2]),
+            ..Layout::qemu()
+        }))
+        .unwrap();
+        assert_eq!(partial.plic_s_contexts, [None; PLIC_HARTS_MAX]);
+
+        let undescribed = MachineSpec::from_dtb(&layout_dtb(&Layout {
+            plic_contexts: None,
+            ..Layout::qemu()
+        }))
+        .unwrap();
+        assert_eq!(undescribed.plic_s_context(0), None);
+
+        let without_plic = MachineSpec {
+            plic_base: 0,
+            ..MachineSpec::from_dtb(&qemu_virt_dtb()).unwrap()
+        };
+        assert_eq!(without_plic.plic_s_contexts[0], Some(1));
+        assert_eq!(without_plic.plic_s_context(0), None);
+    }
+
+    // Catches indexing the context table with a hart id MiniOS never runs
+    // on: cpu@8's cpu-intc is not recorded, so its pairs end the decoding
+    // after the harts the table holds instead of panicking.
+    #[test]
+    fn plic_s_contexts_ignore_harts_beyond_the_table() {
+        let spec = MachineSpec::from_dtb(&layout_dtb(&Layout {
+            cpus: std::vec![cpu(0, 3, 4), cpu(8, 6, 7)],
+            plic_contexts: Some(std::vec![4, 11, 4, 9, 7, 11, 7, 9]),
+            ..Layout::qemu()
+        }))
+        .unwrap();
+        assert_eq!(spec.plic_s_context(0), Some(1));
+        assert_eq!(spec.plic_s_context(8), None);
     }
 
     // Catches a missing RTC node failing the boot: the RTC is optional, so
     // a machine without one must still parse with `rtc_base` left at 0.
     #[test]
     fn a_machine_without_an_rtc_reports_base_zero() {
-        let spec = MachineSpec::from_dtb(&qemu_virt_dtb_full(true, true, false)).unwrap();
+        let spec = MachineSpec::from_dtb(&layout_dtb(&Layout {
+            rtc: false,
+            ..Layout::qemu()
+        }))
+        .unwrap();
         assert_eq!(spec.rtc_base, 0);
+        assert_eq!(spec.rtc_irq, 0);
         assert_eq!(spec.uart_base, 0x1000_0000);
     }
 

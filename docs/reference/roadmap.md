@@ -140,8 +140,8 @@ user heap、時刻と待機、fdの複製、spawnへの引数渡し、user libra
 ここまでのkernelはUART入力をpollingで読み、virtio-blkも完了を待ち続けます。
 networkを扱うには、外部割り込みでdeviceの完了を受け取る基盤が先に要ります。
 
-- **PLIC driver**（完了）：QEMU `virt`のPLICを`drivers/plic.rs`で初期化し、優先度・enable・threshold・claim/completeをS-mode context 1へ設定します。
-  FDTの`riscv,plic0`互換nodeから`MachineSpec::plic_base`を取り、kernel mappingに専用のPLIC MMIO窓を追加しています。
+- **PLIC driver**（完了）：QEMU `virt`のPLICを`drivers/plic.rs`で初期化し、優先度・enable・threshold・claim/completeをboot hartのS-mode contextへ設定します。
+  FDTの`riscv,plic0`互換nodeから`MachineSpec::plic_base`を、その`interrupts-extended`からhartごとのS-mode context番号を取り、kernel mappingにはboot hartのcontextのclaim blockまでを含む専用のPLIC MMIO窓を追加しています。
 - **UART受信割り込み**（完了）：supervisor external割り込みをtrap経路へ接続し、PLICのclaim/dispatch/completeからUARTの受信を処理します。
   全processが待ちへ入ったidleではdispatch loopが`wfi`で眠り、受信割り込みで`BlockedOnStdin`のprocessを起こします（`cargo xtask test irq-uart`で検証）。
 - **virtio-blkの割り込み化**（完了）：deviceのused-buffer完了をPLIC経由のvirtio割り込みで受け取り、I/O完了待ちのprocessを`BlockedOnIo`で退避させます。
@@ -167,7 +167,8 @@ networkを扱うには、外部割り込みでdeviceの完了を受け取る基�
 - **hartごとのboot**（一部完了）：SBI HSMで二つ目以降のhartを起動します。`smp-boot`が`-smp 2`でsecondary hartのS-mode到達を、`smp-timer`がsecondary側のper-hart trap handlerでのtimer割り込み受信を検証済みです。hartごとのtrap stackとscheduler stateはこれからです。
 - **spinlock**（一部完了）：`SpinLock` primitiveを導入し、UART出力をhart間で直列化済みです。heap、`ProcessTable`、fd table、pipe bufferへの適用はこれからです。
 - **IPI**（一部完了）：process終了やpipeの起床を別hartへ通知します。`smp-ipi`がboot hartからsecondary hartへのSBI IPI配送（supervisor software割り込みの受信と`sip.SSIP`クリア）を検証済みですが、scheduler経路への接続はこれからです。
-- **QEMUの`-smp 2`**：release gateのQEMU経路を`-smp 1`と`-smp 2`の両方で実行します（現状は`smp-boot`・`smp-timer`・`smp-ipi`のみ`-smp 2`）。
+- **外部割り込みの配送先**（一部完了）：PLICのcontextをhartごとにFDTから引き、OpenSBIがどちらのhartでkernelを起動しても、そのhartのcontextで外部割り込みを受けます。`smp-irq`がsecondary hart自身のcontextでのPLIC割り込みの受信を検証済みです。device割り込みを全hartで受けるか一つのhartへ集めるかは、schedulerのper-hart化と合わせて決めます。
+- **QEMUの`-smp 2`**：release gateのQEMU経路を`-smp 1`と`-smp 2`の両方で実行します（現状は`smp-boot`・`smp-timer`・`smp-ipi`・`smp-irq`のみ`-smp 2`）。
 
 受け入れ条件は、全既存経路が`-smp 2`でも同じframe列を出すことと、`cargo xtask test smp-sched`が二つのhartで同時に進むprocessを観測することです。
 

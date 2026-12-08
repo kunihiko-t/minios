@@ -36,8 +36,9 @@ NEORV32向けRV32IMカーネルは、M-modeで起動してUARTシェルを実行
 ### 機器とコンソール
 
 - `drivers/goldfish_rtc.rs`：QEMU `virt`のGoldfish RTCからUnix時刻をnanosecondで読みます。kernelは起動時のbare modeで1回だけ呼び、以後は`time` CSRで時刻を進めます。得た時刻はFAT32のentryの作成・更新日時にも使い、Unix時刻からUTCの暦への変換はguestの`date`と共有する`minios_abi::time::DateTime`が行います。
-- `drivers/plic.rs`：QEMU `virt`のPLICを初期化し、S-mode contextのthreshold・優先度・enable・claim/completeを提供します。
-  UART受信とvirtio used-buffer完了の二系統のsourceをdispatchし、FDTにPLICが無いmachineでは無効のままpolling経路へ退避します。
+- `drivers/plic.rs`：QEMU `virt`のPLICを初期化し、contextごとのthreshold・優先度・enable・claim/completeを提供します。
+  boot hartのS-mode context番号はFDTの`interrupts-extended`から引き（`MachineSpec::plic_s_context`）、`-smp 2`でOpenSBIがhart 1からkernelを起動した場合もそのhartのcontext（QEMU `virt`では3）で受け取ります。
+  UART受信とvirtio used-buffer完了の二系統のsourceをdispatchし、FDTにPLICが無いか、boot hartのcontextを記述しないmachineでは無効のままpolling経路へ退避します。
 - `drivers/uart.rs`：QEMU `virt`の16550互換UARTについて、`write_byte`、`read_byte`、`has_byte`、`fmt::Write`だけを公開します。
   文字列の扱いとcommand処理は持ちません。
 - `drivers/neorv32_uart.rs`：NEORV32のUART0について、ボーレート設定、送信FIFO待ち、受信確認を提供します。
@@ -243,5 +244,6 @@ queueとrequest bufferはframe poolが払い出した1 pageを`VirtioRegion`と�
 - `cargo xtask test smp-boot`：`-smp 2`で起動し、boot hartがSBI HSMの`hart_start`（EID `0x48534D`）でsecondary hartを起こします。secondaryは専用のbss stackへ`sp`を切り替え、`stvec`をpark loopへ向けてから、UART lock経由の`println!`で実行証拠を残し、atomic flagを立てて`wfi`で停車します。boot hartはflag到達をdeadline内に観測します。
 - `cargo xtask test smp-timer`：同じ`-smp 2`構成で、secondary hartが自分専用の`stvec` handlerでtimer割り込みを受けます。`stimecmp`はhartごとのCSRなのでSBI `set_timer`はsecondary側にだけ割り込みを立て、handlerは`sie.STIE`を降ろしてから`stvec`をpark loopへ差し替えて`sret`で復帰します。
 - `cargo xtask test smp-ipi`：同じ`-smp 2`構成で、secondaryが`SSIE`/`SIE`を立てて待機したことをatomic flagで公開してから、boot hartがSBI IPIの`send_ipi`（EID `0x735049`）で対象hartへsupervisor software割り込みを送ります。secondaryのhandlerは`sip.SSIP`をクリアし、`sie.SSIE`を降ろして`sret`で復帰します。これは将来process起床や終了通知を別hartへ送るIPI経路の検証です。現段階ではsecondary hartはscheduleに参加せず、per-hartのscheduler stateは今後の仕事です。
+- `cargo xtask test smp-irq`：同じ`-smp 2`構成で、secondary hartがFDTから引いた自分のS-mode contextだけにGoldfish RTCのsourceを開き、alarmを過去の時刻で発火させます。secondaryはbare modeで動くため、boot hartがmapしないRTCのregisterにも直接触れます。`sstatus.SIE`を0のまま`sie.SEIE`だけを立てた`wfi`で自分の`sip.SEIP`を待ってclaimし、RTCのlineを下げてからcompleteします。boot hartは、claimされたsourceがRTCであることと、二つのhartのcontextが異なることを確かめます。
 
 addressと占有範囲は[メモリーマップ](memory-map.md)、用語は[用語集](glossary.md)を参照してください。
