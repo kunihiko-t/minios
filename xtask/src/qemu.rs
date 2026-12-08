@@ -210,6 +210,7 @@ pub enum TestKind {
     SmpHeap,
     SmpSched,
     SmpWake,
+    SmpStack,
 }
 
 impl TestKind {
@@ -234,6 +235,7 @@ impl TestKind {
                 | Self::SmpHeap
                 | Self::SmpSched
                 | Self::SmpWake
+                | Self::SmpStack
         )
     }
 
@@ -318,6 +320,7 @@ impl TestKind {
             Self::SmpHeap => "qemu-test-smp-heap",
             Self::SmpSched => "qemu-test-smp-sched",
             Self::SmpWake => "qemu-test-smp-wake",
+            Self::SmpStack => "qemu-test-smp-stack",
             Self::Shell => unreachable!("the shell test boots the normal kernel"),
         }
     }
@@ -414,6 +417,7 @@ impl TestKind {
             Self::SmpHeap => SMP_HEAP_MARKER,
             Self::SmpSched => unreachable!("smp-schedはcontrol frameとmarkerを検証する"),
             Self::SmpWake => unreachable!("smp-wakeはcontrol frameとmarkerを検証する"),
+            Self::SmpStack => unreachable!("smp-stackはcontrol frameとmarkerを検証する"),
         }
     }
 
@@ -1336,6 +1340,15 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
         return verify_smp_wake_result(&command_line, completed.status.code(), &completed.output);
     }
 
+    if kind == TestKind::SmpStack {
+        let kernel = cargo::build_kernel_for_test(kind.feature()).map_err(QemuError::Build)?;
+        let bundle = PayloadBundle::create_smp_stack()?;
+        let (command, command_line) = qemu_command_with_payload(&kernel, 2, bundle.path());
+        let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
+        bundle.remove();
+        return verify_smp_stack_result(&command_line, completed.status.code(), &completed.raw);
+    }
+
     if kind.requires_two_harts() {
         let kernel = cargo::build_kernel_for_test(kind.feature()).map_err(QemuError::Build)?;
         let (command, command_line) = qemu_command(&kernel, 2);
@@ -1404,11 +1417,11 @@ fn run_shell_command(
     let remaining = deadline.saturating_sub(started.elapsed());
     match wait_until_exit(&mut child, remaining) {
         Ok(status) => {
-            let output = readers.join().map_err(|error| QemuError::Wait {
+            let raw = readers.join_raw().map_err(|error| QemuError::Wait {
                 command: command_line.clone(),
                 error,
             })?;
-            Ok(CompletedProcess { status, output })
+            Ok(CompletedProcess::new(status, raw))
         }
         Err(failure) => {
             finish_shell_failure(child, readers, command_line, deadline, failure.into())
@@ -1462,7 +1475,7 @@ fn run_stdin_command(
 
     collect_process_output(
         child,
-        move || readers.join(),
+        move || readers.join_raw(),
         command_line,
         deadline,
         deadline.saturating_sub(started.elapsed()),
@@ -1573,7 +1586,7 @@ fn run_sched_io_script(
 
     collect_process_output(
         child,
-        move || readers.join(),
+        move || readers.join_raw(),
         command_line,
         deadline,
         deadline.saturating_sub(started.elapsed()),
@@ -1663,9 +1676,25 @@ fn finish_shell_failure(
 }
 
 #[derive(Debug)]
+/// 終了したQEMUの出力。`raw`はstdoutの後にstderrを続けた生のbyte列で、
+/// `output`はそれを表示と文字列の照合のためにUTF-8へ直したものである。
+/// 直すときに不正な0x80以上のbyteは置換文字（3 byte）になる。長さが128から
+/// 255 byteのcontrol frameは長さのbyteがそうなり、以降のframe境界がずれるため、
+/// そうしたframeを読む検査は`raw`から読む。
 struct CompletedProcess {
     status: ExitStatus,
     output: String,
+    raw: Vec<u8>,
+}
+
+impl CompletedProcess {
+    fn new(status: ExitStatus, raw: Vec<u8>) -> Self {
+        Self {
+            status,
+            output: String::from_utf8_lossy(&raw).into_owned(),
+            raw,
+        }
+    }
 }
 
 fn run_command_with_capture(
@@ -1684,7 +1713,7 @@ fn run_command_with_capture(
     let readers = OutputReaders::start(&mut child);
     collect_process_output(
         child,
-        move || readers.join(),
+        move || readers.join_raw(),
         command_line,
         deadline,
         deadline,
@@ -1697,22 +1726,22 @@ fn run_command_with_capture(
 /// 一回限りのclosureである。
 fn collect_process_output(
     mut child: Child,
-    join: impl FnOnce() -> Result<String, String>,
+    join: impl FnOnce() -> Result<Vec<u8>, String>,
     command_line: String,
     deadline: Duration,
     remaining: Duration,
 ) -> Result<CompletedProcess, QemuError> {
     match wait_until_exit(&mut child, remaining) {
         Ok(status) => {
-            let output = join().map_err(|error| QemuError::Wait {
+            let raw = join().map_err(|error| QemuError::Wait {
                 command: command_line.clone(),
                 error,
             })?;
-            Ok(CompletedProcess { status, output })
+            Ok(CompletedProcess::new(status, raw))
         }
         Err(WaitFailure::TimedOut) => {
             let cleanup = terminate_and_reap(&mut child);
-            let mut output = join().unwrap_or_else(|error| error);
+            let mut output = joined_text(join());
             if let Err(cleanup_error) = cleanup {
                 output.push_str("\nQEMU cleanup error: ");
                 output.push_str(&cleanup_error);
@@ -1725,7 +1754,7 @@ fn collect_process_output(
         }
         Err(WaitFailure::Poll(error)) => {
             let cleanup = terminate_and_reap(&mut child);
-            let output = join().unwrap_or_else(|error| error);
+            let output = joined_text(join());
             let cleanup = cleanup
                 .err()
                 .map(|error| format!("; cleanup also failed: {error}"))
@@ -1736,6 +1765,13 @@ fn collect_process_output(
             })
         }
     }
+}
+
+/// 失敗の診断へ添える出力。readerの回収に失敗したときはその理由を返す。
+fn joined_text(joined: Result<Vec<u8>, String>) -> String {
+    joined
+        .map(|raw| String::from_utf8_lossy(&raw).into_owned())
+        .unwrap_or_else(|error| error)
 }
 
 enum WaitFailure {
@@ -1784,10 +1820,16 @@ impl LiveOutputReaders {
     }
 
     fn join(self) -> Result<String, String> {
+        self.join_raw()
+            .map(|raw| String::from_utf8_lossy(&raw).into_owned())
+    }
+
+    /// 読み終えたstdoutとstderrを、届いた順に並べた生のbyte列。
+    fn join_raw(self) -> Result<Vec<u8>, String> {
         join_live_reader(self.stdout)?;
         join_live_reader(self.stderr)?;
         let output = self.output.lock().map_err(|error| error.to_string())?;
-        Ok(String::from_utf8_lossy(&output).into_owned())
+        Ok(output.clone())
     }
 }
 
@@ -1861,10 +1903,11 @@ impl OutputReaders {
         }
     }
 
-    fn join(self) -> Result<String, String> {
-        let stdout = join_reader(self.stdout)?;
-        let stderr = join_reader(self.stderr)?;
-        Ok(crate::cargo::combine_output(&stdout, &stderr))
+    /// stdoutの後にstderrを続けた生のbyte列。
+    fn join_raw(self) -> Result<Vec<u8>, String> {
+        let mut output = join_reader(self.stdout)?;
+        output.extend(join_reader(self.stderr)?);
+        Ok(output)
     }
 }
 
@@ -3373,6 +3416,57 @@ fn verify_smp_wake_result(
     Ok(output.to_owned())
 }
 
+/// smp-stack検査: sched-b（pid 0）が`exit`のsyscallでtrap stackを使い切る前に、
+/// kernelはもう一方のhartが`yield`を繰り返すpartner（pid 1）を`__run_user`で
+/// 2回dispatchするまで待つ。kernel stack topを全hartで一つの変数に置くと、
+/// この時点の値はpartnerのstackを指し、溢れたstackのguard pageと診断できない。
+/// hartごとに持てば、溢れたhart自身のstackとして"MiniOS kernel stack overflow"を
+/// 出し、markerを出してshutdownする。kernelはmarkerの前に、もう一方のhartが
+/// 別のstack topで`__run_user`へ入ったことも確かめる。どちらのprocessも
+/// `exit`を終えないため、`ProcExit`は届かない。溢れの診断は128 byteを超える
+/// GuestError frameなので、frameはUTF-8へ直す前の`raw`から読む。
+const SMP_STACK_MARKER: &str = "[MINIOS_TEST] smp-stack: overflow detected";
+
+fn verify_smp_stack_result(
+    command: &str,
+    status: Option<i32>,
+    raw: &[u8],
+) -> Result<String, QemuError> {
+    let output = String::from_utf8_lossy(raw).into_owned();
+    if status != Some(0) {
+        return Err(QemuError::Failed {
+            command: command.to_owned(),
+            status,
+            output,
+        });
+    }
+    let invalid = || QemuError::PayloadFrames {
+        command: command.to_owned(),
+        output: output.clone(),
+    };
+    let frames = collect_payload_frames(raw).ok_or_else(invalid)?;
+    let mut stdout = Vec::new();
+    let mut guest_errors = String::new();
+    let mut exits = 0;
+    for (kind, payload) in &frames {
+        match kind {
+            FrameKind::Stdout => stdout.extend_from_slice(payload),
+            FrameKind::GuestError => guest_errors.push_str(&String::from_utf8_lossy(payload)),
+            FrameKind::ProcExit => exits += 1,
+            _ => {}
+        }
+    }
+    if stdout != b"b1\nb2\nb3\n"
+        || exits != 0
+        || !guest_errors.contains("MiniOS kernel stack overflow:")
+        || guest_errors.contains("MiniOS kernel trap:")
+        || !guest_errors.contains(SMP_STACK_MARKER)
+    {
+        return Err(invalid());
+    }
+    Ok(output)
+}
+
 /// irq-uart検査: sched-ioと同じblocked readerのframe列に加えて、stdin待ちの
 /// 起床がUART RX割り込みのclaim経由で起きたことを示すmarkerを要求する。
 /// markerが無いまま全frameが揃う場合はpollingだけで起床しており、割り込み
@@ -3736,6 +3830,32 @@ impl PayloadBundle {
             .map(|bundle| bundle.bytes().to_vec())
             .map_err(|error| QemuError::Bundle {
                 stage: "smp-wake bundle layout",
+                error: error.to_string(),
+            })?;
+        Self::create_with(bytes)
+    }
+
+    /// smp-stack検査用: trap stackを使い切るsched-b（pid 0）と、`yield`を
+    /// 繰り返してもう一方のhartで`__run_user`へ入り続けるpartner（pid 1）を並べる。
+    fn create_smp_stack() -> Result<Self, QemuError> {
+        let trigger = built_bin_elf_bytes(crate::guest::GUEST_SCHED_B)?;
+        let partner = built_bin_elf_bytes(crate::guest::GUEST_SMP_YIELD)?;
+        let images = [
+            crate::bundle::BundleImage {
+                name: "trigger",
+                args: &[],
+                elf: &trigger,
+            },
+            crate::bundle::BundleImage {
+                name: "partner",
+                args: &[],
+                elf: &partner,
+            },
+        ];
+        let bytes = crate::bundle::build_multi_bundle(&images)
+            .map(|bundle| bundle.bytes().to_vec())
+            .map_err(|error| QemuError::Bundle {
+                stage: "smp-stack bundle layout",
                 error: error.to_string(),
             })?;
         Self::create_with(bytes)
@@ -4892,6 +5012,7 @@ mod tests {
             TestKind::SmpHeap,
             TestKind::SmpSched,
             TestKind::SmpWake,
+            TestKind::SmpStack,
         ] {
             assert!(kind.requires_two_harts(), "{kind:?}");
         }
@@ -5861,6 +5982,69 @@ mod tests {
         }
         assert!(matches!(
             verify_smp_wake_result(TEST_COMMAND, Some(1), &run(woken, &reaped_early, 1)),
+            Err(QemuError::Failed { .. })
+        ));
+    }
+
+    // Catches an smp-stack run whose overflow was blamed on the other hart's
+    // stack (the old shared stack top), which lost the trigger's output, which
+    // let a process finish `exit`, or whose kernel never reached the marker.
+    #[test]
+    fn smp_stack_verification_requires_the_overflow_on_the_trigger_stack() {
+        let frame = |kind: u8, payload: &[u8]| -> Vec<u8> {
+            let mut bytes = b"MCF1".to_vec();
+            bytes.push(kind);
+            bytes.extend_from_slice(&[0, 0, 0]);
+            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(payload);
+            bytes
+        };
+        // 実機の診断と同じ133 byte。長さのbyteが0x85になり、UTF-8へ直すと壊れる。
+        const OVERFLOW: &str = "\r\nMiniOS kernel stack overflow: sepc=0x00000000802281ea stval=0x0000000080308ef8 sp=0x0000000080308ee0 stack_top=0x0000000080319000\r\n";
+        const TRAP: &str = "\r\nMiniOS kernel trap: scause=0x000000000000000f sepc=0x00000000802281ea stval=0x0000000080308ef8 sp=0x0000000080308ee0\r\n";
+        assert!((128..256).contains(&OVERFLOW.len()));
+        let run = |stdout: &[&str], errors: &[&str], exits: &[u32]| {
+            let mut output = b"OpenSBI\n".to_vec();
+            output.extend_from_slice(PAYLOAD_READY_FRAME);
+            output.extend(frame(6, b"MiniOS sched: spawned pid=0 name=trigger\n"));
+            output.extend(frame(6, b"MiniOS sched: spawned pid=1 name=partner\n"));
+            for text in stdout {
+                output.extend(frame(2, text.as_bytes()));
+            }
+            for &pid in exits {
+                output.extend(frame(8, &ProcExitPayload { pid, code: 7 }.encode()));
+            }
+            for text in errors {
+                output.extend(frame(5, text.as_bytes()));
+            }
+            output
+        };
+        let printed = ["b1\n", "b2\n", "b3\n"];
+        let marker = "[MINIOS_TEST] smp-stack: overflow detected\r\n";
+        let passing = run(&printed, &[OVERFLOW, marker], &[]);
+        assert_eq!(
+            verify_smp_stack_result(TEST_COMMAND, Some(0), &passing).map(|_| ()),
+            Ok(())
+        );
+        // UTF-8へ直した出力からは、長さのbyteが置き換わってframeを読めない。
+        let lossy = String::from_utf8_lossy(&passing).into_owned();
+        assert!(collect_payload_frames(lossy.as_bytes()).is_none());
+
+        for output in [
+            // 溢れをもう一方のhartのstackと照合し、guard pageと診断できなかった。
+            run(&printed, &[TRAP], &[]),
+            run(&printed, &[TRAP, marker], &[]),
+            run(&printed, &[OVERFLOW], &[]),
+            run(&printed[..2], &[OVERFLOW, marker], &[]),
+            run(&printed, &[OVERFLOW, marker], &[0]),
+        ] {
+            assert!(matches!(
+                verify_smp_stack_result(TEST_COMMAND, Some(0), &output),
+                Err(QemuError::PayloadFrames { .. })
+            ));
+        }
+        assert!(matches!(
+            verify_smp_stack_result(TEST_COMMAND, Some(1), &run(&printed, &[TRAP], &[])),
             Err(QemuError::Failed { .. })
         ));
     }

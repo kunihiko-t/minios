@@ -467,7 +467,7 @@ unsafe fn dispatch(scheduler: *mut Scheduler, pid: usize, frames: &mut GlobalFra
     crate::smp::unlock();
     // Safety: processがuser address space・連続した専用kernel stack・保存済み
     // contextを所有する。assemblyはkernel satpとこのhartのstackを復元して戻る。
-    let exit = unsafe { __run_user(context, user_satp, kernel_satp, kernel_stack_top) };
+    let exit = unsafe { run_user(context, user_satp, kernel_satp, kernel_stack_top) };
     // handlerは`ReturnToKernel`でBKLを持ったまま戻る。
     // Safety: BKLを持つ。
     let state = unsafe { &mut *scheduler };

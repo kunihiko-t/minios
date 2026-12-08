@@ -24,6 +24,7 @@ pub(crate) const MAX_HARTS: usize = 2;
 /// hart 1個分のuser実行状態。各fieldはそのhart自身だけが読み書きするため、
 /// atomicは`static`へ置くためのinterior mutabilityとしてだけ使う。
 /// dispatchの回数だけは、payloadの終わりにboot hartが全slotを読む。
+/// smp-stack検査は、もう一方のhartのdispatch回数とkernel stack topも読む。
 pub(crate) struct HartLocal {
     /// `HARTS`内の位置。0がboot hart。
     slot: usize,
@@ -33,6 +34,11 @@ pub(crate) struct HartLocal {
     dispatches: AtomicUsize,
     /// 直前にdispatchしたpid。`usize::MAX`はまだ一度もない。
     last_pid: AtomicUsize,
+    /// このhartが直近の`run_user`で`__run_user`へ渡したkernel stack top。
+    /// 0はまだ一度もない。実行窓のS-mode trap診断が、溢れたstackのguard pageを
+    /// この値から求める。hartごとに持つため、もう一方のhartが後から別のstackで
+    /// 入っても上書きされない。
+    kernel_stack_top: AtomicUsize,
     /// 実行中imageのaddress space（`AddressSpace`のaddress）。0は実行窓の外。
     user_space: AtomicUsize,
     /// handlerがuser memoryの読み書きに使う`IdentityFrameStore`のaddress。
@@ -57,6 +63,7 @@ impl HartLocal {
             hart_id: AtomicUsize::new(usize::MAX),
             dispatches: AtomicUsize::new(0),
             last_pid: AtomicUsize::new(usize::MAX),
+            kernel_stack_top: AtomicUsize::new(0),
             user_space: AtomicUsize::new(0),
             user_memory: AtomicUsize::new(0),
             current_process: AtomicPtr::new(core::ptr::null_mut()),
@@ -92,9 +99,19 @@ impl HartLocal {
     }
 
     /// このhartが`__run_user`でprocessを実行した回数。
-    #[cfg(feature = "qemu-test-smp-sched")]
+    #[cfg(any(feature = "qemu-test-smp-sched", feature = "qemu-test-smp-stack"))]
     pub(crate) fn dispatches(&self) -> usize {
         self.dispatches.load(Ordering::Relaxed)
+    }
+
+    /// `run_user`が`__run_user`へ入る直前に、このhartのkernel stack topを記録する。
+    pub(crate) fn set_kernel_stack_top(&self, top: usize) {
+        self.kernel_stack_top.store(top, Ordering::Relaxed);
+    }
+
+    /// このhartが直近の`run_user`で`__run_user`へ渡したkernel stack top。
+    pub(crate) fn kernel_stack_top(&self) -> usize {
+        self.kernel_stack_top.load(Ordering::Relaxed)
     }
 
     /// `__run_user`の直前に、handlerが使うaddress spaceとframe storeの

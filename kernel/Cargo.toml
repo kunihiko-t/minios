@@ -45,6 +45,10 @@ qemu-test-smp-sched = []
 # `-smp 2`環境のpayloadで、idleで眠っていたhartが別のhartのIPIで起きた
 # ことを、payloadの終わりにmarkerで報告する。
 qemu-test-smp-wake = []
+# `-smp 2`環境のpayloadで、もう一方のhartが`__run_user`を通った後に
+# syscall中のtrap stackを使い切り、溢れたhart自身のguard pageとして
+# 診断されることを確かめる。
+qemu-test-smp-stack = []
 qemu-test-fdt = []
 qemu-test-heap = []
 qemu-test-virtio = []

@@ -3,7 +3,8 @@ use super::*;
 #[cfg(target_arch = "riscv64")]
 unsafe extern "C" {
     // Safety: `user.S`が`sret`でU-modeへ降りる唯一の入口として公開するC ABI境界である。
-    pub(crate) fn __run_user(
+    // 直接は呼ばず、stack topをhartへ記録する`run_user`を通す。
+    fn __run_user(
         context: *mut UserContext,
         user_satp: u64,
         kernel_satp: u64,
@@ -11,6 +12,25 @@ unsafe extern "C" {
     ) -> RunExit;
     // Safety: `user.S`が公開するuser trap入口であり、4バイト境界にそろったsymbolである。
     pub(crate) fn __user_trap_entry();
+}
+
+/// `__run_user`でU-modeへ降りる。入る前に`kernel_stack_top`をこのhartの
+/// `HartLocal`へ記録する。実行窓でkernel stackが溢れたとき、診断はこの値から
+/// guard pageを求める。もう一方のhartが後から別のstackで入っても上書きされない。
+///
+/// # Safety
+/// `__run_user`の契約を呼び出し側が満たす：`context`は有効な`UserContext`、
+/// 両satpは有効なSv39 root、`kernel_stack_top`は連続した専用kernel stackの上端である。
+#[cfg(target_arch = "riscv64")]
+pub(crate) unsafe fn run_user(
+    context: *mut UserContext,
+    user_satp: u64,
+    kernel_satp: u64,
+    kernel_stack_top: usize,
+) -> RunExit {
+    hart::current().set_kernel_stack_top(kernel_stack_top);
+    // Safety: 呼び出し側が上の契約を満たす。
+    unsafe { __run_user(context, user_satp, kernel_satp, kernel_stack_top) }
 }
 
 #[cfg(target_arch = "riscv64")]
@@ -24,14 +44,17 @@ extern "C" fn rust_user_trap_handler(context: *mut UserContext) -> RunExit {
 
 /// user trap入口が受けたS-mode由来のtrap。syscall処理中のkernel stack溢れは、
 /// guard pageへのstore/load page faultとしてここへ届く。`fault_sp`はtrap時の
-/// sp、`stack_top`は直近の`__run_user`へ渡したkernel stack topである。
+/// spである。guard pageは、このhartが直近の`run_user`へ渡したkernel stack topから
+/// 求める。trap入口は`tp`をこのhartの`HartLocal`へ戻してからhandlerを呼ぶため、
+/// handler中のtrapでも`hart::current`はこのhartを指す。
 /// 元のstackは信用できないため、`user.S`の専用stack上で診断を出して停止する。
 #[cfg(target_arch = "riscv64")]
 // `user.S`がシンボル名とC ABIを直接指定して呼ぶため、この名前とABIを変えてはならない。
 #[unsafe(no_mangle)]
-extern "C" fn rust_kernel_trap_in_user_window(fault_sp: usize, stack_top: usize) -> ! {
+extern "C" fn rust_kernel_trap_in_user_window(fault_sp: usize) -> ! {
     const LOAD_PAGE_FAULT: usize = 13;
     const STORE_PAGE_FAULT: usize = 15;
+    let stack_top = hart::current().kernel_stack_top();
     let scause = arch::riscv64::csr::read_scause();
     let sepc = arch::riscv64::csr::read_sepc();
     let stval = arch::riscv64::csr::read_stval();
@@ -52,7 +75,10 @@ extern "C" fn rust_kernel_trap_in_user_window(fault_sp: usize, stack_top: usize)
     )
 }
 
-#[cfg(all(target_arch = "riscv64", not(feature = "qemu-test-kernel-stack")))]
+#[cfg(all(
+    target_arch = "riscv64",
+    not(any(feature = "qemu-test-kernel-stack", feature = "qemu-test-smp-stack"))
+))]
 fn finish_kernel_stack_overflow() -> ! {
     arch::riscv64::sbi::system_reset(
         arch::riscv64::sbi::ResetType::Shutdown,
@@ -69,9 +95,61 @@ fn finish_kernel_stack_overflow() -> ! {
     successful_qemu_test_shutdown()
 }
 
+/// smp-stack検査では、もう一方のhartが別のkernel stack topで`__run_user`へ
+/// 入った後に溢れても、溢れたhart自身のguard pageとして診断できたことが
+/// 成功条件である。もう一方のhartがまだ入っていなければ、stack topを全hartで
+/// 一つの値に置く誤りも同じ診断になり、検査の前提を満たさないため失敗とする。
+#[cfg(all(target_arch = "riscv64", feature = "qemu-test-smp-stack"))]
+fn finish_kernel_stack_overflow() -> ! {
+    let this = hart::current();
+    let other_top = hart::all()
+        .iter()
+        .find(|local| local.slot() != this.slot())
+        .map_or(0, |local| local.kernel_stack_top());
+    if other_top == 0 || other_top == this.kernel_stack_top() {
+        crate::console::emergency_print(format_args!(
+            "[MINIOS_TEST] smp-stack: failed other_stack_top={other_top:#x}\r\n"
+        ));
+        arch::riscv64::sbi::system_reset(
+            arch::riscv64::sbi::ResetType::Shutdown,
+            arch::riscv64::sbi::ResetReason::SystemFailure,
+        )
+    }
+    crate::console::emergency_print(format_args!(
+        "[MINIOS_TEST] smp-stack: overflow detected\r\n"
+    ));
+    successful_qemu_test_shutdown()
+}
+
+/// smp-stack検査：このtrapが`exit`のsyscallなら、もう一方のhartが
+/// `__run_user`でprocessへ2回入るまで、BKLを取る前に待つ。2回目のdispatchが
+/// 数えられた時点で、1回目の`__run_user`は終わっている。BKLを持たずに
+/// 待つため、もう一方のhartはsyscallとdispatchを続けられる。来なければ
+/// 待ち続け、testは期限切れで失敗する。
+#[cfg(all(target_arch = "riscv64", feature = "qemu-test-smp-stack"))]
+fn wait_for_other_hart_dispatch(context: &UserContext) {
+    const ECALL_FROM_U: usize = 8;
+    if arch::riscv64::csr::read_scause() != ECALL_FROM_U
+        || context.register(17) != minios_abi::syscall::SyscallNumber::Exit as usize
+    {
+        return;
+    }
+    let this = hart::current().slot();
+    let Some(other) = hart::all().iter().find(|local| local.slot() != this) else {
+        return;
+    };
+    let start = other.dispatches();
+    while other.dispatches() < start + 2 {
+        core::hint::spin_loop();
+    }
+}
+
 /// syscall処理中のtrap stackを、guard pageへ届くまで再帰で使い切る。
 /// 一段ごとに`black_box`へ渡す配列がframeをstack上に残す。
-#[cfg(all(target_arch = "riscv64", feature = "qemu-test-kernel-stack"))]
+#[cfg(all(
+    target_arch = "riscv64",
+    any(feature = "qemu-test-kernel-stack", feature = "qemu-test-smp-stack")
+))]
 #[allow(unconditional_recursion)]
 #[inline(never)]
 fn exhaust_kernel_stack(depth: usize) -> usize {
@@ -87,6 +165,9 @@ fn exhaust_kernel_stack(depth: usize) -> usize {
 /// hartに割り込まれずに引き継ぎ、次の`__run_user`の前に手放す。
 #[cfg(target_arch = "riscv64")]
 unsafe fn rust_user_trap_handler_impl(context: *mut UserContext) -> RunExit {
+    // Safety: 呼び出し側の契約により有効なcontextである。
+    #[cfg(feature = "qemu-test-smp-stack")]
+    wait_for_other_hart_dispatch(unsafe { &*context });
     crate::smp::lock();
     // trap窓のfile I/Oは、device完了待ちになったら`WouldBlock`として返し、
     // callerを`BlockedOnIo`で寝かせられる。trap窓の外（dispatch loop）では
@@ -207,6 +288,12 @@ fn user_trap_system_call(context: &mut UserContext) -> RunExit {
             arch::riscv64::sbi::ResetType::Shutdown,
             arch::riscv64::sbi::ResetReason::SystemFailure,
         );
+    }
+    // smp-stack検査は、もう一方のhartが`__run_user`を通った後の`exit`で、
+    // 本物のsyscall trapの中のtrap stackを使い切る。
+    #[cfg(feature = "qemu-test-smp-stack")]
+    if context.register(17) == minios_abi::syscall::SyscallNumber::Exit as usize {
+        core::hint::black_box(exhaust_kernel_stack(0));
     }
     // Safety: runnerが`__run_user`の直前にこのhartへ設定した参照である。
     // handlerの実行中はrunnerがassembly内で待機しているため、同時にaliasしない。
