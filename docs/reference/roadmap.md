@@ -166,12 +166,12 @@ networkを扱うには、外部割り込みでdeviceの完了を受け取る基�
 
 - **hartごとのboot**（完了）：SBI HSMで二つ目のhartを起動します。`smp-boot`が`-smp 2`でsecondary hartのS-mode到達を、`smp-timer`がsecondary側のper-hart trap handlerでのtimer割り込み受信を検証済みです。payloadではsecondary hartが専用stackでkernel address spaceへ入り、hartごとの実行状態（`HartLocal`）とquantumを持ってschedulerへ参加します。trap stackはprocessごとに持つため、hartごとには要りません。
 - **spinlock**（一部完了）：`SpinLock` primitiveを導入し、UART出力をhart間で直列化済みです。kernel heapとframe poolも`SpinLock`で守り、`smp-heap`が二つのhartからの同時の割り当て・解放と、heapの成長・返却の競合を検証済みです。`ProcessTable`、fd table、pipe buffer、file storage、network stackなどkernelの共有状態は、big kernel lock（BKL）一つで直列化しました。syscallの処理は二つのhartで並行しませんが、U-modeの実行は並行します。細かいlockへの分割は、BKLの待ちが問題になってから検討します。
-- **IPI**（一部完了）：process終了やpipeの起床を別hartへ通知します。`smp-ipi`がboot hartからsecondary hartへのSBI IPI配送（supervisor software割り込みの受信と`sip.SSIP`クリア）を検証済みですが、scheduler経路への接続はこれからです。いまはidleのsecondary hartが遅くとも次のtick（10 ms）でtableを見直します。
+- **IPI**（完了）：processの起床、spawn、killで生まれた仕事を、idleで眠る別hartへ通知します。syscallの後とdispatchで、どのhartも手を付けていない仕事が残り、もう一方のhartがidleなら、SBI IPIで起こして次のtick（10 ms）を待たせません。`smp-ipi`がboot hartからsecondary hartへのSBI IPI配送（supervisor software割り込みの受信と`sip.SSIP`クリア）を、`smp-wake`がkillされたprocessの回収のためにidleのhartがIPIで起きることを検証済みです。
 - **外部割り込みの配送先**（完了）：PLICのcontextをhartごとにFDTから引き、OpenSBIがどちらのhartでkernelを起動しても、そのhartのcontextで外部割り込みを受けます。`smp-irq`がsecondary hart自身のcontextでのPLIC割り込みの受信を検証済みです。device割り込みはboot hartのcontextへ集め、dispatch loopの先頭ではどちらのhartもBKLの下でclaimします。
 - **QEMUの`-smp 2`**（完了）：release gateのQEMU経路を`-smp 1`と`-smp 2`の両方で実行します。`cargo xtask check`の最後の段階が`smp-*`以外の全QEMU testを`-smp 2`でもう一度実行し、OpenSBIがhart 1からkernelを起動した回を含めて同じ検査を通します。個別の経路は`cargo xtask test --smp 2 <test>`で再現できます。payloadを走らせるtestでは、二つのhartがprocessを実行します。
 - **multi-hart scheduler**（完了）：二つのhartが同じdispatch loopを回し、実行中でないprocessを選んでU-modeを並行に実行します。実行中のprocessは`on_cpu`で他のhartから守り、別のhartからkillされたprocessは次のtrapでkernelへ戻してから回収します。`smp-sched`が、二つのhartが同時にU-modeでprocessを実行したことを観測します。
 
-受け入れ条件は、全既存経路が`-smp 2`でも同じframe列を出すことと、`cargo xtask test smp-sched`が二つのhartで同時に進むprocessを観測することです。
+受け入れ条件は、全既存経路が`-smp 2`でも同じframe列を出すこと、`cargo xtask test smp-sched`が二つのhartで同時に進むprocessを観測すること、`cargo xtask test smp-wake`がIPIによるidleのhartの起床を観測することです。
 ただし複数processのframeが交差する順序は、2 hartでは同時実行のため変わり得ます。`sched`の2 hart検査は、各process内の順序と終了codeが同じであることを確かめます。
 
 ### 対象外のまま残すもの
