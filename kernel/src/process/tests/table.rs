@@ -467,10 +467,10 @@ fn take_oldest_drains_in_spawn_order() {
     assert!(table.is_empty());
 }
 
-// Catches the Vec ever re-allocating while it holds live processes: the
-// scheduler keeps a raw pointer into `procs` across a syscall dispatch
-// that may itself insert a spawned process, so filling the table must
-// not move existing entries.
+// Catches live processes moving while the table fills: the scheduler
+// keeps a raw pointer to the dispatched process across a syscall that may
+// itself insert a spawned process, so filling the table must not move
+// existing entries.
 #[test]
 fn table_fill_never_moves_live_processes() {
     let mut fixture = SpawnFixture::new();
@@ -488,4 +488,122 @@ fn table_fill_never_moves_live_processes() {
         let process = table.get(pid).expect("process is live");
         assert_eq!(process as *const Process, *pointer);
     }
+}
+
+// Catches taking one process moving the others: a hart keeps a raw pointer
+// to the process it dispatched while another hart reaps an older process,
+// so removing an earlier slot must leave every remaining process in place.
+#[test]
+fn taking_a_process_keeps_the_others_in_place() {
+    let mut fixture = SpawnFixture::new();
+    let mut table = ProcessTable::new();
+
+    for name in ["p0", "p1", "p2"] {
+        table.insert(fixture.spawn(name)).expect("insert process");
+    }
+    let p1 = table.get(1).expect("p1 is live") as *const Process;
+    let p2 = table.get(2).expect("p2 is live") as *const Process;
+
+    let mut taken = table.take(0).expect("p0 is live");
+    taken
+        .reclaim(&mut fixture.frames)
+        .unwrap_or_else(|error| panic!("reclaim must succeed: {error:?}"));
+
+    assert_eq!(table.get(1).expect("p1 stays") as *const Process, p1);
+    assert_eq!(table.get(2).expect("p2 stays") as *const Process, p2);
+    // Safety: p1とp2はtableに残っており、`Box`の確保先は動かない。
+    assert_eq!(unsafe { (*p1).pid() }, 1);
+    assert_eq!(unsafe { (*p2).pid() }, 2);
+}
+
+// Catches two harts dispatching the same process: a process running on one
+// hart must not be picked by the other, and it rejoins the rotation once
+// its hart hands it back.
+#[test]
+fn pick_next_skips_processes_running_on_a_hart() {
+    let mut fixture = SpawnFixture::new();
+    let mut table = ProcessTable::new();
+
+    for name in ["p0", "p1", "p2"] {
+        table.insert(fixture.spawn(name)).expect("insert process");
+    }
+
+    table.get_mut(0).unwrap().set_on_cpu(true);
+    let sequence: Vec<usize> = (0..4).map(|_| table.pick_next().unwrap()).collect();
+    assert_eq!(sequence, [1, 2, 1, 2]);
+
+    table.get_mut(1).unwrap().set_on_cpu(true);
+    table.get_mut(2).unwrap().set_on_cpu(true);
+    assert_eq!(table.pick_next(), None);
+    // 実行中のprocessはRunnableのままなので、deadlockではない。
+    assert!(!table.deadlocked());
+
+    table.get_mut(0).unwrap().set_on_cpu(false);
+    assert_eq!(table.pick_next(), Some(0));
+}
+
+// Catches a hart reaping a process that another hart is still running:
+// a kill that lands while the victim is dispatched must wait for the
+// victim's hart to hand it back before the run loop collects it.
+#[test]
+fn killed_processes_are_reaped_only_after_their_hart_returns() {
+    let mut fixture = SpawnFixture::new();
+    let mut table = ProcessTable::new();
+
+    table
+        .insert(fixture.spawn("killer"))
+        .expect("insert killer");
+    table
+        .insert(fixture.spawn("victim"))
+        .expect("insert victim");
+
+    table.get_mut(1).unwrap().set_on_cpu(true);
+    assert_eq!(table.mark_killed(0, 1), Ok(()));
+    assert!(table.get(1).unwrap().is_killed());
+    assert_eq!(table.killed_pids().count(), 0);
+
+    table.get_mut(1).unwrap().set_on_cpu(false);
+    assert_eq!(table.killed_pids().collect::<Vec<_>>(), [1]);
+}
+
+// Catches a running victim escaping its kill: when another hart kills a
+// process that is still inside its own syscall, the block that syscall
+// records afterwards must not overwrite Killed, and no wake revives it.
+#[test]
+fn killed_is_terminal_for_every_block_and_wake() {
+    let mut fixture = SpawnFixture::new();
+    let mut table = ProcessTable::new();
+
+    table
+        .insert(fixture.spawn("killer"))
+        .expect("insert killer");
+    table
+        .insert(fixture.spawn("victim"))
+        .expect("insert victim");
+    table.mark_killed(0, 1).expect("kill victim");
+
+    let victim = table.get_mut(1).unwrap();
+    victim.block_on_io();
+    victim.block_on_pid(0);
+    victim.block_on_pipe(3);
+    victim.block_until(5);
+    victim.block_on_stdin();
+    victim.wake();
+    assert!(victim.is_killed());
+    assert_eq!(table.killed_pids().collect::<Vec<_>>(), [1]);
+    assert_eq!(table.pick_next(), Some(0));
+}
+
+// Catches the run loop freeing a process that a hart is still running on:
+// `take` must refuse a dispatched process instead of handing its kernel
+// stack and context back to the allocator.
+#[test]
+#[should_panic(expected = "still running on a hart")]
+fn take_refuses_a_process_running_on_a_hart() {
+    let mut fixture = SpawnFixture::new();
+    let mut table = ProcessTable::new();
+
+    table.insert(fixture.spawn("p0")).expect("insert p0");
+    table.get_mut(0).unwrap().set_on_cpu(true);
+    let _ = table.take(0);
 }
