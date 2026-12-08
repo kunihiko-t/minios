@@ -30,7 +30,7 @@ host側では[`xtask/src/bundle.rs`](../../xtask/src/bundle.rs)の`render_manife
 
 ### Processとround-robin
 
-[`kernel/src/process.rs`](../../kernel/src/process.rs)の`Process`は、user address spaceを持つ`LoadedImage`、guard page付きのkernel trap stack、中断時の`UserContext`、process状態を所有します。
+[`kernel/src/process/mod.rs`](../../kernel/src/process/mod.rs)の`Process`は、user address spaceを持つ`LoadedImage`、guard page付きのkernel trap stack、中断時の`UserContext`、process状態を所有します。
 allocatorやframe memoryへの参照は保持せず呼び出し側が都度渡すため、生存中のprocess同士がborrowを共有せず、一つのtableが複数のprocessを同時に抱えられます。
 
 `ProcessTable`は`Vec`でlive processだけを保持し、`insert`のたびに`next_pid`から単調にpidを採番します。
@@ -190,7 +190,7 @@ decoderが再開可能でなければ、残りのbyteをheaderの先頭として
 `spin`は1 tickのうちに`a3`まで進むため、`a1 < b1 < a3`が崩れてtestが失敗します。
 確認後は呼び出しを元に戻します。
 
-[`kernel/src/process.rs`](../../kernel/src/process.rs)の`pick_next`へ、四つのprocessのうち二つを`BlockedOnStdin`にした状態で走査順を確かめるhost testを追加してください。
+[`kernel/src/process/tests/table.rs`](../../kernel/src/process/tests/table.rs)へ、四つのprocessのうち二つを`BlockedOnStdin`にした状態で`pick_next`の走査順を確かめるhost testを追加してください。
 `last_picked`のprocessを`take`で抜いた後に、先頭から走査が再開することも確認します。
 試験後は`cargo test -p minios-kernel process::tests --locked`を実行してください。
 

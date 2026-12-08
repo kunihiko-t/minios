@@ -8,6 +8,8 @@ pub mod fuzz;
 pub mod guest;
 mod imem;
 pub mod qemu;
+#[cfg(test)]
+mod source_limits;
 pub mod tools;
 
 use std::{fmt, io::Write, path::Path, time::Instant};

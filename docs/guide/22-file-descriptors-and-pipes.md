@@ -26,7 +26,7 @@ pipeは容量が有限のため、空のpipeからの`read`と満杯のpipeへ�
 
 ### fd table
 
-fd tableは[`kernel/src/process.rs`](../../kernel/src/process.rs)の`FileFdTable`です。
+fd tableは[`kernel/src/process/mod.rs`](../../kernel/src/process/mod.rs)の`FileFdTable`です。
 slot数は[`kernel/src/user/syscall/mod.rs`](../../kernel/src/user/syscall/mod.rs)の`FD_TABLE_LEN`（19）で、[`abi/src/syscall.rs`](../../abi/src/syscall.rs)の`FIRST_FILE_FD`（3）と`MAX_OPEN_FILES`（16）の和です。
 fd番号はslot indexそのものです。
 各slotは`Option<FdEntry>`であり、`FdEntry::Console(ConsoleFd)`、`FdEntry::File(FileFd)`、`FdEntry::Pipe { id, write }`のいずれかを持ちます。
