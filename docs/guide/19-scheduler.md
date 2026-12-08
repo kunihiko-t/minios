@@ -58,10 +58,11 @@ tickの周期は[`kernel/src/time.rs`](../../kernel/src/time.rs)の`TICKS_PER_SE
 
 `run_boot_payload`はmanifestのimageを宣言順に`Process::spawn`して`ProcessTable`へ入れ、pidがimage indexと一致することを確認します。
 dispatch loopの前に`sstatus.SIE`を落とし、`stvec`を`__user_trap_entry`へ向け、`sie`のSTIEを立てます（U-mode実行中の割り込み配送は`sstatus.SIE`に依りません）。
+`sie`には、device割り込みのSEIEと、第24章で使うsoftware割り込みのSSIEも立てます。
 loopの一周は次の順序で進みます。
 
 1. `console::stdin_pending`がtrueなら`wake_all_blocked`でblock中のprocessを起こし、続けて`wake_sleepers`で起床tickに達したsleep中のprocessを起こします。
-2. `pick_next`でpidを選び、`None`ならstdinのbyte到着か`sip.STIP`（timer割り込みのpending）をpollします。STIPが立っていれば`time::handle_interrupt`でtickを進め、loopの先頭へ戻ります。
+2. `pick_next`でpidを選び、`None`なら`wfi`で眠ります。起きたら`sip.STIP`（timer割り込みのpending）を確かめ、立っていれば`time::handle_interrupt`でtickを進めて、loopの先頭へ戻ります。
 3. `__run_user`へprocessの`context_ptr`、`user_satp`、`kernel_stack_top`を渡してU-modeへ入ります。
 4. 戻ったら`reload_context`でtrap frame slot（kernel stack topから416 byte下）の中断contextを`Process`へ回収します。
 5. outcomeが`PREEMPTED`ならそのまま、`BLOCKED`なら`block_on_stdin`、`EXIT`なら終了frameを送って`reclaim_process_slot`で回収します。
@@ -91,7 +92,8 @@ handlerはこれをtimer割り込みと同じ`USER_RUN_OUTCOME_PREEMPTED`へ写�
 `sleep(0)`はmarkせずに`yield`と同じ経路を通ります。
 
 dispatch loopのS-modeは`sstatus.SIE`を落としているため、全processがblock中の間はtimer割り込みでtrapせず、tickは進みません。
-そこでidle待ちはstdinと並べて`sip.STIP`をpollし、立っていれば`handle_interrupt`でtickを進めて次のtimerを再アームします。
+そこでidleは`wfi`で眠り、起きたら`sip.STIP`を確かめて、立っていれば`handle_interrupt`でtickを進めて次のtimerを再アームします。
+`wfi`は`sstatus.SIE`に依らず、`sie`で許可した割り込みがpendingになれば起きるため、次のtickかUART受信で必ず戻ります。
 この方法なら、process一つだけがsleepしている場合も期限に起こせます。
 
 `clock`が数えるのは起動からの時間で、日付は分かりません。

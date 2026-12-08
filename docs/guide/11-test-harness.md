@@ -177,13 +177,13 @@ OpenSBIはどちらのhartでもkernelを起動し得るため、hart 0のcontex
 `smp-sched`も`-smp 2`で起動し、経過時間を読む`clock`以外のsyscallを挟まずに約400 ms計算を続けてから`spin done`を出すguestを二つ、payloadとして並べます。
 kernelは`__run_user`でprocessを実行中のhartの数とその最大値、hartごとのdispatch回数を数え、二つのhartが同時にU-modeでprocessを実行し、両方のhartがdispatchした場合だけ`[MINIOS_TEST] smp-sched: ok harts=2 parallel=2`で始まるマーカーを出します。
 harnessはマーカーに加えて、二つの`ProcExit`が終了コード0で届くこと、`spin done`が二回出ること、回収診断が`processes=2`を報告することを要求します。
-secondary hartがschedulerへ参加しない実装では、二つ目のprocessは一つ目の終了を待ってから同じhartで走るため、同時実行数が1のままでマーカーが出ません。
+secondary hartがschedulerへ参加しない実装では、二つのprocessが一つのhartで交互に走るため、同時実行数が1のままで`ok`のマーカーが出ません。
 `smp-wake`も`-smp 2`で起動し、stdin待ちへ入るvictim三つと、それらを一つずつkillするkillerをpayloadとして並べます。
-killerは`procinfo`で三つのvictimのstdin待ちを確かめてから、もう一方のhartが選べるprocessを失ってidleの`wfi`で眠るのに十分な約30 msずつ計算を挟んでkillします。最後のkillの後も約100 ms計算を続けます。その間は`clock`以外のsyscallを挟まないため、killerのhartはvictimを回収できません。
+killerは`procinfo`で三つのvictimのstdin待ちを確かめてから、もう一方のhartが選べるprocessを失ってidleの`wfi`で眠るのに十分な約30 msずつ計算を挟んでkillします。最後のkillの後も約100 ms計算を続け、その間は`clock`以外のsyscallを挟みません。
 kernelは、idleのhartが次のtickより先にIPIで起きた回数を数えます。起きたときに`sip`のSSIPが立ち、STIPが立っていない回です。1回以上なら`[MINIOS_TEST] smp-wake: ok harts=2`で始まるマーカーを出します。
-IPIで起きた直後にtickが重なると、どちらで起きたかを見分けられません。最初のIPIの配送はQEMUが経路を初めて翻訳するため1 ms前後かかり、この重なりが起きやすくなります。そのためkillを三回に分けています。
+IPIで起きた直後にtickが重なると、どちらで起きたかを見分けられません。最初のIPIによる起床は1 ms前後かかり（QEMUがその経路のcodeを初めて翻訳するためと考えられます）、この重なりが起きやすくなります。そのためkillを三回に分けています。
 harnessはマーカーに加えて、三つのvictimの`ProcExit`（終了コード75）が全てkillerの`ProcExit`（終了コード0）より先に届くこと、`killer done`が一回出ること、回収診断が`processes=4`を報告することを要求します。
-IPIを送らない実装でも、眠っていたhartは次のtick（10 ms）で起きて回収します。回収の順序だけではIPIの有無を区別できないため、起床の経路はマーカーで確かめます。
+IPIを送らない実装でも、眠っていたhartは次のtick（10 ms）で起き、killerのhartもtimerのpreemptでloopへ戻ったときに回収できます。回収の順序だけではIPIの有無を区別できないため、起床の経路はマーカーで確かめます。
 
 `cargo xtask test --smp 2 net-udp`のように`--smp 2`を付けると、`smp-*`以外のQEMU testも2 hartのQEMU `virt`で起動します。
 `smp-*`は元から2 hartで起動し、`--smp 1`は付けない場合と同じです。
@@ -380,7 +380,7 @@ Cargoの子プロセスが失敗した場合も、実行コマンド、終了ス
 - `xtask/src/cargo.rs`：Cargoの子プロセスと、コマンド、終了ステータス、出力の診断
 - `xtask/src/qemu.rs`：QEMUの引数、マーカーと対話の検証、制限時間、プロセスの終了と回収、対話記録
 - `xtask/src/disk.rs`：QEMU virtio検査用のFAT32 disk imageの生成
-- `xtask/src/docs.rs`：ローカルのMarkdownリンクと第1章から第23章までの必須構造
+- `xtask/src/docs.rs`：ローカルのMarkdownリンクと第1章から第24章までの必須構造
 - `kernel/src/main.rs`：テスト用機能ごとのマーカーとシェルの起動
 - `.github/workflows/ci.yml`：Linux上で同じ`setup`と`check`を呼ぶCI
 

@@ -159,7 +159,8 @@ pub fn handle_interrupt() -> Result<(), minios_kernel::sbi::SbiError> {
 
 /// secondary hartの最初のtickを予約する。`sie`の許可は呼び出し側が
 /// trap入口と合わせて設定し、`sstatus.SIE`は立てない（dispatch loopは
-/// S-mode割り込みを遮断したまま`sip`をpollする）。
+/// S-mode割り込みを遮断したまま回り、idleでは`wfi`から覚めた後に`sip`を
+/// 確かめる）。
 #[cfg(target_arch = "riscv64")]
 pub fn start_secondary() -> Result<(), minios_kernel::sbi::SbiError> {
     schedule_next()
