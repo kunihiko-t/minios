@@ -1117,6 +1117,19 @@ impl ProcessTable {
         None
     }
 
+    /// どのhartも手を付けていない仕事が残っていれば`true`。実行中でない
+    /// runnable process、回収待ちの`Killed`、`now`（現在tick）で期限に達した
+    /// sleep中processが該当する。もう一方のhartがidleで眠っていれば、
+    /// dispatch loopとtrap handlerはIPIで起こしてこの仕事を拾わせる。
+    pub fn has_waiting_work(&self, now: u64) -> bool {
+        self.procs.iter().any(|process| {
+            !process.on_cpu
+                && (process.is_runnable()
+                    || process.is_killed()
+                    || matches!(process.state, ProcessState::BlockedUntil(deadline) if deadline <= now))
+        })
+    }
+
     /// `pick_next`が`None`を返したときに、全processがpid待ちかpipe待ちなら
     /// `true`。stdin、device I/O、timerのいずれの起床源も残っていないため、
     /// `wfi`で待っても条件は変わらない。run loopはdeadlockとしてpayloadを

@@ -8,8 +8,11 @@
 //!   kernel内でlockを持たずに走るのは、`wfi`で眠る間だけである。
 //! - secondary hartの起動：SBI HSMの`hart_start`で、boot側でないhartを
 //!   専用stackとentry stubから起こす。
+//! - idleのhartの起床：選べるprocessがないhartは印を立てて`wfi`で眠る。
+//!   別のhartが仕事を見つけたら、SBI IPIのsupervisor software割り込みで
+//!   起こし、次のtickを待たせない。
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::arch;
 
@@ -59,6 +62,64 @@ pub(crate) fn unlock() {
     }
     BKL.owner.store(0, Ordering::Relaxed);
     BKL.now_serving.fetch_add(1, Ordering::Release);
+}
+
+/// `sip`/`sie`のsupervisor software割り込みのbit（SSIP/SSIE）。
+pub(crate) const SOFTWARE_INTERRUPT: usize = 1 << 1;
+
+// もう一方のhartを`1 - slot`で引くため、hartは二つに限る。
+const _: () = assert!(super::hart::MAX_HARTS == 2);
+
+/// hartごとの「idleの`wfi`で眠っている」印。BKLを手放して眠る直前に立て、
+/// 取り直したら下ろす。読み書きはBKLを持つ間だけなので、順序はBKLが保つ。
+static IDLE: [AtomicBool; super::hart::MAX_HARTS] =
+    [const { AtomicBool::new(false) }; super::hart::MAX_HARTS];
+
+/// idleのhartがIPIで起きた回数。`smp-wake`検査が観測する。
+static IPI_WAKES: AtomicUsize = AtomicUsize::new(0);
+
+/// BKLを持ったまま呼ぶ。このhartがidleの`wfi`で眠ることを、他のhartへ示す。
+pub(crate) fn enter_idle() {
+    IDLE[super::hart::current().slot()].store(true, Ordering::Relaxed);
+}
+
+/// idleの`wfi`から覚め、BKLを取り直してから呼ぶ。印を下ろし、届いていた
+/// IPIのpendingを下ろす。IPIで起きた回数も数える。
+pub(crate) fn leave_idle() {
+    IDLE[super::hart::current().slot()].store(false, Ordering::Relaxed);
+    if arch::riscv64::csr::read_sip() & SOFTWARE_INTERRUPT != 0 {
+        IPI_WAKES.fetch_add(1, Ordering::Relaxed);
+        clear_ipi();
+    }
+}
+
+/// 届いたIPIのpending（`sip.SSIP`）を下ろす。idleの外、U-modeの実行中に
+/// 届いたIPIは、trap handlerがこれを呼んで同じprocessへ戻る。
+pub(crate) fn clear_ipi() {
+    // Safety: S-modeで、このhartの`sip.SSIP`だけを下ろす。
+    unsafe { core::arch::asm!("csrci sip, 2", options(nomem, nostack)) };
+}
+
+/// BKLを持って呼ぶ。もう一方のhartがidleで眠っていて、`has_work`が`true`を
+/// 返せば、IPIで起こす。同じ眠りへ二度送らないよう、送ったら印を下ろす。
+/// 起きたhartは、dispatch loopの先頭からtableを見直す。
+pub(crate) fn wake_idle_hart(has_work: impl FnOnce() -> bool) {
+    let harts = super::hart::all();
+    let other = &harts[1 - super::hart::current().slot()];
+    let idle = &IDLE[other.slot()];
+    if !idle.load(Ordering::Relaxed) || !has_work() {
+        return;
+    }
+    idle.store(false, Ordering::Relaxed);
+    // SBIがIPIを拒んでも、眠っているhartは遅くとも次のtickで起きて
+    // tableを見直すため、payloadは止めない。
+    let _ = arch::riscv64::sbi::send_ipi(1 << other.hart_id(), 0);
+}
+
+/// idleのhartがIPIで起きた回数。
+#[cfg(feature = "qemu-test-smp-wake")]
+pub(crate) fn ipi_wakes() -> usize {
+    IPI_WAKES.load(Ordering::Relaxed)
 }
 
 /// secondary hartの専用stack。HSM entryが`sp`をここへ切り替えるまで

@@ -96,6 +96,11 @@ unsafe fn rust_user_trap_handler_impl(context: *mut UserContext) -> RunExit {
     let exit = unsafe { handle_user_trap_locked(context) };
     crate::storage::virtio_blk::set_io_block_allowed(false);
     if exit == RunExit::Resume {
+        // syscallがprocessを起こしたりspawnしたりして、どのhartも手を付けて
+        // いない仕事が増えていれば、idleで眠るもう一方のhartを起こす。
+        // `ReturnToKernel`では、このhartのdispatch loopが同じ確認をする。
+        // Safety: BKLを持つtrap handlerの実行窓である。
+        unsafe { wake_idle_hart_for_waiting_work() };
         crate::smp::unlock();
     }
     exit
@@ -115,8 +120,17 @@ unsafe fn handle_user_trap_locked(context: *mut UserContext) -> RunExit {
         TrapAction::SystemCall => user_trap_system_call(context),
         TrapAction::Timer => user_trap_timer(),
         // PLICのclaim/dispatchだけを済ませ、同じuser contextへそのまま戻す。
+        // stdinやdeviceの完了を待つprocessは、dispatch loopの先頭でしか
+        // 起きないため、idleで眠るもう一方のhartを起こしてloopを回させる。
         TrapAction::External => {
             crate::drivers::plic::handle_external_pending();
+            crate::smp::wake_idle_hart(|| true);
+            RunExit::Resume
+        }
+        // idleの外で届いたIPI。眠っていないhartには用がないため、pendingを
+        // 下ろして同じuser contextへそのまま戻す。
+        TrapAction::Software => {
+            crate::smp::clear_ipi();
             RunExit::Resume
         }
         TrapAction::Fatal { scause, stval } => user_trap_fatal(scause, stval),
@@ -147,6 +161,7 @@ fn user_trap_killed(action: TrapAction) -> RunExit {
             }
         }
         TrapAction::External => crate::drivers::plic::handle_external_pending(),
+        TrapAction::Software => crate::smp::clear_ipi(),
         TrapAction::SystemCall | TrapAction::Fatal { .. } => {}
     }
     hart::current().set_outcome(USER_RUN_OUTCOME_PREEMPTED);

@@ -42,6 +42,9 @@ qemu-test-smp-heap = []
 # `-smp 2`環境のpayloadで、二つのhartが同時にuser processを実行したことを
 # payloadの終わりにmarkerで報告する。
 qemu-test-smp-sched = []
+# `-smp 2`環境のpayloadで、idleで眠っていたhartが別のhartのIPIで起きた
+# ことを、payloadの終わりにmarkerで報告する。
+qemu-test-smp-wake = []
 qemu-test-fdt = []
 qemu-test-heap = []
 qemu-test-virtio = []
