@@ -1,6 +1,6 @@
 pub const BOOT_MAGIC: [u8; 8] = *b"MINICTR\0";
 pub const BOOT_ABI_MAJOR: u16 = 1;
-pub const BOOT_ABI_MINOR: u16 = 2;
+pub const BOOT_ABI_MINOR: u16 = 3;
 pub const BOOT_HEADER_LEN: usize = 96;
 // QEMU `virt`はFDTをDRAM上端の2 MiB予約領域へ置く。payload窓はその直下にあり、
 // bundleがFDTを上書きしないよう上限は6 MiBである。
@@ -49,8 +49,8 @@ impl BootHeader {
         if read_u16(bytes, 8)? != BOOT_ABI_MAJOR {
             return Err(BootHeaderError::UnsupportedMajor);
         }
-        // minorは自身以下のbundleを受理し、既存hostの1.0 bundleと共存する。
-        // hostはReadyのminorでStdin対応を判定する。
+        // minorは自身以下のbundleを受理し、1.0から1.2のbundleと共存する。
+        // hostはReadyのminorでStdin対応などminorごとの機能を判定する。
         if read_u16(bytes, 10)? > BOOT_ABI_MINOR {
             return Err(BootHeaderError::UnsupportedMinor);
         }
@@ -235,19 +235,20 @@ mod tests {
         assert_eq!(header.digest, [0x5a; 32]);
     }
 
+    // Catches a minor bump dropping older bundles: every minor from 1.0 up to
+    // the current release must still decode, since hosts keep 1.0-1.2
+    // bundles in their stores.
     #[test]
     fn accepts_minor_versions_up_to_the_current_release() {
-        let mut current = canonical_bytes();
-        current[10..12].copy_from_slice(&BOOT_ABI_MINOR.to_le_bytes());
-
-        assert_eq!(
-            BootHeader::decode(&canonical_bytes()).map(|header| header.total_len),
-            Ok(120)
-        );
-        assert_eq!(
-            BootHeader::decode(&current).map(|header| header.total_len),
-            Ok(120)
-        );
+        for minor in 0..=BOOT_ABI_MINOR {
+            let mut bytes = canonical_bytes();
+            bytes[10..12].copy_from_slice(&minor.to_le_bytes());
+            assert_eq!(
+                BootHeader::decode(&bytes).map(|header| header.total_len),
+                Ok(120),
+                "minor {minor}"
+            );
+        }
         assert_eq!(
             canonical_header().encode()[10..12],
             BOOT_ABI_MINOR.to_le_bytes()
@@ -271,7 +272,7 @@ mod tests {
         assert_eq!(
             &bytes[..56],
             &[
-                b'M', b'I', b'N', b'I', b'C', b'T', b'R', 0, 1, 0, 2, 0, 96, 0, 0, 0, 120, 0, 0, 0,
+                b'M', b'I', b'N', b'I', b'C', b'T', b'R', 0, 1, 0, 3, 0, 96, 0, 0, 0, 120, 0, 0, 0,
                 0, 0, 0, 0, 96, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 104, 0, 0, 0, 0, 0, 0,
                 0, 16, 0, 0, 0, 0, 0, 0, 0,
             ],
