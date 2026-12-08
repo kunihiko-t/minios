@@ -116,6 +116,7 @@ cargo build -p minios-kernel --bin minios-kernel --target riscv32im-unknown-none
 21. [FAT32の読み書き](docs/guide/21-fat32.md)
 22. [file descriptorとpipe](docs/guide/22-file-descriptors-and-pipes.md)
 23. [spawn、waitpid、exec](docs/guide/23-process-syscalls.md)
+24. [二つのhartでprocessを実行する](docs/guide/24-smp.md)
 
 ## 設計資料
 

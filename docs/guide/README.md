@@ -1,9 +1,9 @@
 # MiniOS学習ガイド
 
 このガイドは、前の章で作った機能を次の章の土台にする実習教材です。
-初めて読むときは第1章から第23章まで順に進み、実装中は各章の「実行と確認」と「よくある失敗」を参照してください。
+初めて読むときは第1章から第24章まで順に進み、実装中は各章の「実行と確認」と「よくある失敗」を参照してください。
 
-## 全23章
+## 全24章
 
 1. [MiniOSで学ぶこと](01-introduction.md)：到達点を知り、ホストとゲストの境界を分類する。
 2. [開発環境とQEMU](02-setup.md)：RustターゲットとQEMUを、再現可能なコマンドで診断する。
@@ -28,13 +28,14 @@
 21. [FAT32の読み書き](21-fat32.md)：cluster chain、長いfile名、pathの解決、作成と削除と改名を追う。
 22. [file descriptorとpipe](22-file-descriptors-and-pipes.md)：processごとのfd table、位置指定I/O、metadata、kernel所有のpipeを追う。
 23. [spawn、waitpid、exec](23-process-syscalls.md)：guestからのprocess生成、終了codeの回収、imageの置き換え、fdの継承を追う。
+24. [二つのhartでprocessを実行する](24-smp.md)：secondary hartの起動、hartごとの状態、big kernel lock、実行中processの保護、IPIによるidleのhartの起床を追う。
 
 ## ガイド内の移動
 
 各章末の「次の章」には、前後の章と必要な資料へのリンクがあります。
 最初は「次の章」のリンクをたどり、用語やアドレスを確認したときはブラウザーの戻る操作で同じ位置へ戻ると読み進めやすくなります。
-第1章の前と第23章の次は、この索引です。
-`01-...md`から`23-...md`までの各章は、「学習目標」「背景」「実装」「実行と確認」「よくある失敗」「演習」「次の章」の七つの節を持ちます。
+第1章の前と第24章の次は、この索引です。
+`01-...md`から`24-...md`までの各章は、「学習目標」「背景」「実装」「実行と確認」「よくある失敗」「演習」「次の章」の七つの節を持ちます。
 `cargo xtask check`は、この構造も検査します。
 
 [リポジトリのREADME](../../README.md) | [全体構成](../reference/architecture.md) | [問題の切り分け方](../reference/troubleshooting.md)

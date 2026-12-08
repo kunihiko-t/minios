@@ -176,7 +176,7 @@ ELF loaderが返す`LoadedImage`は、実行前は**inactive**です。
   `user-exit`、`payload`、`payload-args`、`payload-stdin`経路はstdout、必要な場合はstderr、Exit、回収をcontrol frameで観測します。
   `payload-args`経路のbundleにはbuild済みRust guestを格納します。
   `sched`経路は二つのguestを持つmanifest v2 bundleを通常カーネルへ渡し、stdoutの交差と`PROC_EXIT` frameを検査します。
-- `docs.rs`：リポジトリ内の相対Markdown linkと、第1章から第23章までの七つの必須節を検査します。
+- `docs.rs`：リポジトリ内の相対Markdown linkと、第1章から第24章までの七つの必須節を検査します。
   code fence、同じ長さのbacktickによるinline code、escapeされた区切り文字はlink解析から除きます。
 - `lib.rs`：公開commandを段階の計画へ変換し、RV64とRV32のクロスビルド、host test、user runtimeとpayloadのQEMU testを実行します。
 
@@ -265,7 +265,7 @@ queueとrequest bufferはframe poolが払い出した1 pageを`VirtioRegion`と�
 - `cargo xtask test smp-irq`：同じ`-smp 2`構成で、secondary hartがFDTから引いた自分のS-mode contextだけにGoldfish RTCのsourceを開き、alarmを過去の時刻で発火させます。secondaryはbare modeで動くため、boot hartがmapしないRTCのregisterにも直接触れます。`sstatus.SIE`を0のまま`sie.SEIE`だけを立てた`wfi`で自分の`sip.SEIP`を待ってclaimし、RTCのlineを下げてからcompleteします。boot hartは、claimされたsourceがRTCであることと、二つのhartのcontextが異なることを確かめます。
 - `cargo xtask test smp-heap`：同じ`-smp 2`構成で、二つのhartが合図をそろえてから同時にkernel heapへ割り当てと解放を重ねます。各割り当てはhart固有の値で埋め、全てを確かめてから解放します。初期領域より大きい割り当てを周期的に挟み、heap lockの中からframe pool lockを取るheapの成長と、解放後の成長分の返却も競合させます。boot hartは両hartの結果と、heapの割り当て量・大きさ、frame poolの占有が開始前へ戻ることを確かめます。secondaryはbare modeで動きますが、heapとframe poolはboot hartの恒等mapと同じ物理addressにあります。
 - `cargo xtask test smp-sched`：同じ`-smp 2`構成で、経過時間を読む`clock`以外のsyscallを挟まずに約400 ms計算を続けるguestを二つ、payloadとして走らせます。kernelは`__run_user`中のhart数の最大値と、hartごとのdispatch回数を数え、二つのhartが同時にprocessを実行し、両方のhartがdispatchしたときだけmarkerを出します。testはmarkerに加えて、両方のprocessが終了コード0で終わり、`spin done`が二回出て、kernelが`processes=2`を報告することを確かめます。
-- `cargo xtask test smp-wake`：同じ`-smp 2`構成で、stdin待ちへ入るvictim三つと、それらを一つずつkillするkillerをpayloadとして走らせます。killerはvictimのstdin待ちを確かめ、もう一方のhartがidleで眠るのに十分な約30 msずつ計算を挟んでkillし、最後のkillの後も約100 ms計算を続けて自分のhartを手放しません。kernelは、idleのhartが次のtickより先にIPIで起きた回数（起床時に`sip`のSSIPが立ち、STIPが立っていない回）を数え、1回以上のときだけmarkerを出します。testはmarkerに加えて、三つのvictimの終了（終了コード75）が全てkillerの終了より先に届き、眠っていたhartが回収したことを確かめます。
+- `cargo xtask test smp-wake`：同じ`-smp 2`構成で、stdin待ちへ入るvictim三つと、それらを一つずつkillするkillerをpayloadとして走らせます。killerはvictimのstdin待ちを確かめ、もう一方のhartがidleで眠るのに十分な約30 msずつ計算を挟んでkillし、最後のkillの後も約100 ms計算を続けます。kernelは、idleのhartが次のtickより先にIPIで起きた回数（起床時に`sip`のSSIPが立ち、STIPが立っていない回）を数え、1回以上のときだけmarkerを出します。testはmarkerに加えて、三つのvictimの終了（終了コード75）が全てkillerの終了より先に届くことを確かめます。
 - `cargo xtask test --smp 2 <test>`：`smp-*`以外のQEMU testを2 hartのQEMU `virt`で起動します。payloadを走らせるtestでは、secondary hartもdispatch loopへ参加して二つのhartでprocessを実行します。marker modeのtestではsecondary hartはSBI HSMで止まったまま残り、kernelは1 hartのときと同じ経路を通ります。OpenSBIが抽選でhart 1からkernelを起動した回も、FDTから引いたhart番号とPLIC contextで同じ検査を通ることを確かめます。`cargo xtask check`は最後の段階で全QEMU testをこの構成でもう一度実行します。
 
 addressと占有範囲は[メモリーマップ](memory-map.md)、用語は[用語集](glossary.md)を参照してください。

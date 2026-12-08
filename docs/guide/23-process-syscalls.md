@@ -366,5 +366,4 @@ imageの`BIN`にあるtoolは作ったときのものなので、toolを作り�
 
 ## 次の章
 
-このガイドの実装順はここで終わります。
-今後の実装計画は[ロードマップ](../reference/roadmap.md)を、全章の索引は[学習ガイド](README.md)を参照してください。
+[第24章「二つのhartでprocessを実行する」](24-smp.md)では、ここまでのprocessを二つのhartで同時に実行するため、secondary hartの起動、hartごとの状態、big kernel lock、IPIによるidleのhartの起床を追います。

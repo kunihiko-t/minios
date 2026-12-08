@@ -1,0 +1,245 @@
+# 24. 二つのhartでprocessを実行する
+
+## 学習目標
+
+SBI HSMの`hart_start`でsecondary hartを起こし、boot hartと同じdispatch loopへ参加させる流れを説明できるようになります。
+hartごとに異なる実行状態を`tp`が指す`HartLocal`へ分け、二つのhartがuser processを同時に実行しても値を上書きし合わない仕組みを追います。
+kernelの共有状態をbig kernel lock（BKL）一つで直列化し、trap handlerが`Resume`と`ReturnToKernel`でlockを手放す位置を変える理由を確認します。
+実行中のprocessを`on_cpu`で守る規約と、選べるprocessのないhartを`wfi`で眠らせて別のhartがIPIで起こす仕組みを、`smp-sched`と`smp-wake`のQEMU testで確かめます。
+
+## 背景
+
+第19章のschedulerは、一つのhartでprocessを切り替えました。
+QEMU `virt`へ`-smp 2`を渡すとhartは二つになりますが、OpenSBIがkernelへ入れるのは抽選で選んだ一つだけです。
+もう一方は、SBI HSM（Hart State Management）の停止状態に留まります。
+二つ目のhartにもprocessを実行させるには、次の五つを解く必要があります。
+
+1. 停止しているhartを起こし、stack、address space、trap入口を与える。
+2. 実行中のprocessやquantumの開始時刻のように、hartごとに異なる値を分ける。
+3. process tableやfile storageのように、二つのhartが共有する状態を守る。
+4. 同じprocessを二つのhartが同時に実行しないようにする。
+5. 選べるprocessがなくて眠ったhartを、仕事が生まれたときに起こす。
+
+MiniOSは3を、kernelの共有状態全体を一つのlockで守るbig kernel lock（BKL）で解きます。
+syscallの処理は二つのhartで並行しなくなりますが、U-modeでの計算は並行します。
+lockを細かく分けるより並行性は低いものの、第23章までのkernel codeをほぼそのまま使えます。
+LinuxやFreeBSDも、SMP対応の最初の段階ではkernel全体を一つのlockで守っていました。
+
+## 実装
+
+### secondary hartを起こす
+
+[`kernel/src/smp.rs`](../../kernel/src/smp.rs)の`start`は、SBI HSMの`hart_start`（EID `0x48534D`）でboot側でないhartを起こします。
+OpenSBIはどちらのhartからでもkernelを起動し得るため、起こすhart idは`secondary_of`がboot hartのidから決めます。
+`hart_start`は、指定したhartを`satp`が0（bare mode）、`sstatus.SIE`が0のS-modeで`start_addr`から走らせ、`a0`へhart id、`a1`へ`opaque`の値を渡します。
+MiniOSは`start_addr`へentry stubの`secondary_entry`を、`opaque`へsecondary hart専用のstackの上端を渡します。
+stackは64 KiBのbss領域`SECONDARY_STACK`で、`u128`の配列にして16 byte整列を保ちます。
+
+`secondary_entry`はnaked functionで、Rustのcodeへ入る前に次の三つを行います。
+
+1. `stvec`をstub内のpark loop（`wfi`を繰り返すだけ）へ向け、`sp`を立てる前のfaultが不定な番地へ飛ばないようにする。
+2. `a1`の値を`sp`へ移す。
+3. `start`が`hart_start`の前に書いた`SECONDARY_MAIN`を読み、`a0`のhart idを保ったまま飛ぶ。
+
+飛び先の[`secondary_main`](../../kernel/src/payload.rs)は、dispatch loopへ入るための残りの準備をします。
+
+1. `hart::init_secondary`で`tp`を二つ目の`HartLocal`へ向ける（次節）。
+2. `sscratch`を0にし、`stvec`をuser trap入口の`__user_trap_entry`へ向ける。第15章のとおり、入口は`sscratch`が0のtrapをS-mode実行中のtrapとして扱います。
+3. `sie`へtimer割り込み（STIE）とsoftware割り込み（SSIE）だけを立てる。PLICの割り込みはboot hartのcontextへ集めるため、external割り込み（SEIE）は立てません。
+4. BKLを取り、boot hartが公開した`SCHEDULER`を読んで、kernel address spaceを`satp`へ載せる。
+5. `time::start_secondary`で自分の最初のtickを予約し、`schedule`でdispatch loopを回す。
+
+`SCHEDULER`は、boot hartの`run_boot_payload`のframeに置いた`Scheduler`（process table、switch数など）を指すpointerです。
+boot hartが`hart_start`の前にReleaseで書き、secondary hartがAcquireで読みます。
+boot hartはBKLを取ってから`smp::start`を呼び、最初のprocessを`__run_user`へ送り出す直前に初めて手放します。
+そのため、secondary hartがprocessを選ぶのは、boot hartが一つ目を選んだ後です。
+`-smp 1`ではSBIが存在しないhartとして`hart_start`を拒むため、boot hartだけで同じloopを回します。
+tableが空になると、secondary hartはBKLを手放し、`sie`を0にした`wfi`で眠り続けます。
+boot hartは全processの回収を確かめてから、SBIの`system_reset`でmachineを止めます。
+
+### hartごとの状態
+
+hartが一つなら、実行中のprocess、quantumの開始時刻、`ReturnToKernel`の理由（outcome）は、dispatch loopとtrap handlerの間で大域変数一組としてやり取りできます。
+二つのhartが同時にuser processを実行すると、この一組を互いに上書きします。
+[`kernel/src/hart.rs`](../../kernel/src/hart.rs)の`HartLocal`はこれらをhartごとにまとめ、`HARTS`へ二つ並べます。
+slot 0がboot hart、slot 1がsecondary hartで、SBIが渡したhart id、dispatchの回数、直前にdispatchしたpidも持ちます。
+
+各hartは自分の`HartLocal`を`tp`（thread pointer）で指します。
+RISC-VのABIは`tp`をcompilerに割り当てさせないため、hartの入口で一度書けば（`init_boot`と`init_secondary`）、kernelのcodeが書き換えることはありません。
+`hart::current`は`tp`を読み、`HARTS`のどれかのslotを指していることを確かめてから返します。
+
+ただし、U-mode実行中の`tp`はguestの値です。
+[`__run_user`](../../kernel/src/arch/riscv64/user.S)はkernelの`tp`をkernel trap stack上端の固定headerへ保存し、`__user_trap_entry`はhandlerを呼ぶ前にheaderから`tp`を読み戻します。
+handlerが`Resume`を返せばcontextからguestの`tp`を戻し、`ReturnToKernel`を返せば`__user_run_leave`がheaderからkernelの`tp`を戻します。
+
+時間には、hartごとの部分と共有の部分があります。
+timerの期限はhartごとにあり、SBIの`set_timer`は呼んだhartのtimerだけを予約するため、各hartは自分のtick割り込みで自分の次のtickを予約します。
+一方、`clock`と`sleep`が使う`TICKS`は、[`time::handle_interrupt`](../../kernel/src/time.rs)の中でboot hartだけが進めます。
+両方のhartが数えると、経過時間が2倍の速さで進んでしまいます。
+quantumの開始時刻は`HartLocal`が`time` CSRの値で持つため、各hartは自分のquantumを`TICKS`に依らず測れます。
+
+### big kernel lock
+
+[`smp.rs`](../../kernel/src/smp.rs)の`BigKernelLock`はticket lockです。
+`lock`は`next_ticket`を`fetch_add`して自分の番号を取り、`now_serving`がその番号になるまでspinします。
+`unlock`は`now_serving`を一つ進めて、次の番号のhartへ渡します。
+`now_serving`の読み込みはAcquire、加算はReleaseなので、前の持ち主がlockの中で書いた値を次の持ち主が必ず読めます。
+待ち始めた順にlockが渡るため、片方のhartが取り直し続けても、もう片方は飢えません。
+`owner`には持っているhartのslot番号に1を足した値を置き、同じhartの二重取得や、持っていないhartの解放を、黙って止まる代わりに診断して停止します。
+
+BKLは、process table、file storage、network stack、stdinのstagingなど、kernelの共有状態を守ります。
+取る場所と手放す場所は次のとおりです。
+
+- user trap handler（[`kernel/src/user_trap.rs`](../../kernel/src/user_trap.rs)の`rust_user_trap_handler_impl`）は、入口で取ります。
+- syscallやexternal割り込みを処理して同じprocessへ戻る（`Resume`）なら、U-modeへ戻る直前に手放します。
+- processをkernelへ返す（`ReturnToKernel`）なら、持ったまま`__run_user`の呼び出し元へ戻ります。dispatch loopは、trap窓で記録されたoutcomeの後始末と次のprocessの選択を、他のhartに割り込まれずに続けます。
+- dispatch loopは、次の`__run_user`へ入る直前と、idleの`wfi`で眠る直前に手放します。
+
+kernelのcodeがBKLを持たずに走るのは、lockを待つspinの間と`wfi`で眠る間だけです。
+syscallの処理は二つのhartで並行しませんが、U-modeの実行は並行します。
+[`guest/src/bin/smp_spin.rs`](../../guest/src/bin/smp_spin.rs)が`clock`を読む間隔を空けているのは、syscallのたびにBKLを奪い合わず、二つのhartがU-modeで並ぶようにするためです。
+UART出力、kernel heap、frame poolは、BKLとは別の`SpinLock`でも直列化しています。
+BKLを使わないmarker modeの検査（`smp-heap`など）でも、二つのhartから安全に使えるようにするためです。
+
+### 実行中のprocessを守る
+
+dispatch loop（[`kernel/src/payload.rs`](../../kernel/src/payload.rs)の`schedule`と`dispatch`）は、BKLを持ったまま`pick_next`でprocessを選び、`set_on_cpu(true)`で印を付けてからBKLを手放して`__run_user`へ入ります。
+`on_cpu`が立っている間、もう一方のhartの`pick_next`はそのprocessを選ばず、`take`もtableから取り出しません。
+二つのhartが同じprocessのcontextとkernel trap stackを同時に使うことを、この印が防ぎます。
+`ReturnToKernel`で戻ったhartは、BKLを持ったまま`reload_context`で中断contextを回収してから`on_cpu`を下ろします。
+
+`kill`には別の注意が要ります。
+hart Aで動くprocessが、hart Bで実行中のprocessを`kill`したとします。
+hart Aのtrap窓で対象を回収すると、hart Bがまだ使っているkernel trap stackとaddress spaceを解放してしまいます。
+そこで`kill`は、[`ProcessTable::mark_killed`](../../kernel/src/process/mod.rs)で対象を`Killed`へmarkするだけで、回収はdispatch loopへ任せます。
+
+- 対象が実行中でなければ、次にloopを回したhartが`killed_pids`で見つけ、`complete_process`で終了code `EXIT_CODE_KILLED`（75）の記録、`ProcExit` frameの送信、`waitpid`で待つprocessの起床、資源の回収を行います。
+- 対象が実行中なら、`killed_pids`は`on_cpu`のprocessを返しません。対象は遅くとも次のtimer割り込みでtrapし、handlerは`current_process_killed`で自分のprocessがkillされたことを知ります。`user_trap_killed`はsyscallもfaultも処理せず、timerの再予約やPLICのclaimなど割り込みの後始末だけを済ませて`ReturnToKernel`で戻り、`on_cpu`を下ろした後のloopが回収します。
+
+handlerが`current_process`のpointerを解参照できるのは、`on_cpu`のprocessがtableから取り出されず、`Box`の確保先もtableの詰め直しで動かないからです。
+
+### idleのhartを眠らせ、IPIで起こす
+
+`pick_next`が`None`を返し、deadlockでもなければ、dispatch loopは`idle`で眠ります。
+dispatch loopは`sstatus.SIE`を落としたまま回るため、timer割り込みもexternal割り込みもtrapせず、`sip`のpending bitが立つだけです。
+`wfi`は`sstatus.SIE`に依らず、`sie`で許可した割り込みがpendingになれば起きます。
+起床源は次のtick、別のhartのIPI、boot hartではUART受信などのexternal割り込みです。
+`idle`は起きるとBKLを取り直し、timer割り込みがpendingなら`handle_interrupt`でtickを進めて戻ります。
+tableを見直すのは、loopの先頭です。
+
+眠る前には必ずBKLを手放します。
+もう一方のhartで実行中のprocessがstdinのbyteを読むのを待つ間、lockを持ったまま眠ると、そのprocessのsyscallがlockを取れずに止まり、byteはいつまでも読まれません。
+
+眠っている間にも仕事は生まれます。
+もう一方のhartで動くprocessが`kill`、`spawn`、pipeへの書き込みなどで別のprocessを起こした場合や、sleepの期限が来た場合です。
+次のtickで起きるのを待つと、最大10 msのあいだ仕事が拾われません。
+そこで[`smp.rs`](../../kernel/src/smp.rs)は、hartごとの`IDLE`印と`wake_idle_hart`で、仕事を見つけたhartが眠っているhartをSBI IPI（EID `0x735049`）で起こします。
+
+- `idle`は、BKLを持ったまま`enter_idle`で自分の印を立て、BKLを手放して`wfi`へ入ります。起きてBKLを取り直したら、`leave_idle`で印を下ろし、届いていたIPIのpending（`sip.SSIP`）を下ろします。
+- `wake_idle_hart`はBKLを持つhartが呼びます。もう一方のhartの印が立っていて、引数の`has_work`が`true`を返せば、印を下ろしてから`sbi::send_ipi`でsupervisor software割り込みを送ります。印を先に下ろすのは、同じ眠りへ二度送らないためです。
+- 仕事の判定は[`ProcessTable::has_waiting_work`](../../kernel/src/process/mod.rs)です。どのhartも実行していないprocessのうち、runnableなもの、回収を待つ`Killed`、期限の来た`BlockedUntil`のどれかがあれば`true`を返します。
+
+`wake_idle_hart`を呼ぶのは次の三か所です。
+
+1. `dispatch`がprocessを選んだ直後。選んだ後も仕事が残っていれば、もう一方のhartに拾わせます。
+2. user trap handlerが`Resume`で戻る直前（[`kernel/src/proc_runtime.rs`](../../kernel/src/proc_runtime.rs)の`wake_idle_hart_for_waiting_work`）。syscallがprocessを起こしたりspawnしたりして増えた仕事を拾わせます。
+3. external割り込みのtrap。stdinやdeviceの完了を待つprocessはloopの先頭でしか起きないため、条件を付けずに起こします。
+
+印の読み書きはどれもBKLを持つ間に行うため、起こし損ねは起きません。
+眠ろうとするhartは、`pick_next`の失敗から印を立てるまでを一つのlock区間で行います。
+もう一方のhartが仕事を作ったのがその区間より前なら、`pick_next`がその仕事を見つけるので眠りません。
+区間より後なら、印が立っているのでIPIが送られます。
+IPIが`wfi`より先に届いても、`sip.SSIP`がpendingのまま残り、`sie.SSIE`が立っているので、`wfi`はすぐに戻ります。
+
+QEMUとOpenSBIでは、SBIのIPIはM-modeを経由して届きます。
+OpenSBIは送り先のhartのM-mode software割り込み（CLINTの`msip`）を立て、送り先で動くOpenSBIのhandlerが`sip.SSIP`を立ててから戻ります。
+`wfi`で眠っているhartは、このM-modeの割り込みで起きます。
+S-modeのcodeから見えるのは`sip.SSIP`だけです。
+
+## 実行と確認
+
+`smp-sched` testは、[`guest/src/bin/smp_spin.rs`](../../guest/src/bin/smp_spin.rs)を二つ並べたbundleを`-smp 2`で実行します。
+各processは、`clock`以外のsyscallを挟まずに約400 ms計算を続けてから`spin done`を出します。
+次の出力ではcontrol frameのheader byteを取り除き、payloadのtextだけを残しています。
+
+```console
+$ cargo xtask test smp-sched
+...
+MiniOS sched: spawned pid=0 name=spin0
+MiniOS sched: spawned pid=1 name=spin1
+spin done
+spin done
+[MINIOS_TEST] smp-sched: ok harts=2 parallel=2 dispatches=26,29
+MiniOS payload: ok processes=2 switches=0
+phase 1/1 passed (elapsed: ...)
+summary: PASSED all 1 phases (elapsed: ...)
+```
+
+markerの`harts=2`はsecondary hartを起こせたこと、`parallel=2`は`__run_user`の中にいたhartの数が最大で2に達したことを示します。
+`dispatches`は、boot hartとsecondary hartがそれぞれ`__run_user`でprocessを実行した回数で、実行ごとに変わります。
+`switches`（hartが直前と別のprocessを選んだ回数）は、この実行では0でした。
+preemptされたhartがloopへ戻っても、もう一方のprocessは別のhartで実行中で選べないため、同じprocessを選び直すからです。
+secondary hartがschedulerへ参加しない実装では、二つのprocessが一つのhartで交互に走るため、`parallel=1`のまま`smp-sched: failed`になります。
+
+`smp-wake` testは、[`guest/src/bin/smp_wake.rs`](../../guest/src/bin/smp_wake.rs)のkiller（pid 0）と、第19章の`sched_r`を使うvictim三つ（pid 1から3）を実行します。
+
+```console
+$ cargo xtask test smp-wake
+...
+MiniOS sched: spawned pid=0 name=killer
+MiniOS sched: spawned pid=1 name=victim1
+MiniOS sched: spawned pid=2 name=victim2
+MiniOS sched: spawned pid=3 name=victim3
+r1
+r1
+r1
+killer done
+[MINIOS_TEST] smp-wake: ok harts=2 ipi_wakes=3
+MiniOS payload: ok processes=4 switches=4
+phase 1/1 passed (elapsed: ...)
+summary: PASSED all 1 phases (elapsed: ...)
+```
+
+victimは`r1`を出してstdin待ちに入り、killerは`procinfo`で三つともstdin待ちに入ったことを確かめます。
+すると、killerを実行していない方のhartは選べるprocessを失い、idleで眠ります。
+killerは約30 msずつ計算を挟みながら、victimを一つずつkillします。
+`kill`の後、killerのhartのtrap handlerは`Resume`で戻る直前に回収待ちの`Killed`を見つけ、眠っているhartへIPIを送ります。
+起きたhartはloopの先頭でvictimを回収し、終了code 75の`ProcExit`を送ってから再び眠ります。
+
+kernelの`leave_idle`は、起きたときに`sip.SSIP`が立ち、`sip.STIP`が立っていない回を、次のtickより先にIPIで起きた回として数えます。
+両方が立っていれば、どちらで起きたかを見分けられないため数えません。
+1回以上ならmarkerが`ok`になり、harnessはmarkerに加えて、三つのvictimの終了が全てkillerの終了（終了code 0）より先に届くことと、`processes=4`を確かめます。
+IPIを送らない実装でも、眠っていたhartは次のtickで起き、killerのhartもpreemptでloopへ戻ったときに回収できるため、victimは遅くとも約10 ms後に回収されます。
+終了の順序だけではIPIの有無を区別できないため、起床の経路はmarkerで確かめます。
+`ipi_wakes`は通常3ですが、最初のIPIによる起床は1 ms前後かかってtickと重なりやすく、2になる回もあります。
+
+## よくある失敗
+
+- BKLを持ったまま`wfi`で眠る：もう一方のhartのtrap handlerがlockを取れないため、そのhartで実行中のprocessはsyscallからも割り込みからも戻れず、payloadが止まります。
+- `enter_idle`を、BKLを手放した後に呼ぶ：手放してから印を立てるまでの間にもう一方のhartが仕事を作ると、印がまだないためIPIは送られず、仕事は次のtickまで残ります。窓が狭いため`smp-wake`はほとんどの回で通り、testでは見つけにくい誤りです。
+- `on_cpu`を立てる前にBKLを手放す：もう一方のhartが同じprocessを選び、二つのhartが同じcontextとkernel trap stackを同時に使って壊します。
+- 実行中のprocessを`kill`のtrap窓で回収する：対象のhartがまだ使っているkernel trap stackとaddress spaceを解放し、そのhartの次のtrapは解放済みのmemoryへcontextを保存します。
+- 両方のhartで`TICKS`を進める：`clock`が実時間の2倍の速さで進み、`sleep`が指定の半分ほどの時間で戻ります。
+- `sie.SSIE`を立て忘れる：眠っているhartはM-modeの割り込みで起きるため、QEMUでは`smp-wake`が通ります。しかし`wfi`へ入る前にIPIが届いた回は、SSIEのない`wfi`が残った`sip.SSIP`で戻らず、次のtickまで眠ります。SBIの仕様が約束するのはsupervisor software割り込みであり、M-modeを経由しない実装では、IPIで起きる保証そのものがなくなります。
+- secondary hartで`sscratch`を0にし忘れる：HSMは`sscratch`の値を決めないため、S-modeで例外が起きると、入口はそれをU-modeからのtrapと取り違え、不定な値をstackとして使います。
+
+## 演習
+
+[`kernel/src/smp.rs`](../../kernel/src/smp.rs)の`wake_idle_hart`で`send_ipi`の呼び出しをcomment outし、`cargo xtask test smp-wake`を実行してください。
+markerは`smp-wake: failed harts=2 ipi_wakes=0`になり、testは失敗します。
+それでもvictimは回収され、`killer done`とmarkerまで出力が進むことを、失敗時の診断に含まれる受信出力で確かめてください。
+確認後は呼び出しを元に戻します。
+
+[`kernel/src/process/tests/table.rs`](../../kernel/src/process/tests/table.rs)の`waiting_work_counts_only_what_no_hart_is_running`は、最後にprocess 0の`on_cpu`を下ろし、`has_waiting_work`が`true`になることを確かめます。
+この`true`はrunnableへ戻ったprocess 0によるもので、killされたprocess 1の扱いは確かめていません。
+process 0を実行中のまま残し、process 1の`on_cpu`だけを下ろしたときに`true`になるassertを追加してください。
+試験後は`cargo test -p minios-kernel process::tests --locked`を実行します。
+
+`cargo xtask test --smp 2 sched`を実行し、第19章の1 hartの出力と比べてください。
+二つのprocessが別々のhartで同時に走るため、1 hartでの`a1 < b1 < a3`という順序は保たれず、実行例では`b1 a1 b2 b3 a2 a3`の順になりました。
+2 hartの`sched`の検査が、各process内の出力順序と終了codeだけを要求するのはこのためです。
+
+## 次の章
+
+このガイドの実装順はここで終わります。
+今後の実装計画は[ロードマップ](../reference/roadmap.md)を、全章の索引は[学習ガイド](README.md)を参照してください。

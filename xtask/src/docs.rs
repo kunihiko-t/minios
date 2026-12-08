@@ -13,7 +13,7 @@ const REQUIRED_SECTIONS: [&str; 7] = [
     "次の章",
 ];
 
-const REQUIRED_CHAPTERS: [&str; 23] = [
+const REQUIRED_CHAPTERS: [&str; 24] = [
     "01-introduction.md",
     "02-setup.md",
     "03-no-std-and-linking.md",
@@ -37,6 +37,7 @@ const REQUIRED_CHAPTERS: [&str; 23] = [
     "21-fat32.md",
     "22-file-descriptors-and-pipes.md",
     "23-process-syscalls.md",
+    "24-smp.md",
 ];
 
 const REQUIRED_PUBLICATION_FILES: [&str; 6] = [

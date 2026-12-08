@@ -5,6 +5,12 @@
 **Application Binary Interface（ABI）**は、関数名、レジスター、スタックのアラインメント、戻り値など、バイナリー同士の規約です。
 MiniOSでは、OpenSBIが`a0/a1`で渡す起動引数、SBI呼び出しで使うレジスター、アセンブリーコードからRustへ移るC ABIが該当します。
 
+## BKL
+
+**Big Kernel Lock（BKL）**は、kernelの共有状態全体を一つで守るlockです。
+MiniOSは二つのhartでprocessを実行するとき、process table、file storage、network stackなどをticket lock一つで直列化します。
+user trap handlerが入口で取るため、syscallの処理は二つのhartで並行しませんが、U-modeの実行は並行します（[第24章](../guide/24-smp.md)）。
+
 ## BSS
 
 **BSS**は、ゼロで初期化する静的データを置くELFセクションです。
@@ -13,17 +19,24 @@ MiniOSでは、OpenSBIが`a0/a1`で渡す起動引数、SBI呼び出しで使う
 ## CSR
 
 **Control and Status Register（CSR）**は、RISC-Vの特権状態を読み書きするレジスター群です。
-MiniOSは`scause`、`sepc`、`stval`、`stvec`、`sstatus`、`sie`、`time`を使います。
+MiniOSは`scause`、`sepc`、`stval`、`stvec`、`sstatus`、`sie`、`sip`、`satp`、`sscratch`、`time`などを使います。
 
 ## DTB
 
 **Device Tree Blob（DTB）**は、CPU、RAM、機器のアドレス、割り込みなど、ハードウェア構成を表すバイナリーです。
-OpenSBIはそのアドレスを`a1`で渡しますが、現在のMiniOSはまだ内容を解析しません。
+OpenSBIはそのアドレスを`a1`で渡します。
+MiniOSは起動時にこれを解析し、RAMの範囲、UARTのアドレス、timerの周波数、virtio device、PLIC、RTCの配置を`fdt::MachineSpec`として取り出します（[第18章](../guide/18-heap-and-fdt.md)）。
 
 ## hart
 
 **ハート**は、RISC-Vで命令を独立して実行するハードウェアスレッドです。
-MiniOSはQEMUを`-smp 1`で起動し、IDが0の起動ハートだけを扱います。
+boot payloadを実行するとき、MiniOSはOpenSBIがkernelを起動したhartからSBI HSMで二つ目のhartを起こし、二つのhartでprocessを実行します。
+release gateは、QEMUを`-smp 1`と`-smp 2`の両方で起動して検査します（[第24章](../guide/24-smp.md)）。
+
+## IPI
+
+**Inter-Processor Interrupt（IPI）**は、あるhartが別のhartへ送る割り込みです。
+MiniOSはSBIのIPI拡張でsupervisor software割り込みを送り、選べるprocessがなくて`wfi`で眠るhartを、仕事が生まれたときに起こします。
 
 ## ISA
 
@@ -38,7 +51,7 @@ UARTのベースアドレス`0x1000_0000`はRAMではなく、その読み書き
 ## OpenSBI
 
 **OpenSBI**は、RISC-V Supervisor Binary Interfaceのファームウェア実装です。
-QEMUからM-modeで起動し、MiniOSをS-modeへ渡した後、タイマーの予約とシステムリセットを仲介します。
+QEMUからM-modeで起動し、MiniOSをS-modeへ渡した後、タイマーの予約、hartの起動、IPIの送信、システムリセットを仲介します。
 
 ## page
 
@@ -52,13 +65,12 @@ MiniOSの物理ページは4 KiBで、先頭アドレスは4096バイト境界�
 ## privilege mode
 
 **特権モード**は、RISC-Vにおける権限レベルです。
-OpenSBIはMachineモード、MiniOSのカーネルはSupervisorモードで動きます。
-Userモードはロードマップに含まれますが、まだ実装していません。
+OpenSBIはMachineモード、MiniOSのカーネルはSupervisorモード、ユーザープログラムはUserモードで動きます（[第15章](../guide/15-user-mode.md)）。
 
 ## SBI
 
 **Supervisor Binary Interface（SBI）**は、S-modeのソフトウェアがファームウェアへタイマーやリセットを依頼する標準ABIです。
-MiniOSはTIME拡張とSRST拡張を使います。
+MiniOSはTIME拡張、SRST拡張、hartを起動するHSM拡張、IPI拡張を使います。
 
 ## trap
 
