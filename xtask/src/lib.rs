@@ -24,6 +24,11 @@ pub enum XtaskError {
     Docs(docs::DocsError),
     Fuzz(fuzz::FuzzError),
     Qemu(qemu::QemuError),
+    /// `check`の2 hart段階で失敗したtestの名前と、そのerror。
+    OnTwoHarts {
+        test: String,
+        error: qemu::QemuError,
+    },
     Tool(tools::ToolError),
 }
 
@@ -36,6 +41,7 @@ impl fmt::Display for XtaskError {
             Self::Docs(error) => error.fmt(formatter),
             Self::Fuzz(error) => error.fmt(formatter),
             Self::Qemu(error) => error.fmt(formatter),
+            Self::OnTwoHarts { test, error } => write!(formatter, "{test} failed: {error}"),
             Self::Tool(error) => error.fmt(formatter),
         }
     }
@@ -105,6 +111,10 @@ enum Phase {
     GuestUnitTests,
     XtaskUnitTests,
     Qemu(qemu::TestKind),
+    /// 同じQEMU testを2 hartのQEMU `virt`で実行する（`cargo xtask test --smp 2`）。
+    QemuOnTwoHarts(qemu::TestKind),
+    /// `smp-*`以外の全QEMU testを、2 hartのQEMU `virt`でもう一度実行する。
+    QemuAllOnTwoHarts,
 }
 
 impl Phase {
@@ -207,7 +217,7 @@ impl Phase {
             Self::KernelUnitTests => Some(&["test", "-p", "minios-kernel", "--lib", "--locked"]),
             Self::GuestUnitTests => Some(&["test", "-p", "minios-guest", "--lib", "--locked"]),
             Self::XtaskUnitTests => Some(&["test", "-p", "xtask", "--locked"]),
-            Self::Qemu(_) => None,
+            Self::Qemu(_) | Self::QemuOnTwoHarts(_) | Self::QemuAllOnTwoHarts => None,
         }
     }
 
@@ -219,6 +229,8 @@ impl Phase {
             Self::DocsLinks => "check local Markdown links".to_owned(),
             Self::DocsGuideStructure => "check guide chapter structure".to_owned(),
             Self::DocsPublicationFiles => "check public publication files".to_owned(),
+            Self::QemuOnTwoHarts(kind) => format!("{} on two harts", Self::Qemu(kind).command()),
+            Self::QemuAllOnTwoHarts => "QEMU tests on two harts".to_owned(),
             Self::Qemu(qemu::TestKind::Boot) => "QEMU boot test".to_owned(),
             Self::Qemu(qemu::TestKind::Trap) => "QEMU trap test".to_owned(),
             Self::Qemu(qemu::TestKind::Timer) => "QEMU timer test".to_owned(),
@@ -338,6 +350,30 @@ fn test_phases() -> Vec<Phase> {
     ]
 }
 
+/// 2 hartでもう一度実行するQEMU test。`test all`の順のうち、常に2 hartで
+/// 起動する`smp-*`を除いたものである。
+fn two_hart_kinds() -> Vec<qemu::TestKind> {
+    test_phases()
+        .into_iter()
+        .filter_map(|phase| match phase {
+            Phase::Qemu(kind) if !kind.starts_a_secondary_hart() => Some(kind),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 計画のQEMU testを2 hartで実行する段階へ置き換える。`smp-*`は元から
+/// 2 hartなので、そのまま残す。
+fn on_two_harts(phases: Vec<Phase>) -> Vec<Phase> {
+    phases
+        .into_iter()
+        .map(|phase| match phase {
+            Phase::Qemu(kind) if !kind.starts_a_secondary_hart() => Phase::QemuOnTwoHarts(kind),
+            phase => phase,
+        })
+        .collect()
+}
+
 fn check_phases() -> Vec<Phase> {
     vec![
         Phase::Format,
@@ -409,6 +445,7 @@ fn check_phases() -> Vec<Phase> {
         Phase::Qemu(qemu::TestKind::SmpIpi),
         Phase::Qemu(qemu::TestKind::SmpIrq),
         Phase::Qemu(qemu::TestKind::SmpHeap),
+        Phase::QemuAllOnTwoHarts,
     ]
 }
 
@@ -499,10 +536,42 @@ fn execute_phase(phase: Phase) -> Result<String, XtaskError> {
         }
         _ => {}
     }
-    let Phase::Qemu(kind) = phase else {
-        unreachable!("non-QEMU phases returned above")
-    };
-    qemu::run_test(kind, kind.deadline()).map_err(XtaskError::Qemu)
+    match phase {
+        Phase::Qemu(kind) => qemu::run_test(kind, 1, kind.deadline()).map_err(XtaskError::Qemu),
+        Phase::QemuOnTwoHarts(kind) => {
+            qemu::run_test(kind, 2, kind.deadline()).map_err(XtaskError::Qemu)
+        }
+        Phase::QemuAllOnTwoHarts => run_on_two_harts(&two_hart_kinds(), |kind| {
+            qemu::run_test(kind, 2, kind.deadline())
+        }),
+        _ => unreachable!("non-QEMU phases returned above"),
+    }
+}
+
+/// `kinds`を順に2 hartで実行し、各testの結果を1行ずつ返す。OpenSBIが
+/// kernelを起動したhartも出し、hart 1からの起動を通った検査が分かるようにする。
+/// 最初の失敗で止まり、どのtestが2 hartで失敗したかをerrorに含める。
+fn run_on_two_harts(
+    kinds: &[qemu::TestKind],
+    mut run: impl FnMut(qemu::TestKind) -> Result<String, qemu::QemuError>,
+) -> Result<String, XtaskError> {
+    use std::fmt::Write as _;
+    let mut transcript = String::new();
+    for &kind in kinds {
+        let test = Phase::QemuOnTwoHarts(kind).command();
+        let started = Instant::now();
+        let output = run(kind).map_err(|error| XtaskError::OnTwoHarts {
+            test: test.clone(),
+            error,
+        })?;
+        let _ = writeln!(
+            transcript,
+            "{test}: passed (boot hart {}, elapsed: {:.3}s)",
+            qemu::boot_hart(&output).unwrap_or("unknown"),
+            started.elapsed().as_secs_f64()
+        );
+    }
+    Ok(transcript)
 }
 
 fn run_phase_plan(phases: &[Phase]) -> Result<(), XtaskError> {
@@ -587,6 +656,9 @@ fn phase_plan_for(command: &Command) -> Option<Vec<Phase>> {
         Command::Test(TestFilter::SmpIpi) => Some(vec![Phase::Qemu(qemu::TestKind::SmpIpi)]),
         Command::Test(TestFilter::SmpIrq) => Some(vec![Phase::Qemu(qemu::TestKind::SmpIrq)]),
         Command::Test(TestFilter::SmpHeap) => Some(vec![Phase::Qemu(qemu::TestKind::SmpHeap)]),
+        Command::TestOnTwoHarts(filter) => {
+            phase_plan_for(&Command::Test(*filter)).map(on_two_harts)
+        }
         Command::Check => Some(check_phases()),
         Command::Setup
         | Command::Build
@@ -659,7 +731,9 @@ pub fn run(command: Command) -> Result<(), XtaskError> {
                 report.seed
             );
         }
-        Command::Test(_) | Command::Check => unreachable!("phase commands returned above"),
+        Command::Test(_) | Command::TestOnTwoHarts(_) | Command::Check => {
+            unreachable!("phase commands returned above")
+        }
     }
     Ok(())
 }
@@ -834,6 +908,7 @@ mod tests {
             Phase::Qemu(qemu::TestKind::SmpIpi),
             Phase::Qemu(qemu::TestKind::SmpIrq),
             Phase::Qemu(qemu::TestKind::SmpHeap),
+            Phase::QemuAllOnTwoHarts,
         ];
         assert_eq!(check_phases(), expected);
         assert_eq!(check_phases().len(), expected.len());
@@ -922,7 +997,109 @@ mod tests {
             &plan[host_tests_end + 7..host_tests_end + 7 + expected.len()],
             expected
         );
-        assert_eq!(plan.len(), 69);
+        assert_eq!(plan.len(), 70);
+    }
+
+    // `check`の2 hart段階は、`check`が1 hartで通す全QEMU testのうち`smp-*`
+    // 以外を同じ順に覆う。QEMU testを足したときの取りこぼしを捕まえる。
+    #[test]
+    fn check_reruns_every_single_hart_qemu_test_on_two_harts_last() {
+        let plan = check_phases();
+        let single_hart: Vec<_> = plan
+            .iter()
+            .filter_map(|phase| match phase {
+                Phase::Qemu(kind) if !kind.starts_a_secondary_hart() => Some(*kind),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(two_hart_kinds(), single_hart);
+        assert_eq!(two_hart_kinds().len(), 48);
+        assert_eq!(plan.last(), Some(&Phase::QemuAllOnTwoHarts));
+        assert_eq!(
+            Phase::QemuAllOnTwoHarts.command(),
+            "QEMU tests on two harts"
+        );
+    }
+
+    #[test]
+    fn smp_two_runs_the_same_plan_with_qemu_tests_on_two_harts() {
+        let plan = phase_plan_for(&Command::TestOnTwoHarts(TestFilter::All))
+            .expect("test --smp 2 must be a phase command");
+        let single = test_phases();
+        assert_eq!(plan.len(), single.len());
+        for (two, one) in plan.iter().zip(&single) {
+            match one {
+                Phase::Qemu(kind) if !kind.starts_a_secondary_hart() => {
+                    assert_eq!(*two, Phase::QemuOnTwoHarts(*kind));
+                }
+                // host testと、元から2 hartで起動する`smp-*`はそのまま実行する。
+                _ => assert_eq!(two, one),
+            }
+        }
+        assert_eq!(
+            phase_plan_for(&Command::TestOnTwoHarts(TestFilter::NetUdp)),
+            Some(vec![Phase::QemuOnTwoHarts(qemu::TestKind::NetUdp)])
+        );
+        assert_eq!(
+            phase_plan_for(&Command::TestOnTwoHarts(TestFilter::SmpIpi)),
+            Some(vec![Phase::Qemu(qemu::TestKind::SmpIpi)])
+        );
+        assert_eq!(
+            Phase::QemuOnTwoHarts(qemu::TestKind::NetUdp).command(),
+            "QEMU net-udp test on two harts"
+        );
+    }
+
+    #[test]
+    fn two_hart_runs_report_the_boot_hart_and_stop_at_the_first_failure() {
+        let banner = |hart: u8| format!("Boot HART ID              : {hart}\n[MINIOS_TEST] ok\n");
+        let mut ran = Vec::new();
+        let transcript =
+            run_on_two_harts(&[qemu::TestKind::Boot, qemu::TestKind::Payload], |kind| {
+                ran.push(kind);
+                Ok(banner(if kind == qemu::TestKind::Boot { 0 } else { 1 }))
+            })
+            .expect("both runs pass");
+        assert_eq!(ran, [qemu::TestKind::Boot, qemu::TestKind::Payload]);
+        let lines: Vec<_> = transcript.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[0].starts_with("QEMU boot test on two harts: passed (boot hart 0, elapsed: "),
+            "{transcript}"
+        );
+        assert!(
+            lines[1].starts_with("QEMU payload test on two harts: passed (boot hart 1, elapsed: "),
+            "{transcript}"
+        );
+
+        let mut ran = Vec::new();
+        let error = run_on_two_harts(
+            &[
+                qemu::TestKind::Boot,
+                qemu::TestKind::NetUdp,
+                qemu::TestKind::Shell,
+            ],
+            |kind| {
+                ran.push(kind);
+                if kind == qemu::TestKind::NetUdp {
+                    Err(qemu::QemuError::Failed {
+                        command: "qemu-system-riscv64 -smp 2".to_owned(),
+                        status: Some(1),
+                        output: String::new(),
+                    })
+                } else {
+                    Ok(banner(0))
+                }
+            },
+        )
+        .expect_err("the failing run stops the phase");
+        assert_eq!(ran, [qemu::TestKind::Boot, qemu::TestKind::NetUdp]);
+        assert!(
+            error
+                .to_string()
+                .starts_with("QEMU net-udp test on two harts failed: "),
+            "{error}"
+        );
     }
 
     #[test]

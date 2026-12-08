@@ -219,6 +219,14 @@ impl TestKind {
         Duration::from_secs(10)
     }
 
+    /// secondary hartを起動する`smp-*`検査か。これらは常に2 hartで起動する。
+    pub fn starts_a_secondary_hart(self) -> bool {
+        matches!(
+            self,
+            Self::SmpBoot | Self::SmpTimer | Self::SmpIpi | Self::SmpIrq | Self::SmpHeap
+        )
+    }
+
     fn feature(self) -> &'static str {
         match self {
             Self::Boot => "qemu-test-boot",
@@ -550,7 +558,7 @@ pub fn run_kernel() -> Result<(), QemuError> {
         stage: "disk image",
         error,
     })?;
-    let (mut command, command_line) = qemu_command_with_disk(&kernel, disk.path());
+    let (mut command, command_line) = qemu_command_with_disk(&kernel, 1, disk.path());
     let status = command.status().map_err(|error| QemuError::Spawn {
         command: command_line.clone(),
         error: error.to_string(),
@@ -623,7 +631,7 @@ pub fn run_user_shell(disk: Option<&Path>) -> Result<(), QemuError> {
         PayloadBundle::create_with(assemble_test_bundle(b"version=1\nname=sh\narg=-i\n", &elf)?)?;
     let disk = shell_tool_disk(disk)?;
     let (mut command, command_line) =
-        qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+        qemu_command_with_payload_and_disk(&kernel, 1, bundle.path(), disk.path());
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -708,11 +716,13 @@ pub fn run_user_shell(disk: Option<&Path>) -> Result<(), QemuError> {
     }
 }
 
-pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError> {
+/// `kind`のQEMU testを`harts`個のhartを持つQEMU `virt`で実行する。
+/// `smp-*`はsecondary hartを起動する検査なので、`harts`によらず2 hartで起動する。
+pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<String, QemuError> {
     if kind == TestKind::Payload {
         let kernel = cargo::build_kernel(false).map_err(QemuError::Build)?;
         let bundle = PayloadBundle::create()?;
-        let (command, command_line) = qemu_command_with_payload(&kernel, bundle.path());
+        let (command, command_line) = qemu_command_with_payload(&kernel, harts, bundle.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         return verify_payload_result(&command_line, completed.status.code(), &completed.output);
@@ -721,7 +731,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
     if kind == TestKind::PayloadArgs {
         let kernel = cargo::build_kernel(false).map_err(QemuError::Build)?;
         let bundle = PayloadBundle::create_args()?;
-        let (command, command_line) = qemu_command_with_payload(&kernel, bundle.path());
+        let (command, command_line) = qemu_command_with_payload(&kernel, harts, bundle.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         return verify_payload_args_result(
@@ -734,7 +744,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
     if kind == TestKind::PayloadStdin {
         let kernel = cargo::build_kernel(false).map_err(QemuError::Build)?;
         let bundle = PayloadBundle::create_stdin()?;
-        let (command, command_line) = qemu_command_with_payload(&kernel, bundle.path());
+        let (command, command_line) = qemu_command_with_payload(&kernel, harts, bundle.path());
         let completed =
             run_stdin_command(command, command_line.clone(), STDIN_TEST_FRAMES, deadline)?;
         bundle.remove();
@@ -748,7 +758,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
     if kind == TestKind::UserHeap {
         let kernel = cargo::build_kernel(false).map_err(QemuError::Build)?;
         let bundle = PayloadBundle::create_user_heap()?;
-        let (command, command_line) = qemu_command_with_payload(&kernel, bundle.path());
+        let (command, command_line) = qemu_command_with_payload(&kernel, harts, bundle.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         return verify_user_heap_result(&command_line, completed.status.code(), &completed.output);
@@ -759,7 +769,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
         let bundle = PayloadBundle::create_user_sleep()?;
         // guestは実時刻がこの起点の直後にあることを確かめる。
         let (command, command_line) = with_rtc_base(
-            qemu_command_with_payload(&kernel, bundle.path()),
+            qemu_command_with_payload(&kernel, harts, bundle.path()),
             USER_SLEEP_RTC_BASE,
         );
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
@@ -780,7 +790,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             error,
         })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -802,7 +812,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
                 error,
             })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -821,7 +831,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
         // `ls -l`が出す更新日時を決めるため、RTCを分の頭から始める。scriptは
         // 数秒で終わるので、作ったfileの日時は同じ分に収まる。
         let (command, command_line) = with_rtc_base(
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path()),
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path()),
             USER_SHELL_RTC_BASE,
         );
         let completed =
@@ -846,7 +856,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             error,
         })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -861,7 +871,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             error,
         })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -876,7 +886,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             error,
         })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -891,7 +901,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             error,
         })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -910,7 +920,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             error,
         })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -929,7 +939,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             error,
         })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -944,7 +954,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             error,
         })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -959,7 +969,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             error,
         })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -978,7 +988,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             error,
         })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -993,7 +1003,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             error,
         })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -1012,7 +1022,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             error,
         })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -1027,7 +1037,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             error,
         })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -1046,7 +1056,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             error,
         })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -1055,7 +1065,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
 
         // 同じkernelで、pipe待ちだけが残るdeadlock診断も確認する。
         let deadlock = PayloadBundle::create_deadlock()?;
-        let (command, command_line) = qemu_command_with_payload(&kernel, deadlock.path());
+        let (command, command_line) = qemu_command_with_payload(&kernel, harts, deadlock.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         deadlock.remove();
         let diagnostic =
@@ -1071,7 +1081,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             error,
         })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -1086,7 +1096,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             b"version=1\nname=fault\narg=illegal\n",
             &fault,
         )?)?;
-        let (command, command_line) = qemu_command_with_payload(&kernel, single.path());
+        let (command, command_line) = qemu_command_with_payload(&kernel, harts, single.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         single.remove();
         let frames = collect_payload_frames(completed.output.as_bytes());
@@ -1138,7 +1148,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
                 error: error.to_string(),
             })?;
         let bundle = PayloadBundle::create_with(bytes.bytes().to_vec())?;
-        let (command, command_line) = qemu_command_with_payload(&kernel, bundle.path());
+        let (command, command_line) = qemu_command_with_payload(&kernel, harts, bundle.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         return verify_proc_fault_result(&command_line, completed.status.code(), &completed.output);
@@ -1177,7 +1187,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
                 error: error.to_string(),
             })?;
         let bundle = PayloadBundle::create_with(bytes.bytes().to_vec())?;
-        let (command, command_line) = qemu_command_with_payload(&kernel, bundle.path());
+        let (command, command_line) = qemu_command_with_payload(&kernel, harts, bundle.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         return verify_proc_kill_result(&command_line, completed.status.code(), &completed.output);
@@ -1186,7 +1196,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
     if kind == TestKind::Sched {
         let kernel = cargo::build_kernel(false).map_err(QemuError::Build)?;
         let bundle = PayloadBundle::create_sched()?;
-        let (command, command_line) = qemu_command_with_payload(&kernel, bundle.path());
+        let (command, command_line) = qemu_command_with_payload(&kernel, harts, bundle.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         return verify_sched_result(&command_line, completed.status.code(), &completed.output);
@@ -1195,7 +1205,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
     if kind == TestKind::SchedIo {
         let kernel = cargo::build_kernel(false).map_err(QemuError::Build)?;
         let bundle = PayloadBundle::create_sched_io()?;
-        let (command, command_line) = qemu_command_with_payload(&kernel, bundle.path());
+        let (command, command_line) = qemu_command_with_payload(&kernel, harts, bundle.path());
         let completed = run_sched_io_command(command, command_line.clone(), deadline)?;
         bundle.remove();
         return verify_sched_io_result(&command_line, completed.status.code(), &completed.output);
@@ -1204,7 +1214,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
     if kind == TestKind::SchedIoPartial {
         let kernel = cargo::build_kernel(false).map_err(QemuError::Build)?;
         let bundle = PayloadBundle::create_sched_io()?;
-        let (command, command_line) = qemu_command_with_payload(&kernel, bundle.path());
+        let (command, command_line) = qemu_command_with_payload(&kernel, harts, bundle.path());
         let completed = run_sched_io_partial_command(command, command_line.clone(), deadline)?;
         bundle.remove();
         return verify_sched_io_result(&command_line, completed.status.code(), &completed.output);
@@ -1213,7 +1223,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
     if kind == TestKind::IrqUart {
         let kernel = cargo::build_kernel_for_test(kind.feature()).map_err(QemuError::Build)?;
         let bundle = PayloadBundle::create_sched_io()?;
-        let (command, command_line) = qemu_command_with_payload(&kernel, bundle.path());
+        let (command, command_line) = qemu_command_with_payload(&kernel, harts, bundle.path());
         let completed = run_sched_io_command(command, command_line.clone(), deadline)?;
         bundle.remove();
         return verify_irq_uart_result(&command_line, completed.status.code(), &completed.output);
@@ -1227,7 +1237,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             error,
         })?;
         let (command, command_line) =
-            qemu_command_with_payload_and_disk(&kernel, bundle.path(), disk.path());
+            qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         disk.remove();
@@ -1236,7 +1246,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
 
     if matches!(kind, TestKind::NetArp | TestKind::NetPing) {
         let kernel = cargo::build_kernel_for_test(kind.feature()).map_err(QemuError::Build)?;
-        let (command, command_line) = qemu_command_with_net(&kernel);
+        let (command, command_line) = qemu_command_with_net(&kernel, harts);
         return run_marker_test(kind, command, command_line, deadline);
     }
 
@@ -1248,7 +1258,8 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
         } else {
             PayloadBundle::create_net_sock()?
         };
-        let (command, command_line) = qemu_command_with_payload_and_net(&kernel, bundle.path());
+        let (command, command_line) =
+            qemu_command_with_payload_and_net(&kernel, harts, bundle.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         echo.stop();
@@ -1265,7 +1276,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             stage: "disk image",
             error,
         })?;
-        let (command, command_line) = qemu_command_with_disk(&kernel, disk.path());
+        let (command, command_line) = qemu_command_with_disk(&kernel, harts, disk.path());
         let completed = run_shell_command(command, command_line.clone(), deadline)?;
         disk.remove();
         return verify_shell_result(&command_line, completed.status.code(), &completed.output);
@@ -1277,7 +1288,7 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
             stage: "disk image",
             error,
         })?;
-        let (command, command_line) = qemu_command_with_disk(&kernel, disk.path());
+        let (command, command_line) = qemu_command_with_disk(&kernel, harts, disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         disk.remove();
         return verify_test_result(
@@ -1288,21 +1299,14 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
         );
     }
 
-    if matches!(
-        kind,
-        TestKind::SmpBoot
-            | TestKind::SmpTimer
-            | TestKind::SmpIpi
-            | TestKind::SmpIrq
-            | TestKind::SmpHeap
-    ) {
+    if kind.starts_a_secondary_hart() {
         let kernel = cargo::build_kernel_for_test(kind.feature()).map_err(QemuError::Build)?;
-        let (command, command_line) = qemu_command_with_harts(&kernel, 2);
+        let (command, command_line) = qemu_command(&kernel, 2);
         return run_marker_test(kind, command, command_line, deadline);
     }
 
     let kernel = cargo::build_kernel_for_test(kind.feature()).map_err(QemuError::Build)?;
-    let (command, command_line) = qemu_command(&kernel);
+    let (command, command_line) = qemu_command(&kernel, harts);
     run_marker_test(kind, command, command_line, deadline)
 }
 
@@ -1840,8 +1844,8 @@ fn join_reader(reader: thread::JoinHandle<io::Result<Vec<u8>>>) -> Result<Vec<u8
         .map_err(|error| error.to_string())
 }
 
-fn qemu_command_with_payload(kernel: &Path, bundle: &Path) -> (Command, String) {
-    let mut args = qemu_args(kernel);
+fn qemu_command_with_payload(kernel: &Path, harts: usize, bundle: &Path) -> (Command, String) {
+    let mut args = qemu_args(kernel, harts);
     args.push("-device".to_owned());
     args.push(format!(
         "loader,file={},addr=0x87800000,force-raw=on",
@@ -3855,8 +3859,8 @@ fn payload_elf_bytes() -> Vec<u8> {
     bytes
 }
 
-fn qemu_command_with_disk(kernel: &Path, disk: &Path) -> (Command, String) {
-    let mut args = qemu_args(kernel);
+fn qemu_command_with_disk(kernel: &Path, harts: usize, disk: &Path) -> (Command, String) {
+    let mut args = qemu_args(kernel, harts);
     args.push("-drive".to_owned());
     args.push(format!(
         "file={},format=raw,if=none,id=blk0",
@@ -3874,10 +3878,11 @@ fn qemu_command_with_disk(kernel: &Path, disk: &Path) -> (Command, String) {
 
 fn qemu_command_with_payload_and_disk(
     kernel: &Path,
+    harts: usize,
     bundle: &Path,
     disk: &Path,
 ) -> (Command, String) {
-    let mut args = qemu_args(kernel);
+    let mut args = qemu_args(kernel, harts);
     args.push("-device".to_owned());
     args.push(format!(
         "loader,file={},addr=0x87800000,force-raw=on",
@@ -3901,8 +3906,8 @@ fn qemu_command_with_payload_and_disk(
 /// QEMU user-mode networking (`-netdev user`) を持つvirtio-net deviceを
 /// 1台だけ載せた構成。guestからのframeはgateway 10.0.2.2を持つ仮想
 /// network stackが処理するので、外部host無しでARP replyを受け取れる。
-fn qemu_command_with_net(kernel: &Path) -> (Command, String) {
-    let mut args = qemu_args(kernel);
+fn qemu_command_with_net(kernel: &Path, harts: usize) -> (Command, String) {
+    let mut args = qemu_args(kernel, harts);
     args.push("-global".to_owned());
     args.push("virtio-mmio.force-legacy=false".to_owned());
     args.push("-netdev".to_owned());
@@ -3970,8 +3975,12 @@ impl UdpEcho {
 /// payload bundleとQEMU user-mode networkingを両方載せた構成。guestは
 /// `10.0.2.2`（slirpのhost alias）の7777番へdatagramを送り、
 /// `UdpEcho::start`が`127.0.0.1:7777`で返すechoを`recvfrom`で待つ。
-fn qemu_command_with_payload_and_net(kernel: &Path, bundle: &Path) -> (Command, String) {
-    let mut args = qemu_args(kernel);
+fn qemu_command_with_payload_and_net(
+    kernel: &Path,
+    harts: usize,
+    bundle: &Path,
+) -> (Command, String) {
+    let mut args = qemu_args(kernel, harts);
     args.push("-device".to_owned());
     args.push(format!(
         "loader,file={},addr=0x87800000,force-raw=on",
@@ -4010,12 +4019,8 @@ fn with_rtc_base((mut command, command_line): (Command, String), base: &str) -> 
     (command, command_line)
 }
 
-fn qemu_command(kernel: &Path) -> (Command, String) {
-    qemu_command_with_harts(kernel, 1)
-}
-
-fn qemu_command_with_harts(kernel: &Path, harts: usize) -> (Command, String) {
-    let args = qemu_args_with_harts(kernel, harts);
+fn qemu_command(kernel: &Path, harts: usize) -> (Command, String) {
+    let args = qemu_args(kernel, harts);
     let command_line = render_command(QEMU_PROGRAM, &args);
     let mut command = Command::new(QEMU_PROGRAM);
     command.args(&args);
@@ -4024,7 +4029,16 @@ fn qemu_command_with_harts(kernel: &Path, harts: usize) -> (Command, String) {
 
 #[cfg(test)]
 fn qemu_command_line(kernel: &Path) -> String {
-    render_command(QEMU_PROGRAM, &qemu_args(kernel))
+    render_command(QEMU_PROGRAM, &qemu_args(kernel, 1))
+}
+
+/// QEMUの出力にあるOpenSBIのbannerから、kernelを起動したhartの番号を読む。
+/// 2 hartのQEMUでは、OpenSBIが抽選でどちらのhartからkernelへ入るかを決める。
+pub fn boot_hart(output: &str) -> Option<&str> {
+    output.lines().find_map(|line| {
+        let (_, id) = line.strip_prefix("Boot HART ID")?.split_once(':')?;
+        Some(id.trim())
+    })
 }
 
 fn render_command(program: &str, args: &[String]) -> String {
@@ -4039,11 +4053,7 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn qemu_args(kernel: &Path) -> Vec<String> {
-    qemu_args_with_harts(kernel, 1)
-}
-
-fn qemu_args_with_harts(kernel: &Path, harts: usize) -> Vec<String> {
+fn qemu_args(kernel: &Path, harts: usize) -> Vec<String> {
     vec![
         "-machine".to_owned(),
         "virt".to_owned(),
@@ -4577,7 +4587,7 @@ mod tests {
 
     #[test]
     fn test_qemu_args_are_headless_and_single_hart() {
-        let args = qemu_args(Path::new("kernel.elf"));
+        let args = qemu_args(Path::new("kernel.elf"), 1);
         assert!(contains_pair(&args, "-machine", "virt"));
         assert!(contains_pair(&args, "-m", "128M"));
         assert!(contains_pair(&args, "-smp", "1"));
@@ -4586,6 +4596,55 @@ mod tests {
         assert!(contains_pair(&args, "-serial", "stdio"));
         assert!(contains_pair(&args, "-monitor", "none"));
         assert!(contains_pair(&args, "-display", "none"));
+    }
+
+    #[test]
+    fn qemu_args_and_every_device_builder_take_the_requested_hart_count() {
+        let kernel = Path::new("kernel.elf");
+        let file = Path::new("payload.mcb");
+        assert!(contains_pair(&qemu_args(kernel, 2), "-smp", "2"));
+        for (_, line) in [
+            qemu_command(kernel, 2),
+            qemu_command_with_payload(kernel, 2, file),
+            qemu_command_with_disk(kernel, 2, file),
+            qemu_command_with_payload_and_disk(kernel, 2, file, file),
+            qemu_command_with_net(kernel, 2),
+            qemu_command_with_payload_and_net(kernel, 2, file),
+        ] {
+            assert!(line.contains("'-smp' '2'"), "{line}");
+            assert!(!line.contains("'-smp' '1'"), "{line}");
+        }
+    }
+
+    #[test]
+    fn boot_hart_is_read_from_the_opensbi_banner() {
+        let banner = "Domain0 Boot HART         : 0\nBoot HART ID              : 1\nBoot HART Domain          : root\n";
+        assert_eq!(boot_hart(banner), Some("1"));
+        assert_eq!(
+            boot_hart("Domain0 Boot HART : 0\n[MINIOS_TEST] boot: ok\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn only_the_smp_tests_start_a_secondary_hart() {
+        for kind in [
+            TestKind::SmpBoot,
+            TestKind::SmpTimer,
+            TestKind::SmpIpi,
+            TestKind::SmpIrq,
+            TestKind::SmpHeap,
+        ] {
+            assert!(kind.starts_a_secondary_hart(), "{kind:?}");
+        }
+        for kind in [
+            TestKind::Boot,
+            TestKind::Payload,
+            TestKind::NetUdp,
+            TestKind::Shell,
+        ] {
+            assert!(!kind.starts_a_secondary_hart(), "{kind:?}");
+        }
     }
 
     #[test]
@@ -5049,7 +5108,7 @@ mod tests {
     #[test]
     fn payload_qemu_command_carries_the_reserved_window_loader() {
         let (command, command_line) =
-            qemu_command_with_payload(Path::new("kernel.elf"), Path::new("/tmp/hello.mcb"));
+            qemu_command_with_payload(Path::new("kernel.elf"), 1, Path::new("/tmp/hello.mcb"));
         let args: Vec<String> = command
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())

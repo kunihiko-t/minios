@@ -168,7 +168,7 @@ networkを扱うには、外部割り込みでdeviceの完了を受け取る基�
 - **spinlock**（一部完了）：`SpinLock` primitiveを導入し、UART出力をhart間で直列化済みです。kernel heapとframe poolも`SpinLock`で守り、`smp-heap`が二つのhartからの同時の割り当て・解放と、heapの成長・返却の競合を検証済みです。`ProcessTable`、fd table、pipe bufferへの適用はこれからです。
 - **IPI**（一部完了）：process終了やpipeの起床を別hartへ通知します。`smp-ipi`がboot hartからsecondary hartへのSBI IPI配送（supervisor software割り込みの受信と`sip.SSIP`クリア）を検証済みですが、scheduler経路への接続はこれからです。
 - **外部割り込みの配送先**（一部完了）：PLICのcontextをhartごとにFDTから引き、OpenSBIがどちらのhartでkernelを起動しても、そのhartのcontextで外部割り込みを受けます。`smp-irq`がsecondary hart自身のcontextでのPLIC割り込みの受信を検証済みです。device割り込みを全hartで受けるか一つのhartへ集めるかは、schedulerのper-hart化と合わせて決めます。
-- **QEMUの`-smp 2`**：release gateのQEMU経路を`-smp 1`と`-smp 2`の両方で実行します（現状は`smp-boot`・`smp-timer`・`smp-ipi`・`smp-irq`・`smp-heap`のみ`-smp 2`）。
+- **QEMUの`-smp 2`**（完了）：release gateのQEMU経路を`-smp 1`と`-smp 2`の両方で実行します。`cargo xtask check`の最後の段階が`smp-*`以外の全QEMU testを`-smp 2`でもう一度実行し、OpenSBIがhart 1からkernelを起動した回を含めて同じ検査を通します。個別の経路は`cargo xtask test --smp 2 <test>`で再現できます。
 
 受け入れ条件は、全既存経路が`-smp 2`でも同じframe列を出すことと、`cargo xtask test smp-sched`が二つのhartで同時に進むprocessを観測することです。
 

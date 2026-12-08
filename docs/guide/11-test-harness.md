@@ -28,7 +28,7 @@ cargo xtask build
 cargo xtask run
 cargo xtask sh [--disk <path>]
 cargo xtask bundle [--name <name>] [--arg <value>]... [--output <path>]
-cargo xtask test [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap]
+cargo xtask test [--smp <1|2>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap]
 cargo xtask check
 ```
 
@@ -171,6 +171,14 @@ table獲得の順序はschedulerのdispatch次第なので、net-udpが先にslo
 OpenSBIはどちらのhartでもkernelを起動し得るため、hart 0のcontext 1を固定で使う実装は、secondaryがhart 1になる回で割り込みが別hartへ届いて失敗します。
 `smp-heap`も`-smp 2`で起動し、二つのhartが合図をそろえてから同じ負荷を同時に走らせます。各hartはroundごとに大きさの違う48個の割り当てをhart固有の値で埋めて抱え、半分を取り直してから全てを確かめて解放します。16 roundごとに初期領域より大きい割り当てを挟み、frame poolからのheapの成長と解放後の返却も他hartの割り当てと競合させます。
 最後に、heapの割り当て量と大きさ、frame poolの占有が開始前へ戻ることを確かめます。heapのlockを外すと、割り当ての重なりや壊れたfree listでsecondaryが止まるか、boot hartがpage faultで失敗します。
+
+`cargo xtask test --smp 2 net-udp`のように`--smp 2`を付けると、`smp-*`以外のQEMU testも2 hartのQEMU `virt`で起動します。
+`smp-*`は元から2 hartで起動し、`--smp 1`は付けない場合と同じです。
+secondary hartはSBI HSMで止まったまま残るため、kernelは1 hartのときと同じ経路を通ります。
+違いは、FDTに二つのcpu nodeが載ることと、OpenSBIが抽選でどちらのhartからkernelへ入るかを決めることです。
+hart 1から起動した回では、PLICのcontextやhart番号をhart 0に固定した実装が失敗します。
+`check`の最後の段階（QEMU tests on two harts）は、1 hartで通した全QEMU testを同じ順に2 hartでもう一度実行し、testごとの結果とOpenSBIが起動したhartを1行ずつ表示します。
+どのhartから起動するかは回ごとに変わるため、hart 1からの起動は実行を重ねて覆います。
 `file`ではfile_read guestのimageをpayload loaderとvirtio-blk diskの両方とともに起動し、guestが`read_file` syscallで`DOCS/NOTE.TXT`を読んで内容を標準出力へ出し、終了コード42を返すことを要求します。
 `file-fd`ではfile_fd guestが同じfileを`open`して分割`read`でoffsetを進め、EOF、二重`close`と未割り当てfdの`EBADF`、存在しないfileの`ENOENT`を確かめてから終了コード42を返すことを要求します。
 `file-write`ではfile_write guestが`GUEST.TXT`を`create`して内容を`write`し、閉じてから`open`で読み直して内容を往復させます。
@@ -341,6 +349,7 @@ Cargoの子プロセスが失敗した場合も、実行コマンド、終了ス
 67. QEMU smp-ipi test
 68. QEMU smp-irq test
 69. QEMU smp-heap test
+70. QEMU tests on two harts
 ```
 
 各見出しは`[現在/総数]`、各段階の結果は経過時間を表示します。
@@ -379,12 +388,12 @@ QEMUのバージョンと各段階の秒数は環境によって変わります�
 
 ```console
 $ cargo xtask check
-[1/69] cargo fmt --all -- --check
-phase 1/69 passed (elapsed: ...s)
+[1/70] cargo fmt --all -- --check
+phase 1/70 passed (elapsed: ...s)
 ...
-[69/69] QEMU smp-heap test
-phase 69/69 passed (elapsed: ...s)
-summary: PASSED all 69 phases (elapsed: ...s)
+[70/70] QEMU tests on two harts
+phase 70/70 passed (elapsed: ...s)
+summary: PASSED all 70 phases (elapsed: ...s)
 ```
 
 この実行例の段階数と上の段階一覧は、`xtask`が組み立てた検査計画と一致するか文書検査で確認します。
