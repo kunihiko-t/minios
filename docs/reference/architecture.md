@@ -55,6 +55,7 @@ NEORV32向けRV32IMカーネルは、M-modeで起動してUARTシェルを実行
 - `smp.rs`：二つのhartでkernelを動かす仕組みです。process table、file storage、network stack、stdinのstagingなど、kernelの共有状態は一つのticket lock（big kernel lock、BKL）で直列化します。
   user trap handlerは入口でBKLを取り、`Resume`でU-modeへ戻る直前に手放します。`ReturnToKernel`では持ったまま`__run_user`の呼び出し元へ戻り、dispatch loopが次の`__run_user`かidleの`wfi`の前に手放します。
   このためsyscallの処理は二つのhartで並行しませんが、U-modeの実行は並行します。secondary hartはSBI HSMの`hart_start`で、専用の64 KiB bss stackとentry stubから起こします。
+  選べるprocessのないhartは、BKLを手放す前にidleの印を立てて`wfi`で眠ります。別のhartがsyscallの後やdispatchで、どのhartも手を付けていない仕事（runnableのprocess、回収待ちの`killed`、期限の来たsleep）を見つけると、SBI IPIのsupervisor software割り込みで眠っているhartを起こします。
 
 ### 時刻
 
@@ -133,13 +134,13 @@ ELF loaderが返す`LoadedImage`は、実行前は**inactive**です。
   各hartは`pick_next`で実行中でないprocessを選び、`on_cpu`を立ててからBKLを手放して`__run_user`へ入ります。`on_cpu`の間は他のhartがそのprocessを選ばず、`take`もそのprocessを取り出しません。
   別のhartで実行中のprocessが`kill`されると、そのprocessは次のtrapでsyscallもfaultも処理せずにkernelへ戻り、`on_cpu`を下ろした後のloopが`EXIT_CODE_KILLED`として回収します。
   PLICの割り込みはboot hartのcontextへ届きますが、loop先頭の`console::stdin_pending`はどちらのhartからでもBKLの下でclaimします。
-  secondary hartの起床にはまだIPIを使わず、idleの`wfi`から遅くとも次のtick（10 ms）でtableを見直します。
+  idleの`wfi`で眠るhartは、別のhartが仕事を見つけたときのIPIで起き、次のtick（10 ms）を待たずにtableを見直します。U-modeの実行中に届いたIPIは、trap handlerが`sip.SSIP`を下ろして同じprocessへ戻ります。
 - processの`exit`またはfatal trapでtableから取り除き、fd tableごと全所有frameを回収してから次を選びます。
   manifest v2では終了を`PROC_EXIT` frame（pidと終了code）で個別に通知し、v1の単一imageでは従来の`EXIT` frameを維持します。
   正常終了したprocessの`(pid, code)`は`MAX_PROCS`件上限の終了台帳へ記録され、`waitpid`が1回だけ消費します。
 - `read`は入力未到着のとき`SyscallFlow::Blocked`を返し、`sepc`をecallへ戻してkernelへ戻ります。
   processは`BlockedOnStdin`として再選対象から外れ、UARTのdata-readyを検出した時点で起こされ、同じecallをやり直して完了します。
-  全processが待ちへ入ったidleでは、dispatch loopがBKLを手放して`wfi`で眠り、UART受信割り込みか次のtickで起床してからtimerのpendingを処理します。externalのpendingはloop先頭の`console::stdin_pending`がclaimします。
+  全processが待ちへ入ったidleでは、dispatch loopがBKLを手放して`wfi`で眠り、UART受信割り込み、別のhartのIPI、次のtickのどれかで起床してからtimerのpendingを処理します。externalのpendingはloop先頭の`console::stdin_pending`がclaimします。
   残りがpid待ちかpipe待ちだけで、stdin・device I/O・timerの起床源もない場合は、`ProcessTable::deadlocked`が閉路を判定してpayloadを異常終了します。
   `waitpid`も同じBlocked再実行モデルで、対象processがliveなら呼び出しprocessを`BlockedOnPid`へ移し、対象の終了で起こして終了codeを返します。
   `pipe`の`read`/`write`も同じモデルで、空のread（write端がlive）と満杯のwrite（read端がlive）は呼び出しprocessを`BlockedOnPipe`へ移し、同pipeへのdata到着・空き発生・端のclose・process終了で起こしてecallをやり直します。
@@ -260,10 +261,11 @@ queueとrequest bufferはframe poolが払い出した1 pageを`VirtioRegion`と�
 - `cargo xtask test net-udp`：payload経由のguestがsocket syscallsで`10.0.2.2`（slirpのhost alias）:7777のechoと往復します。harness側は`127.0.0.1:7777`でUDP echoを返し、`recvfrom`が実際に割り込み起床でdatagramを受け取ることを検証します。
 - `cargo xtask test smp-boot`：`-smp 2`で起動し、boot hartがSBI HSMの`hart_start`（EID `0x48534D`）でsecondary hartを起こします。secondaryは専用のbss stackへ`sp`を切り替え、`stvec`をpark loopへ向けてから、UART lock経由の`println!`で実行証拠を残し、atomic flagを立てて`wfi`で停車します。boot hartはflag到達をdeadline内に観測します。
 - `cargo xtask test smp-timer`：同じ`-smp 2`構成で、secondary hartが自分専用の`stvec` handlerでtimer割り込みを受けます。`stimecmp`はhartごとのCSRなのでSBI `set_timer`はsecondary側にだけ割り込みを立て、handlerは`sie.STIE`を降ろしてから`stvec`をpark loopへ差し替えて`sret`で復帰します。
-- `cargo xtask test smp-ipi`：同じ`-smp 2`構成で、secondaryが`SSIE`/`SIE`を立てて待機したことをatomic flagで公開してから、boot hartがSBI IPIの`send_ipi`（EID `0x735049`）で対象hartへsupervisor software割り込みを送ります。secondaryのhandlerは`sip.SSIP`をクリアし、`sie.SSIE`を降ろして`sret`で復帰します。これは将来process起床や終了通知を別hartへ送るIPI経路の検証です。secondary hartはpayloadのscheduleへ参加しますが、起床の通知にはまだIPIを使わず、idleの`wfi`から次のtickで気づきます。
+- `cargo xtask test smp-ipi`：同じ`-smp 2`構成で、secondaryが`SSIE`/`SIE`を立てて待機したことをatomic flagで公開してから、boot hartがSBI IPIの`send_ipi`（EID `0x735049`）で対象hartへsupervisor software割り込みを送ります。secondaryのhandlerは`sip.SSIP`をクリアし、`sie.SSIE`を降ろして`sret`で復帰します。payloadのschedulerは同じ`send_ipi`でidleのhartを起こし、その経路は`smp-wake`が確かめます。
 - `cargo xtask test smp-irq`：同じ`-smp 2`構成で、secondary hartがFDTから引いた自分のS-mode contextだけにGoldfish RTCのsourceを開き、alarmを過去の時刻で発火させます。secondaryはbare modeで動くため、boot hartがmapしないRTCのregisterにも直接触れます。`sstatus.SIE`を0のまま`sie.SEIE`だけを立てた`wfi`で自分の`sip.SEIP`を待ってclaimし、RTCのlineを下げてからcompleteします。boot hartは、claimされたsourceがRTCであることと、二つのhartのcontextが異なることを確かめます。
 - `cargo xtask test smp-heap`：同じ`-smp 2`構成で、二つのhartが合図をそろえてから同時にkernel heapへ割り当てと解放を重ねます。各割り当てはhart固有の値で埋め、全てを確かめてから解放します。初期領域より大きい割り当てを周期的に挟み、heap lockの中からframe pool lockを取るheapの成長と、解放後の成長分の返却も競合させます。boot hartは両hartの結果と、heapの割り当て量・大きさ、frame poolの占有が開始前へ戻ることを確かめます。secondaryはbare modeで動きますが、heapとframe poolはboot hartの恒等mapと同じ物理addressにあります。
 - `cargo xtask test smp-sched`：同じ`-smp 2`構成で、経過時間を読む`clock`以外のsyscallを挟まずに約400 ms計算を続けるguestを二つ、payloadとして走らせます。kernelは`__run_user`中のhart数の最大値と、hartごとのdispatch回数を数え、二つのhartが同時にprocessを実行し、両方のhartがdispatchしたときだけmarkerを出します。testはmarkerに加えて、両方のprocessが終了コード0で終わり、`spin done`が二回出て、kernelが`processes=2`を報告することを確かめます。
+- `cargo xtask test smp-wake`：同じ`-smp 2`構成で、stdin待ちへ入るvictimと、それをkillするkillerをpayloadとして走らせます。killerはvictimのstdin待ちを確かめ、もう一方のhartがidleで眠るのに十分な約30 ms、計算を続けてからkillし、その後も約100 ms計算を続けて自分のhartを手放しません。kernelはidleのhartがIPIで起きた回数を数え、1回以上のときだけmarkerを出します。testはmarkerに加えて、victimの終了（終了コード75）がkillerの終了より先に届き、眠っていたhartが回収したことを確かめます。
 - `cargo xtask test --smp 2 <test>`：`smp-*`以外のQEMU testを2 hartのQEMU `virt`で起動します。payloadを走らせるtestでは、secondary hartもdispatch loopへ参加して二つのhartでprocessを実行します。marker modeのtestではsecondary hartはSBI HSMで止まったまま残り、kernelは1 hartのときと同じ経路を通ります。OpenSBIが抽選でhart 1からkernelを起動した回も、FDTから引いたhart番号とPLIC contextで同じ検査を通ることを確かめます。`cargo xtask check`は最後の段階で全QEMU testをこの構成でもう一度実行します。
 
 addressと占有範囲は[メモリーマップ](memory-map.md)、用語は[用語集](glossary.md)を参照してください。

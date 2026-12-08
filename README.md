@@ -66,12 +66,12 @@ user shellは`cargo xtask sh`で対話的に起動でき、`cat HELLO.TXT | wc`�
 | --- | --- | --- |
 | ホスト | Apple Silicon搭載macOS、Ubuntu 24.04 | macOSはQEMU 11.1.0、UbuntuはGitHub ActionsとQEMU 8.2系で検証 |
 | Rust | 安定版1.98.0 | rustfmt、Clippy、RV64GCとRV32IMのベアメタルターゲットを固定 |
-| QEMUゲスト | RISC-V RV64GCおよびQEMU `virt` | OpenSBI、S-mode、既定1ハート、128 MiB RAM |
+| QEMUゲスト | RISC-V RV64GCおよびQEMU `virt` | OpenSBI、S-mode、既定1ハート（2ハートまで検証）、128 MiB RAM |
 | NEORV32 | RISC-V RV32IM | M-mode、内蔵IMEM 32,768バイト、内蔵DMEM 16,192バイト |
 | QEMUコンソール | 16550互換UART | MMIOベース`0x1000_0000`、シリアル標準入出力 |
 | NEORV32コンソール | UART0 | MMIOベース`0xfff5_0000`、96 MHz、19,200 baud |
 
-Windowsホスト、別のQEMUマシン、multi-hartでの通常実行、NEORV32以外の実機は保証しません。
+Windowsホスト、別のQEMUマシン、3ハート以上での実行、NEORV32以外の実機は保証しません。
 
 ## NEORV32向けRV32ビルド
 
@@ -149,7 +149,7 @@ OCI image、volume、Linux binary互換、multi-tenant isolation、Windowsは保
 次の機能は未実装か、検証済みの範囲が限られています。
 
 - **TCP**：network stackはARP、IPv4、ICMP echo、UDPだけを扱います。
-- **SMPでの通常実行**：2 hart目の起動、hartごとのtimer割り込み、IPI配送は`smp-*`のQEMU経路で確認していますが、通常実行は1 hartで、schedulerとkernel内の共有状態はlockで保護していません。
+- **SMP**：QEMU `virt`の2 hartまでを扱います。二つのhartがprocessを並行に実行しますが、kernelの共有状態は一つのbig kernel lockで直列化しており、syscallの処理は並行しません。3 hart以上で起動しても、kernelが使うのはboot hartともう一つのhartだけで、残りは止まったまま残ります。
 - **NEORV32以外の実機driver**：実機経路はNEORV32のUARTとSDカードだけです。
 
 実装済みの機能にも、教材として小さく保つための上限があります。
