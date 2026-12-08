@@ -251,13 +251,14 @@ pub(crate) fn run_boot_payload(
             continue;
         };
         let process = table.get_mut(pid).expect("picked pid is live");
-        // Safety: handlerがdispatch中だけ読む静的参照であり、kernelへ戻るたび
-        // に0へ戻す。同時に実行されるprocessは1つだけなのでaliasしない。
+        // Safety: このhartのhandlerだけがdispatch中に読む値であり、kernelへ
+        // 戻るたびに消す。processはこのhartだけが実行するのでaliasしない。
         unsafe {
-            USER_SYSCALL_PROBE_SPACE = process.address_space() as *const _ as usize;
-            USER_SYSCALL_PROBE_MEMORY = memory as *const IdentityFrameStore as usize;
-            USER_EXIT_CODE.store(usize::MAX, Ordering::Relaxed);
-            USER_RUN_OUTCOME.store(USER_RUN_OUTCOME_NONE, Ordering::Relaxed);
+            hart::current().set_user_image(
+                process.address_space() as *const _ as usize,
+                memory as *const IdentityFrameStore as usize,
+            );
+            hart::current().reset_outcome();
             set_current_process(process);
             // file I/Oがdevice完了待ちになったとき`WouldBlock`として返し、
             // callerを`BlockedOnIo`で寝かせられるようにする。戻ったら即解除。
@@ -278,8 +279,7 @@ pub(crate) fn run_boot_payload(
         // 中断contextが書き込まれている。
         unsafe {
             process.reload_context();
-            USER_SYSCALL_PROBE_SPACE = 0;
-            USER_SYSCALL_PROBE_MEMORY = 0;
+            hart::current().clear_user_image();
             set_current_process(core::ptr::null_mut());
             crate::storage::virtio_blk::set_io_block_allowed(false);
         }
@@ -287,7 +287,7 @@ pub(crate) fn run_boot_payload(
             switches += 1;
         }
         last_pid = pid;
-        match (exit, USER_RUN_OUTCOME.load(Ordering::Relaxed)) {
+        match (exit, hart::current().outcome()) {
             (RunExit::ReturnToKernel, USER_RUN_OUTCOME_PREEMPTED) => {}
             (RunExit::ReturnToKernel, USER_RUN_OUTCOME_BLOCKED) => {
                 process.block_on_stdin();
@@ -309,13 +309,12 @@ pub(crate) fn run_boot_payload(
                 }
             }
             (RunExit::ReturnToKernel, USER_RUN_OUTCOME_EXIT) => {
-                let code = USER_EXIT_CODE.load(Ordering::Relaxed) as u32;
+                let code = hart::current().exit_code() as u32;
                 last_code = code;
                 complete_process(&mut table, pid, Some(code), multi, &mut sink, frames);
             }
             (RunExit::ReturnToKernel, USER_RUN_OUTCOME_FATAL_TRAP) => {
-                let scause = USER_FATAL_SCAUSE.load(Ordering::Relaxed);
-                let stval = USER_FATAL_STVAL.load(Ordering::Relaxed);
+                let (scause, stval) = hart::current().fatal();
                 if multi {
                     // 故障したタスクだけを終了し、待っているタスクへstatusを渡す。
                     crate::println!(
@@ -349,7 +348,7 @@ pub(crate) fn run_boot_payload(
             // 戻った場合は実装不変条件の破綻であり、静かに続行しない。
             _ => fatal_payload_error(format_args!(
                 "MiniOS payload: internal, exit={exit:?} outcome={}\r\n",
-                USER_RUN_OUTCOME.load(Ordering::Relaxed)
+                hart::current().outcome()
             )),
         }
     }

@@ -154,6 +154,11 @@ __user_trap_entry:
     sd t0, 256(sp)
     csrr t0, sstatus
     sd t0, 264(sp)
+    /* user実行中のtpはguestの値なので、`__run_user`が固定headerへ保存した
+     * kernelのtp（このhartの`HartLocal`）を読み戻す。headerはcontextの
+     * 272 byte上にあり、tpはその16 byte目である。Resumeではcontextから
+     * guestのtpを戻し、ReturnToKernelでは`__user_run_leave`がheaderから戻す。 */
+    ld tp, 288(sp)
     mv a0, sp
     /* handlerはcontextの直下に専用frameを確保して呼ぶ。
      * headerとcontextを上書きするとkernel復帰値が壊れるため、frame幅は

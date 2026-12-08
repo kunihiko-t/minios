@@ -111,9 +111,9 @@ fn complete_user_read(
     len: usize,
     data: &[u8],
 ) {
-    // Safety: `USER_SYSCALL_PROBE_MEMORY`を指す共有参照はdispatchの
+    // Safety: このhartの`user_memory`を指す共有参照はdispatchの
     // 呼び出しで返却済みであり、実行窓の排他契約で`&mut`へ変換できる。
-    let memory = unsafe { &mut *(USER_SYSCALL_PROBE_MEMORY as *mut IdentityFrameStore) };
+    let memory = unsafe { &mut *(hart::current().user_memory() as *mut IdentityFrameStore) };
     complete_read(context, space, memory, start, len, data);
 }
 
@@ -130,7 +130,7 @@ fn user_trap_system_call(context: &mut UserContext) -> RunExit {
     // production payload path: dispatch staticsが設定されていない状態での
     // syscall (shell経由など) は起こり得ない。0なら早期に FAIL へ落とす。
     // Safety: 0比較のみで解参照しない。
-    if unsafe { USER_SYSCALL_PROBE_SPACE } == 0 {
+    if hart::current().user_space() == 0 {
         crate::console::emergency_print(format_args!(
             "MiniOS user syscall without an active run\r\n"
         ));
@@ -139,10 +139,10 @@ fn user_trap_system_call(context: &mut UserContext) -> RunExit {
             arch::riscv64::sbi::ResetReason::SystemFailure,
         );
     }
-    // Safety: runnerが`__run_user`の直前に設定した単一hart静的参照である。
+    // Safety: runnerが`__run_user`の直前にこのhartへ設定した参照である。
     // handlerの実行中はrunnerがassembly内で待機しているため、同時にaliasしない。
-    let space = unsafe { &*(USER_SYSCALL_PROBE_SPACE as *const AddressSpace) };
-    let memory = unsafe { &*(USER_SYSCALL_PROBE_MEMORY as *const IdentityFrameStore) };
+    let space = unsafe { &*(hart::current().user_space() as *const AddressSpace) };
+    let memory = unsafe { &*(hart::current().user_memory() as *const IdentityFrameStore) };
     // Safety: 実行窓のhandlerが1 trapにつき1回だけ借り、外へ持ち出さない。
     let staging = unsafe { borrow_stdin_staging() };
     let mut source = control::UartControlSource::new(staging);
@@ -179,30 +179,29 @@ fn user_trap_system_call(context: &mut UserContext) -> RunExit {
             RunExit::Resume
         }
         SyscallFlow::Exit(code) => {
-            USER_EXIT_CODE.store(code as usize, Ordering::Relaxed);
-            USER_RUN_OUTCOME.store(USER_RUN_OUTCOME_EXIT, Ordering::Relaxed);
+            hart::current().set_exit(code as usize);
             RunExit::ReturnToKernel
         }
         SyscallFlow::Blocked => {
-            USER_RUN_OUTCOME.store(USER_RUN_OUTCOME_BLOCKED, Ordering::Relaxed);
+            hart::current().set_outcome(USER_RUN_OUTCOME_BLOCKED);
             RunExit::ReturnToKernel
         }
         SyscallFlow::Exec => {
-            USER_RUN_OUTCOME.store(USER_RUN_OUTCOME_EXEC, Ordering::Relaxed);
+            hart::current().set_outcome(USER_RUN_OUTCOME_EXEC);
             RunExit::ReturnToKernel
         }
         // `yield`/`sleep`はtimer preemptと同じoutcomeでkernelへ戻る。
         // `sleep`のcallerはcontrol層がsleep状態へmark済みである。
         SyscallFlow::Yield => {
-            USER_RUN_OUTCOME.store(USER_RUN_OUTCOME_PREEMPTED, Ordering::Relaxed);
+            hart::current().set_outcome(USER_RUN_OUTCOME_PREEMPTED);
             RunExit::ReturnToKernel
         }
         SyscallFlow::Fatal(()) => {
-            USER_RUN_OUTCOME.store(USER_RUN_OUTCOME_SINK_FAILURE, Ordering::Relaxed);
+            hart::current().set_outcome(USER_RUN_OUTCOME_SINK_FAILURE);
             RunExit::ReturnToKernel
         }
         SyscallFlow::SourceFatal(_) => {
-            USER_RUN_OUTCOME.store(USER_RUN_OUTCOME_SOURCE_FAILURE, Ordering::Relaxed);
+            hart::current().set_outcome(USER_RUN_OUTCOME_SOURCE_FAILURE);
             RunExit::ReturnToKernel
         }
     }
@@ -220,9 +219,7 @@ fn user_trap_system_call(context: &mut UserContext) -> RunExit {
 fn user_trap_fatal(scause: usize, stval: usize) -> RunExit {
     // schedulerへ戻してからmanifestの終了契約に応じた診断を送る。
     // 複数imageのuser例外をGuestErrorにすると、hostが他のタスクまで停止してしまう。
-    USER_FATAL_SCAUSE.store(scause, Ordering::Relaxed);
-    USER_FATAL_STVAL.store(stval, Ordering::Relaxed);
-    USER_RUN_OUTCOME.store(USER_RUN_OUTCOME_FATAL_TRAP, Ordering::Relaxed);
+    hart::current().set_fatal(scause, stval);
     RunExit::ReturnToKernel
 }
 
@@ -244,13 +241,13 @@ fn user_trap_timer() -> RunExit {
         // timerの再アーム失敗はタスクのuser例外ではなくkernel側の障害である。
         // 複数imageでも正常なタスク分離として扱わず、payload全体を失敗させる。
         crate::console::emergency_print(format_args!("MiniOS user timer: {error:?}\r\n"));
-        USER_RUN_OUTCOME.store(USER_RUN_OUTCOME_SOURCE_FAILURE, Ordering::Relaxed);
+        hart::current().set_outcome(USER_RUN_OUTCOME_SOURCE_FAILURE);
         return RunExit::ReturnToKernel;
     }
     if !time::quantum_expired() {
         return RunExit::Resume;
     }
-    USER_RUN_OUTCOME.store(USER_RUN_OUTCOME_PREEMPTED, Ordering::Relaxed);
+    hart::current().set_outcome(USER_RUN_OUTCOME_PREEMPTED);
     RunExit::ReturnToKernel
 }
 
@@ -296,10 +293,10 @@ fn user_trap_system_call(_context: &mut UserContext) -> RunExit {
 
 #[cfg(all(target_arch = "riscv64", feature = "qemu-test-user-syscall"))]
 fn user_trap_system_call(context: &mut UserContext) -> RunExit {
-    // Safety: probe runnerが`__run_user`の前に設定した単一hart静的参照である。
+    // Safety: probe runnerが`__run_user`の前にこのhartへ設定した参照である。
     // handlerの実行中はrunnerがassembly内で待機しているため、同時にaliasしない。
-    let space = unsafe { &*(USER_SYSCALL_PROBE_SPACE as *const AddressSpace) };
-    let memory = unsafe { &*(USER_SYSCALL_PROBE_MEMORY as *const IdentityFrameStore) };
+    let space = unsafe { &*(hart::current().user_space() as *const AddressSpace) };
+    let memory = unsafe { &*(hart::current().user_memory() as *const IdentityFrameStore) };
     // Safety: 実行窓のhandlerが1 trapにつき1回だけ借り、外へ持ち出さない。
     let staging = unsafe { borrow_stdin_staging() };
     let mut source = control::UartControlSource::new(staging);
@@ -389,10 +386,10 @@ fn user_trap_system_call(context: &mut UserContext) -> RunExit {
     // kernel-stack probeは本物のsyscall trapの中でtrap stackを使い切る。
     #[cfg(feature = "qemu-test-kernel-stack")]
     core::hint::black_box(exhaust_kernel_stack(0));
-    // Safety: user-exit runnerが`__run_user`の直前に設定し、assemblyが
-    // kernelへ戻るまで所有する単一hart静的参照である。
-    let space = unsafe { &*(USER_SYSCALL_PROBE_SPACE as *const AddressSpace) };
-    let memory = unsafe { &*(USER_SYSCALL_PROBE_MEMORY as *const IdentityFrameStore) };
+    // Safety: user-exit runnerが`__run_user`の直前にこのhartへ設定し、
+    // assemblyがkernelへ戻るまで所有する参照である。
+    let space = unsafe { &*(hart::current().user_space() as *const AddressSpace) };
+    let memory = unsafe { &*(hart::current().user_memory() as *const IdentityFrameStore) };
     // Safety: 実行窓のhandlerが1 trapにつき1回だけ借り、外へ持ち出さない。
     let staging = unsafe { borrow_stdin_staging() };
     let mut source = control::UartControlSource::new(staging);
@@ -427,8 +424,7 @@ fn user_trap_system_call(context: &mut UserContext) -> RunExit {
             RunExit::Resume
         }
         SyscallFlow::Exit(code) => {
-            USER_EXIT_CODE.store(code as usize, Ordering::Relaxed);
-            USER_RUN_OUTCOME.store(USER_RUN_OUTCOME_EXIT, Ordering::Relaxed);
+            hart::current().set_exit(code as usize);
             RunExit::ReturnToKernel
         }
         SyscallFlow::Blocked => {
@@ -454,11 +450,11 @@ fn user_trap_system_call(context: &mut UserContext) -> RunExit {
         // probeにはschedulerがないため、自分へ戻るyieldとしてそのまま再開する。
         SyscallFlow::Yield => RunExit::Resume,
         SyscallFlow::Fatal(()) => {
-            USER_RUN_OUTCOME.store(USER_RUN_OUTCOME_SINK_FAILURE, Ordering::Relaxed);
+            hart::current().set_outcome(USER_RUN_OUTCOME_SINK_FAILURE);
             RunExit::ReturnToKernel
         }
         SyscallFlow::SourceFatal(_) => {
-            USER_RUN_OUTCOME.store(USER_RUN_OUTCOME_SOURCE_FAILURE, Ordering::Relaxed);
+            hart::current().set_outcome(USER_RUN_OUTCOME_SOURCE_FAILURE);
             RunExit::ReturnToKernel
         }
     }
@@ -518,8 +514,6 @@ fn user_trap_fatal(scause: usize, stval: usize) -> RunExit {
 
 #[cfg(all(target_arch = "riscv64", feature = "qemu-test-user-exit"))]
 fn user_trap_fatal(scause: usize, stval: usize) -> RunExit {
-    USER_FATAL_SCAUSE.store(scause, Ordering::Relaxed);
-    USER_FATAL_STVAL.store(stval, Ordering::Relaxed);
-    USER_RUN_OUTCOME.store(USER_RUN_OUTCOME_FATAL_TRAP, Ordering::Relaxed);
+    hart::current().set_fatal(scause, stval);
     RunExit::ReturnToKernel
 }

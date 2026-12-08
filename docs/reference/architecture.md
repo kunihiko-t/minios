@@ -29,6 +29,7 @@ NEORV32向けRV32IMカーネルは、M-modeで起動してUARTシェルを実行
 - `sbi.rs`：`set_timer(deadline)`、型の付いたreset種別と理由、`system_reset`、割り込みを無効にした`wfi`、SBI HSMの`hart_start`を提供します。
   共通の`SbiRet`と`SbiError`には、ホストでテストできるlibrary型を再利用します。
 - `user.S`：`sscratch`と`sp`を交換して専用kernel trap stackへ全registerを保存し、`sret`でU-modeと往復します。
+  trap入口は、`__run_user`がkernel stackの固定headerへ保存したkernelの`tp`を読み戻してからhandlerを呼びます。
 - `trap.S`：S-modeで発生したtimerなどのtrapを保存し、既存のS-mode handlerへ渡します。
 - `trap.rs`：`scause`を`Interrupt`と`Exception`へ分け、Direct modeの`stvec`初期化、timerとexternal割り込みの振り分け、breakpointの受け入れテスト、予期しないtrapの診断を担当します。
   external割り込みはPLICの`claim`でsourceを確定し、UART sourceは`drivers::uart`の受信処理へ、virtio sourceは`drivers::virtio_mmio`のinterrupt ackへ渡してから`complete`で締めます。
@@ -45,6 +46,11 @@ NEORV32向けRV32IMカーネルは、M-modeで起動してUARTシェルを実行
 - `console.rs`：書式付き出力macroの実装、待機する1 byte入力、1 byte出力、lockを使わない緊急出力を提供します。
   RV64ではUART送信を`SpinLock`で直列化し、secondary hartからの`println!`やcontrol frame送信がboot hartの出力と混ざらないようにします（緊急出力はpanic/fatal時にspin待ちできないため素通りします）。
   ターゲットに応じたUARTを選ぶため、機器のregister配置は上位モジュールから見えません。
+
+### hartごとの状態
+
+- `hart.rs`：hartごとのuser実行状態（実行中imageのaddress spaceとprocess、quantumの開始時刻、`ReturnToKernel`の理由と終了code）を`HartLocal`へまとめます。
+  各hartは`tp`で自分の`HartLocal`を指し、dispatch loopとtrap handlerは`hart::current()`から読み書きするため、二つのhartがuser processを実行しても互いの値を上書きしません。
 
 ### 時刻
 

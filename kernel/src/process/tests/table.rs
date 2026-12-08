@@ -238,7 +238,7 @@ fn waitpid_blocks_the_caller_and_survives_stdin_wakeup() {
 }
 
 // Catches kill taking the slot out inside the trap window (invalidating
-// CURRENT_PROC-style pointers) or leaving it pickable: mark_killed must
+// a hart's current_process pointer) or leaving it pickable: mark_killed must
 // only flag the victim, keep it in the table for the run loop to drain,
 // and reject self-kills and unknown pids.
 #[test]
