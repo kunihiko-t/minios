@@ -81,13 +81,37 @@ fn exhaust_kernel_stack(depth: usize) -> usize {
     exhaust_kernel_stack(depth + 1) + usize::from(frame[0])
 }
 
+/// user trapをBKLの内側で処理する。`Resume`ではU-modeへ戻る前にBKLを
+/// 手放し、`ReturnToKernel`では持ったまま`__run_user`の呼び出し元へ返す。
+/// 呼び出し元（dispatch loopやprobe）は、trap窓で記録された状態を他の
+/// hartに割り込まれずに引き継ぎ、次の`__run_user`の前に手放す。
 #[cfg(target_arch = "riscv64")]
 unsafe fn rust_user_trap_handler_impl(context: *mut UserContext) -> RunExit {
+    crate::smp::lock();
+    // trap窓のfile I/Oは、device完了待ちになったら`WouldBlock`として返し、
+    // callerを`BlockedOnIo`で寝かせられる。trap窓の外（dispatch loop）では
+    // 待ちを返さずにpollで完了させるため、BKLを手放すか持ったまま戻る前に下げる。
+    crate::storage::virtio_blk::set_io_block_allowed(true);
+    // Safety: 呼び出し側の契約により有効なcontextである。
+    let exit = unsafe { handle_user_trap_locked(context) };
+    crate::storage::virtio_blk::set_io_block_allowed(false);
+    if exit == RunExit::Resume {
+        crate::smp::unlock();
+    }
+    exit
+}
+
+#[cfg(target_arch = "riscv64")]
+unsafe fn handle_user_trap_locked(context: *mut UserContext) -> RunExit {
     let scause = arch::riscv64::csr::read_scause();
     let stval = arch::riscv64::csr::read_stval();
     // Safety: 呼び出し側の契約により有効なcontextである。
     let context = unsafe { &mut *context };
-    match minios_kernel::user::trap::handle_user_trap(context, scause, stval) {
+    let action = minios_kernel::user::trap::handle_user_trap(context, scause, stval);
+    if current_process_killed() {
+        return user_trap_killed(action);
+    }
+    match action {
         TrapAction::SystemCall => user_trap_system_call(context),
         TrapAction::Timer => user_trap_timer(),
         // PLICのclaim/dispatchだけを済ませ、同じuser contextへそのまま戻す。
@@ -97,6 +121,36 @@ unsafe fn rust_user_trap_handler_impl(context: *mut UserContext) -> RunExit {
         }
         TrapAction::Fatal { scause, stval } => user_trap_fatal(scause, stval),
     }
+}
+
+/// このhartが実行中のprocessを、別のhartのprocessが`kill`したなら`true`。
+/// probe経路は`current_process`を設定しないため常に`false`である。
+#[cfg(target_arch = "riscv64")]
+fn current_process_killed() -> bool {
+    let process = hart::current().current_process();
+    // Safety: BKLを持っており、dispatch loopは実行中（`on_cpu`）のprocessを
+    // tableから取り出さないため、pointerは生きている。
+    !process.is_null() && unsafe { (*process).is_killed() }
+}
+
+/// killされたprocessのtrap。syscallもfaultも処理せず、割り込みの後始末だけを
+/// 済ませてdispatch loopへ戻す。loopは`on_cpu`を下ろした後の走査で
+/// `EXIT_CODE_KILLED`として回収する。
+#[cfg(target_arch = "riscv64")]
+fn user_trap_killed(action: TrapAction) -> RunExit {
+    match action {
+        TrapAction::Timer => {
+            if let Err(error) = time::handle_interrupt() {
+                crate::console::emergency_print(format_args!("MiniOS user timer: {error:?}\r\n"));
+                hart::current().set_outcome(USER_RUN_OUTCOME_SOURCE_FAILURE);
+                return RunExit::ReturnToKernel;
+            }
+        }
+        TrapAction::External => crate::drivers::plic::handle_external_pending(),
+        TrapAction::SystemCall | TrapAction::Fatal { .. } => {}
+    }
+    hart::current().set_outcome(USER_RUN_OUTCOME_PREEMPTED);
+    RunExit::ReturnToKernel
 }
 
 /// `ReadComplete`の受信済みbyteをguestへ届け、`a0`へ長さを書く。

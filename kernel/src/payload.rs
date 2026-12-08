@@ -1,3 +1,5 @@
+use core::sync::atomic::{AtomicPtr, Ordering};
+
 use super::*;
 use crate::proc_runtime::*;
 use crate::user_trap::*;
@@ -11,7 +13,8 @@ fn reclaim_process_slot(table: &mut ProcessTable, pid: usize, frames: &mut dyn F
     let Some(mut process) = table.take(pid) else {
         return;
     };
-    // Safety: 実行窓の外側であり、trap handlerからの借用は残っていない。
+    // Safety: BKLを持つdispatch loopから呼ばれ、どのhartのtrap handlerも
+    // socket tableを借用していない。
     unsafe { close_net_sockets_for(pid) };
     if process.reclaim(frames).is_err() && process.reclaim(frames).is_err() {
         fatal_payload_error(format_args!("MiniOS payload: reclaim pid={pid} failed\r\n"));
@@ -55,8 +58,36 @@ fn reclaim_process_table(table: &mut ProcessTable, frames: &mut dyn FrameSource)
     }
 }
 
+/// 二つのhartが共有するscheduler状態。BKLを持つhartだけが読み書きする。
+/// 戻らない`run_boot_payload`のframeに置き、`SCHEDULER`から指す。
+#[cfg(target_arch = "riscv64")]
+struct Scheduler {
+    table: ProcessTable,
+    /// handlerがuser memoryの読み書きに使うframe store。`kernel_main`の
+    /// localで、payloadの間ずっと生きている。
+    memory: *mut IdentityFrameStore,
+    /// secondary hartが最初に有効にするkernel address spaceのroot。
+    kernel_root: PhysPageNum,
+    kernel_satp: u64,
+    multi: bool,
+    sink: control::UartControlSink,
+    /// 各hartが直前と別のprocessをdispatchした回数の合計。
+    switches: usize,
+    failed: usize,
+    last_code: u32,
+    /// `__run_user`でprocessを実行中のhartの数と、その最大値。
+    running: usize,
+    max_running: usize,
+}
+
+/// secondary hartが`run_boot_payload`の`Scheduler`を見つけるためのpointer。
+/// boot hartが`hart_start`の前にReleaseで公開する。
+#[cfg(target_arch = "riscv64")]
+static SCHEDULER: AtomicPtr<Scheduler> = AtomicPtr::new(core::ptr::null_mut());
+
 /// production payload path: Ready frameを送り、予約窓の全imageをprocessとして
 /// spawnし、timerプリエンプションのround-robinで全processが終了するまで回す。
+/// QEMUが二つ目のhartを持てば、それもschedulerへ参加させる。
 ///
 /// `read`は入力未到着のとき`Blocked`としてkernelへ戻り、processはstdin待ち
 /// 状態で再選対象から外れる。入力が届くとecallがやり直されて完了する。
@@ -67,10 +98,10 @@ fn reclaim_process_table(table: &mut ProcessTable, frames: &mut dyn FrameSource)
 pub(crate) fn run_boot_payload(
     kernel_space: &AddressSpace,
     plan: &KernelMapPlan,
-    frames: &mut dyn FrameSource,
     memory: &mut IdentityFrameStore,
     payload: BootPayload<'static>,
 ) -> ! {
+    let mut frames = GlobalFrames;
     let before = frames.stats();
     let kernel_root = PhysPageNum::from_start(kernel_space.root().as_u64())
         .expect("kernel root page number is valid");
@@ -96,7 +127,7 @@ pub(crate) fn run_boot_payload(
             payload.image_elf(&spec),
             &argv[..argc],
             minios_kernel::process::FileFdTable::new(),
-            frames,
+            &mut frames,
             memory,
             plan.blocks(),
         ) {
@@ -113,9 +144,9 @@ pub(crate) fn run_boot_payload(
             Err(failure) => {
                 // 回収しきれなかったimageが残っていればdestroyを一度試す。
                 if let Some(image) = failure.image {
-                    let _ = image.destroy(frames);
+                    let _ = image.destroy(&mut frames);
                 }
-                reclaim_process_table(&mut table, frames);
+                reclaim_process_table(&mut table, &mut frames);
                 fatal_payload_error(format_args!(
                     "MiniOS payload: spawn {index}, {:?}\r\n",
                     failure.error
@@ -158,7 +189,6 @@ pub(crate) fn run_boot_payload(
     // preemptされ得る。deviceが無ければ失敗を捨て、`socket`側のlazy probe
     // がそのまま再試行する。
     // Safety: dispatch前で借用は残っていない。
-    #[cfg(target_arch = "riscv64")]
     unsafe {
         init_net_stack();
     }
@@ -174,188 +204,43 @@ pub(crate) fn run_boot_payload(
         );
     }
 
+    let mut scheduler = Scheduler {
+        table,
+        memory: memory as *mut IdentityFrameStore,
+        kernel_root,
+        kernel_satp,
+        multi,
+        sink: control::UartControlSink,
+        switches: 0,
+        failed: 0,
+        last_code: 0,
+        running: 0,
+        max_running: 0,
+    };
+    let scheduler_ptr = &raw mut scheduler;
     // Safety: fd失効の走査と`spawn`のplan参照はdispatchのtrap窓からのみ
-    // 行われ、loop終了時にnullへ戻す。
+    // 行われ、loop終了時にnullへ戻す。tableは戻らないこの関数のframeにある。
     unsafe {
-        set_process_table(&mut table);
+        set_process_table(&raw mut (*scheduler_ptr).table);
         set_kernel_map_plan(plan);
     }
-    let mut sink = control::UartControlSink;
-    let mut switches = 0usize;
-    let mut failed = 0usize;
-    let mut last_pid = usize::MAX;
-    let mut last_code = 0u32;
-    while !table.is_empty() {
-        // stdinへbyteが届いていればblocked processを選対象へ戻す。
-        // virtioのused-buffer割り込みも同様に、`BlockedOnIo`で寝ている
-        // processを起こすedgeを消費する。
-        if console::stdin_pending() || crate::drivers::plic::take_blk_io_notified() {
-            table.wake_all_blocked();
-        }
-        // deadlineに達したsleep中processを選対象へ戻す。
-        table.wake_sleepers(time::ticks());
-        // `kill`がmarkしたprocessをdispatchの外で回収する。trap窓の内側で
-        // `take`すると`Vec::remove`で他processへのpointerがずれるため、
-        // killは`Killed`のmarkだけを残して終了code`EXIT_CODE_KILLED`の
-        // 台帳記録・frame送信・waiter起床・resource回収をここへ委ねる。
-        let killed = table.killed_pids().collect::<alloc::vec::Vec<usize>>();
-        for killed_pid in killed {
-            complete_process(
-                &mut table,
-                killed_pid,
-                Some(minios_abi::syscall::EXIT_CODE_KILLED),
-                multi,
-                &mut sink,
-                frames,
-            );
-        }
-        let Some(pid) = table.pick_next() else {
-            // stdin・device・timerのどれも起床源にならないなら、残りは
-            // pid待ちかpipe待ちの閉路であり、`wfi`で待っても状態は変わらない。
-            if table.deadlocked() {
-                fatal_payload_error(format_args!(
-                    "MiniOS payload: deadlock: processes={} blocked on pid or pipe with no wake source\r\n",
-                    table.len()
-                ));
-            }
-            // 占有slotが残るのに選べない＝全processがstdinかsleepなど、
-            // 外部から起こせる待ちに入っている。
-            // ここはS-mode割り込みを遮断したままなので、timer割り込みは
-            // trapせず`sip.STIP`がpendingになるだけでtickは進まない。external
-            // 割り込みも同様にSEIPへ積まれるため、claim/dispatchを明示的に呼ぶ。
-            // stdinのdata-readyとSTIPをpollしつつ、間は`wfi`で眠る。`wfi`は
-            // sstatus.SIEに依らずsieで許可されたpending割り込みで起床するため、
-            // UART受信か次のtickで必ず戻る。loop先頭へ戻ると`wake_sleepers`が
-            // 起床を判定する。
-            loop {
-                // 起床したirqがあればSEIP pendingを確実にclaimする。stdinの
-                // byte到着を先に判定すると、届いたirqをclaimせずループを
-                // 抜けてしまうため、判定より先に処理する。
-                crate::drivers::plic::handle_external_pending();
-                if console::stdin_pending()
-                    || time::interrupt_pending()
-                    || crate::drivers::plic::blk_io_notified()
-                {
-                    break;
-                }
-                // Safety: STIE/SEIEを立てた`wfi`であり、timerかexternalの
-                // pending割り込みが起床させる。PLIC未初期化のmachineでは
-                // timer割り込みだけが起床源となる。
-                unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
-            }
-            if time::interrupt_pending()
-                && let Err(error) = time::handle_interrupt()
-            {
-                fatal_payload_error(format_args!("MiniOS payload: timer, {error:?}\r\n"));
-            }
-            continue;
-        };
-        let process = table.get_mut(pid).expect("picked pid is live");
-        // 戻るまで`pick_next`が選ばず、killされても回収を待たせる。
-        process.set_on_cpu(true);
-        // Safety: このhartのhandlerだけがdispatch中に読む値であり、kernelへ
-        // 戻るたびに消す。processはこのhartだけが実行するのでaliasしない。
-        unsafe {
-            hart::current().set_user_image(
-                process.address_space() as *const _ as usize,
-                memory as *const IdentityFrameStore as usize,
-            );
-            hart::current().reset_outcome();
-            set_current_process(process);
-            // file I/Oがdevice完了待ちになったとき`WouldBlock`として返し、
-            // callerを`BlockedOnIo`で寝かせられるようにする。戻ったら即解除。
-            crate::storage::virtio_blk::set_io_block_allowed(true);
-        }
-        time::start_quantum();
-        // Safety: processがuser address space・連続した専用kernel stack・保存済み
-        // contextを所有する。assemblyはkernel satpとboot stackを復元して戻る。
-        let exit = unsafe {
-            __run_user(
-                process.context_ptr(),
-                process.user_satp(),
-                kernel_satp,
-                process.kernel_stack_top(),
-            )
-        };
-        // Safety: `ReturnToKernel`の時点でこのprocessのtrap frame slotに
-        // 中断contextが書き込まれている。
-        unsafe {
-            process.reload_context();
-            hart::current().clear_user_image();
-            set_current_process(core::ptr::null_mut());
-            crate::storage::virtio_blk::set_io_block_allowed(false);
-        }
-        process.set_on_cpu(false);
-        if last_pid != usize::MAX && last_pid != pid {
-            switches += 1;
-        }
-        last_pid = pid;
-        match (exit, hart::current().outcome()) {
-            (RunExit::ReturnToKernel, USER_RUN_OUTCOME_PREEMPTED) => {}
-            (RunExit::ReturnToKernel, USER_RUN_OUTCOME_BLOCKED) => {
-                process.block_on_stdin();
-            }
-            (RunExit::ReturnToKernel, USER_RUN_OUTCOME_EXEC) => {
-                // kernel satpへ戻ったため旧imageのpage tableはinactive。
-                // `reload_context`はtrap slotの新初期contextを拾い済みで、
-                // processはrunnableのまま残り、次のdispatchで新imageを走る。
-                // 解放失敗はreclaimと同じく一回だけ再試行する。
-                if let Some(retired) = process.take_retired_image()
-                    && let Err(error) = retired.destroy(frames)
-                {
-                    let (_, image) = error.into_parts();
-                    if image.destroy(frames).is_err() {
-                        fatal_payload_error(format_args!(
-                            "MiniOS payload: exec reclaim pid={pid} failed\r\n"
-                        ));
-                    }
-                }
-            }
-            (RunExit::ReturnToKernel, USER_RUN_OUTCOME_EXIT) => {
-                let code = hart::current().exit_code() as u32;
-                last_code = code;
-                complete_process(&mut table, pid, Some(code), multi, &mut sink, frames);
-            }
-            (RunExit::ReturnToKernel, USER_RUN_OUTCOME_FATAL_TRAP) => {
-                let (scause, stval) = hart::current().fatal();
-                if multi {
-                    // 故障したタスクだけを終了し、待っているタスクへstatusを渡す。
-                    crate::println!(
-                        "MiniOS sched: fault pid={pid} code={USER_FAULT_EXIT_CODE} scause={scause:#018x} stval={stval:#018x}"
-                    );
-                    complete_process(
-                        &mut table,
-                        pid,
-                        Some(USER_FAULT_EXIT_CODE),
-                        multi,
-                        &mut sink,
-                        frames,
-                    );
-                } else {
-                    // 既存の単一image契約ではGuestErrorと異常shutdownを維持する。
-                    failed += 1;
-                    crate::console::emergency_print(format_args!(
-                        "MiniOS user trap: scause={scause:#018x} stval={stval:#018x}\r\n"
-                    ));
-                    complete_process(&mut table, pid, None, multi, &mut sink, frames);
-                }
-            }
-            (
-                RunExit::ReturnToKernel,
-                USER_RUN_OUTCOME_SINK_FAILURE | USER_RUN_OUTCOME_SOURCE_FAILURE,
-            ) => {
-                failed += 1;
-                complete_process(&mut table, pid, None, multi, &mut sink, frames);
-            }
-            // `ReturnToKernel`以外の戻りや、handlerがoutcomeを記録しないまま
-            // 戻った場合は実装不変条件の破綻であり、静かに続行しない。
-            _ => fatal_payload_error(format_args!(
-                "MiniOS payload: internal, exit={exit:?} outcome={}\r\n",
-                hart::current().outcome()
-            )),
-        }
-    }
+    SCHEDULER.store(scheduler_ptr, Ordering::Release);
 
+    // 最初のdispatchまでBKLを持ったままsecondary hartを起こす。secondaryは
+    // boot hartが最初のprocessをU-modeへ送り出してから次のprocessを選ぶ。
+    // `-smp 1`ではSBIが存在しないhartとして拒み、boot hartだけで回す。
+    crate::smp::lock();
+    let harts = match crate::smp::start(hart::current().hart_id(), secondary_main) {
+        Ok(_) => 2,
+        Err(_) => 1,
+    };
+    // Safety: BKLを持ち、`scheduler_ptr`はこのframeの生きた状態を指す。
+    unsafe { schedule(scheduler_ptr) };
+
+    // tableが空になり、BKLを持ったまま戻った。secondary hartはloopを抜けて
+    // 眠るかBKLを待っており、共有状態へは触れない。
+    // Safety: BKLを持っている。
+    let scheduler = unsafe { &mut *scheduler_ptr };
     // guestが開いたstorage sessionとnetwork stackを閉じ、queue/rx frameを
     // poolへ返す。全processが終了済みでhandlerからの借用は残っていない。
     unsafe {
@@ -384,23 +269,317 @@ pub(crate) fn run_boot_payload(
             crate::println!("[MINIOS_TEST] irq-blk: ok");
         }
     }
+    #[cfg(feature = "qemu-test-smp-sched")]
+    {
+        // 二つのhartが同時にprocessを実行した（`__run_user`中のhartが2に
+        // 達した）ことと、両方のhartがdispatchしたことの観測marker。
+        let boot = hart::all()[0].dispatches();
+        let secondary = hart::all()[1].dispatches();
+        let parallel = scheduler.max_running;
+        if harts == 2 && parallel == 2 && boot > 0 && secondary > 0 {
+            crate::println!(
+                "[MINIOS_TEST] smp-sched: ok harts={harts} parallel={parallel} dispatches={boot},{secondary}"
+            );
+        } else {
+            crate::println!(
+                "[MINIOS_TEST] smp-sched: failed harts={harts} parallel={parallel} dispatches={boot},{secondary}"
+            );
+        }
+    }
+    #[cfg(not(feature = "qemu-test-smp-sched"))]
+    let _ = harts;
     let after = frames.stats();
     if after != before {
         fatal_payload_error(format_args!(
             "MiniOS payload: recovery, allocator expected={before:?} actual={after:?}\r\n"
         ));
     }
-    if failed > 0 {
+    if scheduler.failed > 0 {
         fatal_payload_error(format_args!(
-            "MiniOS payload: failed processes={failed}\r\n"
+            "MiniOS payload: failed processes={}\r\n",
+            scheduler.failed
         ));
     }
     if multi {
-        crate::println!("\r\nMiniOS payload: ok processes={image_count} switches={switches}");
+        crate::println!(
+            "\r\nMiniOS payload: ok processes={image_count} switches={}",
+            scheduler.switches
+        );
     } else {
-        crate::println!("\r\nMiniOS payload: ok code={last_code}");
+        crate::println!("\r\nMiniOS payload: ok code={}", scheduler.last_code);
     }
     successful_payload_shutdown()
+}
+
+/// secondary hartのentry。`smp::start`のstubが専用stackを立ててから入る。
+/// kernel address spaceとtrap入口を整え、boot hartと同じdispatch loopを回す。
+/// tableが空になったら割り込みを止めて眠り、boot hartのshutdownを待つ。
+#[cfg(target_arch = "riscv64")]
+extern "C" fn secondary_main(hart_id: usize) -> ! {
+    hart::init_secondary(hart_id);
+    const SIE_STIE: usize = 1 << 5;
+    // Safety: HSMが起こした直後のS-modeで、このhartだけのCSRを書く。
+    // sscratch=0はS-mode実行中を示し、S-modeのtrapをuser trap入口の
+    // kernel trap経路へ送る。sstatus.SIEはHSMの規約で0のままであり、
+    // U-mode実行窓のtimer割り込みだけを`sie.STIE`で許可する。
+    unsafe {
+        core::arch::asm!("csrw sscratch, zero", options(nomem, nostack));
+        arch::riscv64::csr::write_stvec(__user_trap_entry as *const () as usize);
+        arch::riscv64::csr::write_sie(SIE_STIE);
+    }
+    crate::smp::lock();
+    let scheduler = SCHEDULER.load(Ordering::Acquire);
+    // Safety: boot hartが`hart_start`の前に公開した、payloadの終わりまで
+    // 生きる状態であり、BKLを持っている。kernel spaceはこのhartのstack、
+    // kernel text、trap入口、MMIO窓をidentityでmapしている。
+    unsafe { arch::riscv64::csr::activate_sv39((*scheduler).kernel_root) };
+    if let Err(error) = time::start_secondary() {
+        fatal_payload_error(format_args!(
+            "MiniOS payload: secondary timer, {error:?}\r\n"
+        ));
+    }
+    // Safety: BKLを持ち、`scheduler`は生きた状態を指す。
+    unsafe { schedule(scheduler) };
+    crate::smp::unlock();
+    // Safety: 割り込みの許可を全て落とし、`wfi`が二度と起きないようにする。
+    unsafe { arch::riscv64::csr::write_sie(0) };
+    loop {
+        // Safety: `sie`が0なので、このhartはshutdownまで眠り続ける。
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
+    }
+}
+
+/// BKLを持って呼び、tableが空になるまでprocessを選んで実行する。boot hartと
+/// secondary hartの両方がこのloopを回す。tableが空になると、BKLを持ったまま
+/// 戻る。
+///
+/// # Safety
+/// 呼び出したhartがBKLを持ち、`scheduler`が生きた`Scheduler`を指すこと。
+#[cfg(target_arch = "riscv64")]
+unsafe fn schedule(scheduler: *mut Scheduler) {
+    let mut frames = GlobalFrames;
+    loop {
+        // Safety: BKLを持つ間だけ参照を作り、`dispatch`は手放す前に捨てる。
+        let state = unsafe { &mut *scheduler };
+        // stdinへbyteが届いていればblocked processを選対象へ戻す。
+        // virtioのused-buffer割り込みも同様に、`BlockedOnIo`で寝ている
+        // processを起こすedgeを消費する。
+        if console::stdin_pending() || crate::drivers::plic::take_blk_io_notified() {
+            state.table.wake_all_blocked();
+        }
+        // deadlineに達したsleep中processを選対象へ戻す。
+        state.table.wake_sleepers(time::ticks());
+        // `kill`がmarkしたprocessをdispatchの外で回収する。trap窓は対象を
+        // 別のhartが実行中であり得るため`Killed`のmarkだけを残し、終了code
+        // `EXIT_CODE_KILLED`の台帳記録・frame送信・waiter起床・resource回収を
+        // ここへ委ねる。実行中のprocessは、そのhartが戻ってから回収する。
+        let killed = state
+            .table
+            .killed_pids()
+            .collect::<alloc::vec::Vec<usize>>();
+        for killed_pid in killed {
+            complete_process(
+                &mut state.table,
+                killed_pid,
+                Some(minios_abi::syscall::EXIT_CODE_KILLED),
+                state.multi,
+                &mut state.sink,
+                &mut frames,
+            );
+        }
+        if state.table.is_empty() {
+            return;
+        }
+        let Some(pid) = state.table.pick_next() else {
+            // stdin・device・timerのどれも起床源にならないなら、残りは
+            // pid待ちかpipe待ちの閉路であり、`wfi`で待っても状態は変わらない。
+            // 別のhartが実行中のprocessはRunnableなので、閉路には数えない。
+            if state.table.deadlocked() {
+                fatal_payload_error(format_args!(
+                    "MiniOS payload: deadlock: processes={} blocked on pid or pipe with no wake source\r\n",
+                    state.table.len()
+                ));
+            }
+            idle();
+            continue;
+        };
+        // Safety: BKLを持ち、`pid`はいま選んだlive processである。
+        unsafe { dispatch(scheduler, pid, &mut frames) };
+    }
+}
+
+/// `pid`をこのhartで1 quantum実行し、戻った理由に応じて後始末する。
+/// `__run_user`の間だけBKLを手放し、handlerが`ReturnToKernel`で持ったまま
+/// 戻ったlockで後始末を続ける。
+///
+/// # Safety
+/// 呼び出したhartがBKLを持ち、`pid`が実行中でないrunnable processであること。
+#[cfg(target_arch = "riscv64")]
+unsafe fn dispatch(scheduler: *mut Scheduler, pid: usize, frames: &mut GlobalFrames) {
+    let hart = hart::current();
+    let (context, user_satp, kernel_satp, kernel_stack_top) = {
+        // Safety: BKLを持つ。この参照は`__run_user`の前に捨てる。
+        let state = unsafe { &mut *scheduler };
+        let memory = state.memory;
+        let kernel_satp = state.kernel_satp;
+        if hart.record_dispatch(pid) {
+            state.switches += 1;
+        }
+        state.running += 1;
+        state.max_running = state.max_running.max(state.running);
+        let process = state.table.get_mut(pid).expect("picked pid is live");
+        // 戻るまで他のhartの`pick_next`が選ばず、killされても回収を待たせる。
+        process.set_on_cpu(true);
+        hart.set_user_image(
+            process.address_space() as *const _ as usize,
+            memory as usize,
+        );
+        hart.reset_outcome();
+        // Safety: このhartのhandlerだけがdispatch中に読む値であり、kernelへ
+        // 戻るたびに消す。processは`on_cpu`の間このhartだけが実行し、
+        // `Box`の確保先はtableの詰め直しで動かない。
+        unsafe { set_current_process(process) };
+        (
+            process.context_ptr(),
+            process.user_satp(),
+            kernel_satp,
+            process.kernel_stack_top(),
+        )
+    };
+    time::start_quantum();
+    crate::smp::unlock();
+    // Safety: processがuser address space・連続した専用kernel stack・保存済み
+    // contextを所有する。assemblyはkernel satpとこのhartのstackを復元して戻る。
+    let exit = unsafe { __run_user(context, user_satp, kernel_satp, kernel_stack_top) };
+    // handlerは`ReturnToKernel`でBKLを持ったまま戻る。
+    // Safety: BKLを持つ。
+    let state = unsafe { &mut *scheduler };
+    state.running -= 1;
+    let process = state
+        .table
+        .get_mut(pid)
+        .expect("a running process stays in the table");
+    // Safety: `ReturnToKernel`の時点でこのprocessのtrap frame slotに
+    // 中断contextが書き込まれている。
+    unsafe {
+        process.reload_context();
+        set_current_process(core::ptr::null_mut());
+    }
+    hart.clear_user_image();
+    process.set_on_cpu(false);
+    match (exit, hart.outcome()) {
+        (RunExit::ReturnToKernel, USER_RUN_OUTCOME_PREEMPTED) => {}
+        (RunExit::ReturnToKernel, USER_RUN_OUTCOME_BLOCKED) => {
+            process.block_on_stdin();
+        }
+        (RunExit::ReturnToKernel, USER_RUN_OUTCOME_EXEC) => {
+            // kernel satpへ戻ったため旧imageのpage tableはinactive。
+            // `reload_context`はtrap slotの新初期contextを拾い済みで、
+            // processはrunnableのまま残り、次のdispatchで新imageを走る。
+            // 解放失敗はreclaimと同じく一回だけ再試行する。
+            if let Some(retired) = process.take_retired_image()
+                && let Err(error) = retired.destroy(frames)
+            {
+                let (_, image) = error.into_parts();
+                if image.destroy(frames).is_err() {
+                    fatal_payload_error(format_args!(
+                        "MiniOS payload: exec reclaim pid={pid} failed\r\n"
+                    ));
+                }
+            }
+        }
+        (RunExit::ReturnToKernel, USER_RUN_OUTCOME_EXIT) => {
+            let code = hart.exit_code() as u32;
+            state.last_code = code;
+            complete_process(
+                &mut state.table,
+                pid,
+                Some(code),
+                state.multi,
+                &mut state.sink,
+                frames,
+            );
+        }
+        (RunExit::ReturnToKernel, USER_RUN_OUTCOME_FATAL_TRAP) => {
+            let (scause, stval) = hart.fatal();
+            if state.multi {
+                // 故障したタスクだけを終了し、待っているタスクへstatusを渡す。
+                crate::println!(
+                    "MiniOS sched: fault pid={pid} code={USER_FAULT_EXIT_CODE} scause={scause:#018x} stval={stval:#018x}"
+                );
+                complete_process(
+                    &mut state.table,
+                    pid,
+                    Some(USER_FAULT_EXIT_CODE),
+                    state.multi,
+                    &mut state.sink,
+                    frames,
+                );
+            } else {
+                // 既存の単一image契約ではGuestErrorと異常shutdownを維持する。
+                state.failed += 1;
+                crate::console::emergency_print(format_args!(
+                    "MiniOS user trap: scause={scause:#018x} stval={stval:#018x}\r\n"
+                ));
+                complete_process(
+                    &mut state.table,
+                    pid,
+                    None,
+                    state.multi,
+                    &mut state.sink,
+                    frames,
+                );
+            }
+        }
+        (
+            RunExit::ReturnToKernel,
+            USER_RUN_OUTCOME_SINK_FAILURE | USER_RUN_OUTCOME_SOURCE_FAILURE,
+        ) => {
+            state.failed += 1;
+            complete_process(
+                &mut state.table,
+                pid,
+                None,
+                state.multi,
+                &mut state.sink,
+                frames,
+            );
+        }
+        // `ReturnToKernel`以外の戻りや、handlerがoutcomeを記録しないまま
+        // 戻った場合は実装不変条件の破綻であり、静かに続行しない。
+        _ => fatal_payload_error(format_args!(
+            "MiniOS payload: internal, exit={exit:?} outcome={}\r\n",
+            hart.outcome()
+        )),
+    }
+}
+
+/// 選べるprocessがないとき、BKLを手放して`wfi`で一度眠り、取り直して戻る。
+/// 起床の理由は問わず、呼び出し元のloopが先頭でtableを見直す。
+///
+/// dispatch loopはS-mode割り込みを遮断したまま回るため、timer割り込みは
+/// trapせず`sip.STIP`がpendingになるだけでtickは進まない。external割り込みも
+/// 同様にSEIPへ積まれ、loop先頭の`console::stdin_pending`がclaimする。
+/// `wfi`はsstatus.SIEに依らずsieで許可されたpending割り込みで起床するため、
+/// UART受信（boot hartだけ）か次のtickで必ず戻る。別のhartがprocessを
+/// 起こしたことには、遅くとも次のtickで気づく。
+///
+/// 起床源がpendingのまま残っても、眠る前に必ずBKLを手放す。stdinのbyteを
+/// 別のhartで実行中のprocessが読むまで待つ間、lockを持ったまま回り続けると、
+/// そのprocessのtrapがlockを取れずに止まってしまう。
+#[cfg(target_arch = "riscv64")]
+fn idle() {
+    crate::smp::unlock();
+    // Safety: STIE（boot hartはSEIEも）を立てた`wfi`であり、timerか
+    // externalのpending割り込みが起床させる。PLIC未初期化のmachineでは
+    // timer割り込みだけが起床源となる。
+    unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
+    crate::smp::lock();
+    if time::interrupt_pending()
+        && let Err(error) = time::handle_interrupt()
+    {
+        fatal_payload_error(format_args!("MiniOS payload: timer, {error:?}\r\n"));
+    }
 }
 
 #[cfg(target_arch = "riscv64")]

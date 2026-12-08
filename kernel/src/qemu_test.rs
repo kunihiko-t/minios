@@ -899,84 +899,12 @@ fn fatal_memory_test() -> ! {
     )
 }
 
-/// `-smp 2`でsecondary hartを起動するtest共通の仕組み。HSM entryの
-/// asm stub、専用bss stack、`hart_start`呼び出しをまとめる。
-#[cfg(all(
-    target_arch = "riscv64",
-    any(
-        feature = "qemu-test-smp-boot",
-        feature = "qemu-test-smp-timer",
-        feature = "qemu-test-smp-ipi",
-        feature = "qemu-test-smp-irq",
-        feature = "qemu-test-smp-heap"
-    )
-))]
-pub(crate) mod smp {
-    use core::sync::atomic::{AtomicUsize, Ordering};
-
-    use super::*;
-
-    /// secondary hartの専用stack。HSM entryが`sp`をここへ切り替えるまで
-    /// Rustのコードは走らせられないため、bssの領域をそのまま使い切る。
-    /// `u128`要素で16 byte整列を担保する。
-    const SECONDARY_STACK_LEN: usize = 16 * 1024;
-    static mut SECONDARY_STACK: [u128; SECONDARY_STACK_LEN / 16] = [0; SECONDARY_STACK_LEN / 16];
-
-    /// secondary hart側で走らせるRust関数へのentry。`start`が
-    /// `hart_start`の前に書き、asm entryが読んでtail jumpする。
-    static SECONDARY_MAIN: AtomicUsize = AtomicUsize::new(0);
-
-    /// SBI HSM `hart_start`が呼ぶentry。`a0`=hart id、`a1`=opaqueで、
-    /// opaqueにはboot側がstack topを渡す。`sp`を立ててから
-    /// `SECONDARY_MAIN`へ登録された関数へ`a0`を保ったままjumpする。
-    /// entryの最初に`stvec`をpark loopへ向け、stack未設定の区間の
-    /// faultを無限loopで留める。
-    #[unsafe(naked)]
-    unsafe extern "C" fn secondary_entry() -> ! {
-        core::arch::naked_asm!(
-            "lla t0, 1f",
-            "csrw stvec, t0",
-            "mv sp, a1",
-            "lla t0, {main_slot}",
-            "ld t0, 0(t0)",
-            "jr t0",
-            "1: wfi",
-            "j 1b",
-            main_slot = sym SECONDARY_MAIN
-        )
-    }
-
-    /// `-smp 2`でboot側でない方のhart id。OpenSBIはどちらのhartでもkernelを
-    /// 起動し得るため、boot hartから決める。
-    pub(crate) fn secondary_of(boot_hart: usize) -> usize {
-        if boot_hart == 0 { 1 } else { 0 }
-    }
-
-    /// QEMU `virt`の`-smp 2`でboot側でないhartを起動し、`a0`=hart idを
-    /// 保ったまま`main`へ入らせる。戻り値は起動したhart id。
-    pub(crate) fn start(
-        boot_hart: usize,
-        main: extern "C" fn(usize) -> !,
-    ) -> Result<usize, arch::riscv64::sbi::SbiError> {
-        SECONDARY_MAIN.store(main as usize, Ordering::Relaxed);
-        let secondary = secondary_of(boot_hart);
-        // Safety: SECONDARY_STACKはこのtest専用の静的領域で、起動される
-        // secondary hartだけがstackとして使う。参照は作らずraw pointerで
-        // 渡す。
-        let stack_top = (&raw mut SECONDARY_STACK)
-            .cast::<u8>()
-            .wrapping_add(SECONDARY_STACK_LEN) as usize;
-        arch::riscv64::sbi::hart_start(secondary, secondary_entry as *const () as usize, stack_top)
-            .map(|_| secondary)
-    }
-}
-
 #[cfg(all(target_arch = "riscv64", feature = "qemu-test-smp-boot"))]
 pub(crate) mod smp_boot {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use super::smp;
     use super::*;
+    use crate::smp;
 
     static SECONDARY_READY: AtomicBool = AtomicBool::new(false);
     static SECONDARY_HART: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -1027,8 +955,8 @@ pub(crate) mod smp_boot {
 pub(crate) mod smp_timer {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use super::smp;
     use super::*;
+    use crate::smp;
 
     static TIMER_HIT: AtomicBool = AtomicBool::new(false);
     static SECONDARY_READY: AtomicBool = AtomicBool::new(false);
@@ -1121,8 +1049,8 @@ pub(crate) mod smp_timer {
 pub(crate) mod smp_ipi {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use super::smp;
     use super::*;
+    use crate::smp;
 
     static ARMED: AtomicBool = AtomicBool::new(false);
     static IPI_HIT: AtomicBool = AtomicBool::new(false);
@@ -1222,8 +1150,8 @@ pub(crate) mod smp_irq {
 
     use minios_kernel::fdt::MachineSpec;
 
-    use super::smp;
     use super::*;
+    use crate::smp;
 
     const SIE_SEIE: usize = 1 << 9;
     const SIP_SEIP: usize = 1 << 9;
@@ -1343,8 +1271,8 @@ pub(crate) mod smp_heap {
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use super::smp;
     use super::*;
+    use crate::smp;
 
     /// 各hartがroundごとに同時に抱える割り当ての数と、roundの数。
     const LIVE: usize = 48;
