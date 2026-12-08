@@ -5,6 +5,7 @@
 //! 参照は保持せず、各操作の呼び出し側が都度渡す。`ProcessTable`はheap-backedな
 //! live process集合でround-robin選択を担う状態機械であり、host test可能にする。
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -94,8 +95,9 @@ pub enum ProcessState {
     BlockedUntil(u64),
     /// `kill`が終了を要求した。dispatchの対象にならず、run loopが
     /// `complete_process`で`EXIT_CODE_KILLED`を台帳へ記録しframeを回収する。
-    /// tableから`take`しないまま残すのは、trap窓が他processへのraw pointerを
-    /// 持つ間に`Vec::remove`で要素をずらさないためである。
+    /// 終端の状態であり、blockもwakeもここから別の状態へ戻さない。
+    /// trap窓が`take`せずmarkだけを残すのは、対象を別のhartが実行中で
+    /// あり得るためで、run loopは実行中でないprocessだけを回収する。
     Killed,
 }
 
@@ -453,6 +455,10 @@ pub struct Process {
     user_satp: u64,
     context: UserContext,
     state: ProcessState,
+    /// いずれかのhartがこのprocessをdispatch中なら`true`。そのhartが
+    /// kernel stackとcontextを使っているため、`pick_next`は選ばず、
+    /// `take`は取り出さない。
+    on_cpu: bool,
     file_fds: FileFdTable,
     /// 作業directory。FAT32 layerのpath（rootは空文字列）で持ち、
     /// `path::resolve`が相対pathの基準にする。`spawn`したchildは呼び出し側の
@@ -542,6 +548,7 @@ impl Process {
             user_satp,
             context,
             state: ProcessState::Runnable,
+            on_cpu: false,
             file_fds,
         })
     }
@@ -650,12 +657,12 @@ impl Process {
     /// `EAGAIN`へ変える直前に、trap窓から`block_current_on_io`経由で呼ぶ。
     /// `BlockedOnStdin`と同じく、同じecallの再試行が完了を回収する。
     pub fn block_on_io(&mut self) {
-        self.state = ProcessState::BlockedOnIo;
+        self.transition(ProcessState::BlockedOnIo);
     }
 
     /// `waitpid`で`pid`の終了待ちへ移す。trap窓のtable経由でのみ呼ばれる。
     pub fn block_on_pid(&mut self, pid: usize) {
-        self.state = ProcessState::BlockedOnPid(pid);
+        self.transition(ProcessState::BlockedOnPid(pid));
     }
 
     /// `waitpid`で待っている対象pid。pid待ちでなければ`None`。
@@ -669,7 +676,7 @@ impl Process {
     /// pipeのread/writeで`id`のpipe待ちへ移す。table経由でのみ呼ばれ、
     /// callerがそのpipeの端を持つことはdispatch層が検証済みである。
     pub fn block_on_pipe(&mut self, id: usize) {
-        self.state = ProcessState::BlockedOnPipe(id);
+        self.transition(ProcessState::BlockedOnPipe(id));
     }
 
     /// pipe待ちの対象id。pipe待ちでなければ`None`。
@@ -682,7 +689,16 @@ impl Process {
 
     /// `sleep`で`deadline` tickまでの経過待ちへ移す。trap窓からのみ呼ばれる。
     pub fn block_until(&mut self, deadline: u64) {
-        self.state = ProcessState::BlockedUntil(deadline);
+        self.transition(ProcessState::BlockedUntil(deadline));
+    }
+
+    /// `Killed`でなければ`next`へ移す。`Killed`は終端であり、別のprocessの
+    /// `kill`が先に立てたmarkを、block・wakeの遷移が上書きして回収を
+    /// 逃れさせないようにする。
+    fn transition(&mut self, next: ProcessState) {
+        if !self.is_killed() {
+            self.state = next;
+        }
     }
 
     /// `kill`の終了要求を記録する。どのblocked状態からも遷移でき、
@@ -697,6 +713,18 @@ impl Process {
     /// 保証は`pick_next`が`is_runnable`だけを選ぶことに委ねる。
     pub const fn is_killed(&self) -> bool {
         matches!(self.state, ProcessState::Killed)
+    }
+
+    /// いずれかのhartがdispatch中なら`true`。
+    pub const fn is_on_cpu(&self) -> bool {
+        self.on_cpu
+    }
+
+    /// dispatchの直前に`true`、`ReturnToKernel`で戻った直後に`false`を書く。
+    /// 立っている間は`pick_next`が選ばず、`take`が取り出さず、killされても
+    /// run loopは回収を戻った後まで待つ。
+    pub fn set_on_cpu(&mut self, on_cpu: bool) {
+        self.on_cpu = on_cpu;
     }
 
     /// fd tableのsnapshot。`spawn`がchildの初期tableとして引き継ぐため
@@ -796,9 +824,9 @@ impl Process {
 
     /// blocked状態から`Runnable`へ戻し、再びdispatch可能にする。stdinへの
     /// byte到着、sleepのdeadline到達、`waitpid`対象の終了、pipeの状態変化で
-    /// table側から呼ばれる。
+    /// table側から呼ばれる。`Killed`のprocessは起こさない。
     pub fn wake(&mut self) {
-        self.state = ProcessState::Runnable;
+        self.transition(ProcessState::Runnable);
     }
 
     pub const fn is_runnable(&self) -> bool {
@@ -941,8 +969,13 @@ pub enum PipeWriteOutcome {
 /// 再利用されないため、PROC_EXIT frameや`waitpid`が参照する終了済み
 /// processのpidと新processのpidは衝突しない。`last_picked`は直前にdispatchした
 /// pidを保持し、removeによる詰め直しに左右されない再開点となる。
+/// 各processは`Box`で個別に確保するため、`take`が`Vec`の要素を詰め直しても、
+/// hartがdispatch中に持つprocessへのpointerは同じprocessを指し続ける。
 pub struct ProcessTable {
-    procs: Vec<Process>,
+    // `Box`はheap上の確保先を固定するためにある。`Vec<Process>`では`take`の
+    // 詰め直しで、別のhartが実行中のprocessの位置がずれる。
+    #[allow(clippy::vec_box)]
+    procs: Vec<Box<Process>>,
     next_pid: usize,
     last_picked: Option<usize>,
     /// 終了したprocessの`(pid, exit code)`。`waitpid`が1回だけ消費する
@@ -962,10 +995,10 @@ impl Default for ProcessTable {
 
 impl ProcessTable {
     /// `MAX_PROCS`分のcapacityを先に確保する。`insert`はlive数を
-    /// `MAX_PROCS`へ制限するため、以後のpushはreallocを起こさず、
-    /// `get_mut`が返す要素pointerがtableの生存期間中ずっと安定する。
-    /// これはtrap窓が`Process`へのraw pointerを保持し、その窓内で
-    /// `spawn`が`insert`し得る設計の不変条件である。
+    /// `MAX_PROCS`へ制限するため、以後のpushはreallocを起こさない。
+    /// `get_mut`が返すpointerの安定は各processの`Box`が担い、trap窓が
+    /// `Process`へのraw pointerを保持したまま`spawn`が`insert`しても、
+    /// 別のhartが`take`しても、そのpointerは動かない。
     pub fn new() -> Self {
         Self {
             procs: Vec::with_capacity(MAX_PROCS),
@@ -1002,12 +1035,15 @@ impl ProcessTable {
         let pid = self.next_pid;
         self.next_pid = next;
         process.pid = pid;
-        self.procs.push(process);
+        self.procs.push(Box::new(process));
         Ok(pid)
     }
 
     pub fn get(&self, pid: usize) -> Option<&Process> {
-        self.procs.iter().find(|process| process.pid == pid)
+        self.procs
+            .iter()
+            .find(|process| process.pid == pid)
+            .map(|process| &**process)
     }
 
     /// `index`番目のprocessの`(pid, state, name)`。tableはpidの小さい順に
@@ -1019,33 +1055,52 @@ impl ProcessTable {
     }
 
     pub fn get_mut(&mut self, pid: usize) -> Option<&mut Process> {
-        self.procs.iter_mut().find(|process| process.pid == pid)
+        self.procs
+            .iter_mut()
+            .find(|process| process.pid == pid)
+            .map(|process| &mut **process)
     }
 
     /// tableからprocessを取り出す。呼び出し側が`reclaim`で所有frameを
     /// 回収する。`swap_remove`ではなく`remove`を使い、残るprocessの
     /// 並び (round-robin順) を変えない。
+    ///
+    /// # Panics
+    /// hartが実行中（`is_on_cpu`）のprocessを渡すと止まる。そのhartは
+    /// まだkernel stackとcontextを使っており、回収すれば解放済みの
+    /// 領域へ戻ることになるため、呼び出し側の不変条件違反として扱う。
     pub fn take(&mut self, pid: usize) -> Option<Process> {
         let index = self.procs.iter().position(|process| process.pid == pid)?;
-        Some(self.procs.remove(index))
+        Some(self.remove_at(index))
     }
 
     /// 先頭のprocessを取り出す。table全回収のdrain経路で使う。
+    /// 実行中のprocessについては`take`と同じく止まる。
     pub fn take_oldest(&mut self) -> Option<Process> {
         if self.procs.is_empty() {
             return None;
         }
-        Some(self.procs.remove(0))
+        Some(self.remove_at(0))
+    }
+
+    fn remove_at(&mut self, index: usize) -> Process {
+        assert!(
+            !self.procs[index].on_cpu,
+            "process pid={} is still running on a hart",
+            self.procs[index].pid
+        );
+        *self.procs.remove(index)
     }
 
     /// live processをmanifest順に走査する。spawn一覧の表示に使う。
     pub fn iter(&self) -> impl Iterator<Item = &Process> {
-        self.procs.iter()
+        self.procs.iter().map(|process| &**process)
     }
 
-    /// 前回dispatchしたpidの次から時計回りに走査し、最初のrunnable
-    /// processのpidを返す。processが空か、すべてblockedなら`None`を返す。
-    /// `last_picked`が既にtableを出ていれば先頭から走査する。
+    /// 前回dispatchしたpidの次から時計回りに走査し、runnableで、どのhartも
+    /// 実行していない最初のprocessのpidを返す。processが空か、すべてblocked
+    /// か実行中なら`None`を返す。`last_picked`が既にtableを出ていれば
+    /// 先頭から走査する。
     pub fn pick_next(&mut self) -> Option<usize> {
         let start = self
             .last_picked
@@ -1054,7 +1109,7 @@ impl ProcessTable {
             .unwrap_or(0);
         for offset in 0..self.procs.len() {
             let index = (start + offset) % self.procs.len();
-            if self.procs[index].is_runnable() {
+            if self.procs[index].is_runnable() && !self.procs[index].on_cpu {
                 self.last_picked = Some(self.procs[index].pid);
                 return Some(self.procs[index].pid);
             }
@@ -1247,7 +1302,7 @@ impl ProcessTable {
                 .procs
                 .iter()
                 .find(|process| process.pid == cursor)
-                .and_then(Process::waiting_on)
+                .and_then(|process| process.waiting_on())
             else {
                 break;
             };
@@ -1282,13 +1337,15 @@ impl ProcessTable {
         Ok(())
     }
 
-    /// `Killed`状態のprocessのpidを順に返す。run loopが回収対象を
-    /// 集めるための読み取りで、`take`はしない。
+    /// `Killed`状態で、どのhartも実行していないprocessのpidを順に返す。
+    /// run loopが回収対象を集めるための読み取りで、`take`はしない。
+    /// 実行中にkillされたprocessは、そのhartが`set_on_cpu(false)`で
+    /// 手放した後の走査で返る。
     pub fn killed_pids(&self) -> impl Iterator<Item = usize> + '_ {
         self.procs
             .iter()
-            .filter(|process| process.is_killed())
-            .map(Process::pid)
+            .filter(|process| process.is_killed() && !process.on_cpu)
+            .map(|process| process.pid)
     }
 
     /// `(dir_cluster, dir_index)`のdir entryを指すfdを全processから閉じる。

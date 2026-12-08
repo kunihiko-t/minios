@@ -251,6 +251,8 @@ pub(crate) fn run_boot_payload(
             continue;
         };
         let process = table.get_mut(pid).expect("picked pid is live");
+        // 戻るまで`pick_next`が選ばず、killされても回収を待たせる。
+        process.set_on_cpu(true);
         // Safety: このhartのhandlerだけがdispatch中に読む値であり、kernelへ
         // 戻るたびに消す。processはこのhartだけが実行するのでaliasしない。
         unsafe {
@@ -283,6 +285,7 @@ pub(crate) fn run_boot_payload(
             set_current_process(core::ptr::null_mut());
             crate::storage::virtio_blk::set_io_block_allowed(false);
         }
+        process.set_on_cpu(false);
         if last_pid != usize::MAX && last_pid != pid {
             switches += 1;
         }
