@@ -37,11 +37,11 @@ loaderはheader、program header表、`PT_LOAD`のbyteだけを1 pageずつ読�
 process名はargvを渡せば`argv[0]`、渡さなければpathのbasenameです。
 どちらも`Process`が所有する`String`として確保し、processのdropで解放します。
 
-ELFからprocessを組み立てるのは[`Process::spawn`](../../kernel/src/process.rs)です。
+ELFからprocessを組み立てるのは[`Process::spawn`](../../kernel/src/process/mod.rs)です。
 user imageの読み込み、kernel trap stackの確保、`argv`の書き込み、初期`UserContext`の構築を順に行い、途中で失敗すれば確保済みのframeをすべて返します。
 ELFとして受理できないfileは`SpawnError::Load`として`EINVAL`、frame不足などそれ以外の失敗は`ENOMEM`になります。
 
-組み立てたprocessは[`ProcessTable::insert`](../../kernel/src/process.rs)で登録され、ここで初めてpidが決まります。
+組み立てたprocessは[`ProcessTable::insert`](../../kernel/src/process/mod.rs)で登録され、ここで初めてpidが決まります。
 `insert`は`next_pid`を返してから1増やすだけで、終了したpidを再利用しません。
 live processが`MAX_PROCS`（8）に達していると`insert`はprocessをそのまま返し、呼び出し側が`reclaim`でframeを回収してから`ENOMEM`を返します。
 
@@ -110,7 +110,7 @@ killerはkillの前に`procinfo`でprocess tableを読み、waiterが`waitpid`�
 
 ### exec
 
-[`Process::exec`](../../kernel/src/process.rs)は、新しいimageの読み込みと`argv`の書き込みをすべて終えてから旧imageと交換します。
+[`Process::exec`](../../kernel/src/process/mod.rs)は、新しいimageの読み込みと`argv`の書き込みをすべて終えてから旧imageと交換します。
 交換前に失敗すれば旧imageには触れず、呼び出し側はerrnoを受けて元のprogramのまま動き続けます。
 成功時はpid、kernel trap stack、fd tableを引き継ぎ、address space、`user_satp`、process名だけを新しくします。
 引き継いだtrap stackのguard pageは、新しいaddress spaceのidentity mappingからも外します。
@@ -355,7 +355,7 @@ imageの`BIN`にあるtoolは作ったときのものなので、toolを作り�
 
 ## 演習
 
-[`kernel/src/process.rs`](../../kernel/src/process.rs)のhost testへ、`MAX_PROCS`件のprocessを`insert`した後の`insert`が`Err`でprocessを返し、空きを作った後の`insert`が以前より大きいpidを採番するtestを追加してください。
+[`kernel/src/process/tests/table.rs`](../../kernel/src/process/tests/table.rs)のhost testへ、`MAX_PROCS`件のprocessを`insert`した後の`insert`が`Err`でprocessを返し、空きを作った後の`insert`が以前より大きいpidを採番するtestを追加してください。
 試験後は`cargo test -p minios-kernel process::tests --locked`を実行します。
 
 [`guest/src/bin/file_exec.rs`](../../guest/src/bin/file_exec.rs)を変え、`DOCS/NOTE.TXT`を`open`してから`DOCS/FDCHILD.ELF`へ`exec`させてください。
