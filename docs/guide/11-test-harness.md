@@ -251,7 +251,8 @@ shellは行ごとにchildを起動順に`waitpid`し、pipelineでconsoleへ書�
 
 シェルテストは**対話モード**です。
 通常のカーネルが最初の`minios> `を出すまで待ち、`help`、`info`、`uptime`、`memory`、`ls`、`ls DOCS`、`cat DOCS/NOTE.TXT`、`cat Long File Name.txt`、`rm Long File Name.txt`、`ls`、`cat Long File Name.txt`、`mkdir NEWDIR`、`ls`、`rmdir DOCS`、`rmdir NEWDIR`、`ls`、`mv HELLO.TXT WORLD.TXT`、`ls`、`mv WORLD.TXT HELLO.TXT`、`mv DOCS NOTESD`、`ls`、`cat NOTESD/NOTE.TXT`、`mv NOTESD DOCS`、`mv HELLO.TXT DOCS/MOVED.TXT`、`ls`、`cat DOCS/MOVED.TXT`、`mv DOCS/MOVED.TXT HELLO.TXT`、`not-a-command`、`shutdown`を標準入力へ送ります。
-検証部は、各コマンドのエコー、毎回の新しいプロンプト、安定した応答、`hart id: 0`、稼働時間とティックとメモリー統計の数値形式、最後の終了ステータス0を要求します。
+検証部は、各コマンドのエコー、毎回の新しいプロンプト、安定した応答、稼働時間とティックとメモリー統計の数値形式、最後の終了ステータス0を要求します。
+`info`の`hart id`は、OpenSBIのbannerが示したboot hartと一致することを要求します（1 hartでは常に`hart id: 0`）。
 `rm`後の`ls`が削除したfileを列挙しないこと、再`cat`が`virtio: file not found`を返すことも、逐行照合で確認します。
 `mkdir`後の`ls`が新しいdirectoryを列挙し、中身のある`DOCS`への`rmdir`が`virtio: directory not empty`を返し、`rmdir`後の`ls`がそのdirectoryを列挙しないことも同じく確認します。
 `mv`はfileとdirectoryの両方を改名し、file改名後の`ls`が新名を列挙し、dir改名後は新しいdir名のまま`cat`で中身へ到達できること、fileをdirectoryの中へ移して新pathで読みrootへ戻せることを確認します。

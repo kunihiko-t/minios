@@ -4168,6 +4168,7 @@ fn verify_shell_result(
     };
     let transcript = &lines[first_prompt..];
     let mut cursor = 0;
+    let hart_line = shell_hart_line(&normalized);
 
     expect_shell_line(transcript, &mut cursor, "minios> help")
         .and_then(|()| {
@@ -4206,7 +4207,7 @@ fn verify_shell_result(
         .and_then(|()| expect_shell_line(transcript, &mut cursor, "shutdown  Shut down MiniOS"))
         .and_then(|()| expect_shell_line(transcript, &mut cursor, "minios> info"))
         .and_then(|()| expect_shell_line(transcript, &mut cursor, "MiniOS 0.1.0 on RISC-V 64"))
-        .and_then(|()| expect_shell_line(transcript, &mut cursor, "hart id: 0"))
+        .and_then(|()| expect_shell_line(transcript, &mut cursor, hart_line))
         .and_then(|()| expect_shell_line(transcript, &mut cursor, "minios> uptime"))
         .and_then(|()| {
             expect_shell_dynamic_line(
@@ -4324,6 +4325,17 @@ fn shell_transcript_error(command: &str, expected: &'static str, output: &str) -
         command: command.to_owned(),
         expected,
         output: output.to_owned(),
+    }
+}
+
+/// shellの`info`が出すhart番号の行。kernelはOpenSBIがkernelへ入ったhartを
+/// 表示するので、bannerの`Boot HART ID`と同じ番号を期待する。xtaskが起動する
+/// QEMUは2 hartまでなので、hart 1から起動した回だけ1になり、bannerが無ければ
+/// 1 hartの起動として0を期待する。
+fn shell_hart_line(output: &str) -> &'static str {
+    match boot_hart(output) {
+        Some("1") => "hart id: 1",
+        _ => "hart id: 0",
     }
 }
 
@@ -4901,6 +4913,31 @@ mod tests {
                 output,
             })
         );
+    }
+
+    // 2 hartのQEMUではOpenSBIがhart 1からkernelを起動することがあり、
+    // kernelはそのhartを`info`で表示する。hart 0の固定は、その回だけ
+    // `check`の2 hart段階を落とした。
+    #[test]
+    fn shell_result_expects_the_hart_that_opensbi_booted() {
+        let banner = "Boot HART ID              : 1\nMiniOS booting...\nhart id: 1\n";
+        let booted_on_one = format!(
+            "{banner}{}",
+            complete_shell_output().replace("hart id: 0\n", "hart id: 1\n")
+        );
+        assert!(verify_shell_result(TEST_COMMAND, Some(0), &booted_on_one).is_ok());
+
+        let stale = format!("{banner}{}", complete_shell_output());
+        assert_eq!(
+            verify_shell_result(TEST_COMMAND, Some(0), &stale),
+            Err(QemuError::MissingShellOutput {
+                command: TEST_COMMAND.to_owned(),
+                expected: "hart id: 1",
+                output: stale.clone(),
+            })
+        );
+        let booted_on_zero = format!("Boot HART ID              : 0\n{}", complete_shell_output());
+        assert!(verify_shell_result(TEST_COMMAND, Some(0), &booted_on_zero).is_ok());
     }
 
     #[test]
