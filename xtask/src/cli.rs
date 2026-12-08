@@ -27,7 +27,7 @@ pub struct BundleOptions {
 /// `cargo xtask fuzz`の入力。`None`の項目はfuzz側の既定値を使う。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FuzzOptions {
-    /// 対象parser名。`fat32`、`elf`、`boot-payload`のいずれか。
+    /// 対象parser名。`fat32`、`elf`、`boot-payload`、`net`のいずれか。
     pub target: Option<String>,
     pub seed: Option<u64>,
     pub iters: Option<u64>,
@@ -119,8 +119,8 @@ pub fn help() -> &'static str {
   cargo xtask bundle --image <guest-bin> [--image <guest-bin>]... [--output <path>]\n\
   cargo xtask test [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi]\n\
   cargo xtask check\n\
-  cargo xtask fuzz --target <fat32|elf|boot-payload> [--seed <n>] [--iters <n>] [--max-bytes <n>] [--input-timeout <secs>] [--time-limit <secs>] [--alloc-cap <n>] [--corpus <dir>] [--output <dir>]\n\
-  cargo xtask fuzz --target <fat32|elf|boot-payload> --input <file>"
+  cargo xtask fuzz --target <fat32|elf|boot-payload|net> [--seed <n>] [--iters <n>] [--max-bytes <n>] [--input-timeout <secs>] [--time-limit <secs>] [--alloc-cap <n>] [--corpus <dir>] [--output <dir>]\n\
+  cargo xtask fuzz --target <fat32|elf|boot-payload|net> --input <file>"
 }
 
 pub fn parse(args: &[String]) -> Result<Command, CliError> {
@@ -388,7 +388,7 @@ fn parse_fuzz_options(options: &[String]) -> Result<FuzzOptions, CliError> {
     }
     if parsed.target.is_none() {
         return Err(CliError::InvalidFuzzOptions(
-            "fuzz requires --target <fat32|elf|boot-payload>".to_owned(),
+            "fuzz requires --target <fat32|elf|boot-payload|net>".to_owned(),
         ));
     }
     Ok(parsed)

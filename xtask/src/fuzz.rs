@@ -1,4 +1,4 @@
-//! FAT32・ELF・boot payload parserの決定性fuzz harness。
+//! FAT32・ELF・boot payload parserとnetwork stackの決定性fuzz harness。
 //!
 //! 標準libraryのみで動作し、seedとcorpusが同じなら同じ入力列を生成する。
 //! 検出対象はpanic、hang、過大allocationの三つである。parserが返す通常の
@@ -6,6 +6,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::any::Any;
+use std::cell::Cell;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,10 @@ use std::time::{Duration, Instant};
 
 use minios_kernel::boot_payload::BootPayload;
 use minios_kernel::elf::{ElfImage, LoadPlan};
+use minios_kernel::net::arp::{ETH_TYPE_ARP, ETH_TYPE_IPV4};
+use minios_kernel::net::ipv4::{PROTO_ICMP, PROTO_UDP, checksum};
+use minios_kernel::net::stack::{Link, MAX_DATAGRAM_LEN, Stack};
+use minios_kernel::net::virtio_net::{ETH_FRAME_MAX, NetError};
 use minios_kernel::storage::SectorReader;
 use minios_kernel::storage::fat32::Fat32;
 
@@ -27,6 +32,8 @@ pub enum FuzzTarget {
     Elf,
     /// `BootPayload::parse`＋image走査。
     BootPayload,
+    /// `Stack::poll`による受信frameのdemux＋socket queueの取り出し。
+    Net,
 }
 
 impl FuzzTarget {
@@ -36,6 +43,7 @@ impl FuzzTarget {
             "fat32" => Some(Self::Fat32),
             "elf" => Some(Self::Elf),
             "boot-payload" => Some(Self::BootPayload),
+            "net" => Some(Self::Net),
             _ => None,
         }
     }
@@ -46,6 +54,7 @@ impl FuzzTarget {
             Self::Fat32 => "fat32",
             Self::Elf => "elf",
             Self::BootPayload => "boot-payload",
+            Self::Net => "net",
         }
     }
 }
@@ -342,6 +351,7 @@ pub fn run_input(
             FuzzTarget::Fat32 => execute_fat32(&owned),
             FuzzTarget::Elf => execute_elf(&owned),
             FuzzTarget::BootPayload => execute_boot_payload(&owned),
+            FuzzTarget::Net => execute_net(&owned),
         },
         timeout,
     );
@@ -411,6 +421,199 @@ fn execute_boot_payload(bytes: &[u8]) {
     }
 }
 
+/// net harnessのstackが名乗るMACとIPv4 address。QEMU `virt`の
+/// `-netdev user`でguestが受け取る既定値と同じにする。
+const NET_OUR_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+const NET_OUR_IP: [u8; 4] = [10, 0, 2, 15];
+/// seed frameの送信元。slirpのgatewayに当たる。
+const NET_PEER_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
+const NET_PEER_IP: [u8; 4] = [10, 0, 2, 2];
+/// harnessが開く二つのsocketのlocal port。stackはephemeral範囲の先頭から
+/// socket indexの順に割り当てる。
+const NET_SOCKET_PORTS: [u16; 2] = [49152, 49153];
+/// 実deviceのrx ringへpostするbuffer数。1回のdrainで返すframeはこれまで。
+const NET_RX_BATCH: usize = 8;
+
+/// fuzz入力を受信frameの列として返すlink。入力は「little-endianの2 byte長
+/// ＋frame」の繰り返しで、宣言長が残りを超えるframeは残り全部を、2 byteに
+/// 満たない末尾はそのbyte列を1 frameとして扱う。送信frameは数えるだけで
+/// 捨てるが、ethernet frameの長さを外れる送信はstackの不変条件違反として
+/// panicさせ、findingにする。
+struct FrameFeed<'a> {
+    rest: &'a [u8],
+    transmitted: &'a Cell<usize>,
+}
+
+impl<'a> FrameFeed<'a> {
+    fn next_frame(&mut self) -> Option<&'a [u8]> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let frame = match self.rest {
+            [low, high, body @ ..] => {
+                let len = usize::from(u16::from_le_bytes([*low, *high])).min(body.len());
+                let (frame, rest) = body.split_at(len);
+                self.rest = rest;
+                frame
+            }
+            tail => {
+                self.rest = &[];
+                tail
+            }
+        };
+        Some(frame)
+    }
+}
+
+impl Link for FrameFeed<'_> {
+    fn mac(&self) -> [u8; 6] {
+        NET_OUR_MAC
+    }
+
+    fn transmit(&mut self, frame: &[u8]) -> Result<(), NetError> {
+        assert!(
+            (14..=ETH_FRAME_MAX).contains(&frame.len()),
+            "stack transmitted a {}-byte frame",
+            frame.len()
+        );
+        self.transmitted.set(self.transmitted.get() + 1);
+        Ok(())
+    }
+
+    fn drain_rx(&mut self, sink: &mut impl FnMut(&[u8])) -> Result<usize, NetError> {
+        let mut drained = 0;
+        while drained < NET_RX_BATCH {
+            let Some(frame) = self.next_frame() else {
+                break;
+            };
+            sink(frame);
+            drained += 1;
+        }
+        Ok(drained)
+    }
+}
+
+/// socketを二つ開いたstackへ入力のframe列を全てpollさせる。戻り値は
+/// stackと、その間に送信されたframe数。
+fn feed_net<'a>(
+    bytes: &'a [u8],
+    transmitted: &'a Cell<usize>,
+) -> (Stack<FrameFeed<'a>>, [Option<usize>; 2]) {
+    let mut stack = Stack::new(
+        FrameFeed {
+            rest: bytes,
+            transmitted,
+        },
+        NET_OUR_IP,
+    );
+    // UDPのdemuxが宛先portを照合する経路を踏むよう、socketを開いておく。
+    let sockets = [stack.socket_open(1), stack.socket_open(2)];
+    // 1回のpollはfeedから最大`NET_RX_BATCH`個を取る。入力は有限なので
+    // drainが0を返した時点で必ず止まる。
+    while stack.poll().is_ok_and(|drained| drained > 0) {}
+    (stack, sockets)
+}
+
+/// frame列をpollした後、積まれたdatagramを短いbufferと十分なbufferの両方で
+/// 取り出す。短いbufferは切り詰めの経路を踏む。
+fn execute_net(bytes: &[u8]) {
+    let transmitted = Cell::new(0);
+    let (mut stack, sockets) = feed_net(bytes, &transmitted);
+    let mut short = [0u8; 3];
+    let mut full = [0u8; MAX_DATAGRAM_LEN];
+    for (owner, index) in [1, 2].into_iter().zip(sockets) {
+        let Some(index) = index else {
+            continue;
+        };
+        let _ = stack.socket_recv_from(owner, index, &mut short);
+        while let Ok(Some(_)) = stack.socket_recv_from(owner, index, &mut full) {}
+    }
+}
+
+/// `frames`をnet harnessの入力形式（2 byte長＋frame）へ並べる。
+fn frame_sequence(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for frame in frames {
+        let len = u16::try_from(frame.len()).expect("seed frames fit in u16");
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(frame);
+    }
+    bytes
+}
+
+fn ethernet_frame(dst: [u8; 6], ethertype: u16, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(14 + payload.len());
+    frame.extend_from_slice(&dst);
+    frame.extend_from_slice(&NET_PEER_MAC);
+    frame.extend_from_slice(&ethertype.to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// gatewayからのARP。`op`は1がrequest、2がreply。
+fn arp_frame(op: u16, dst: [u8; 6], target_mac: [u8; 6]) -> Vec<u8> {
+    let mut arp = Vec::with_capacity(28);
+    arp.extend_from_slice(&1u16.to_be_bytes()); // ethernet
+    arp.extend_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+    arp.extend_from_slice(&[6, 4]);
+    arp.extend_from_slice(&op.to_be_bytes());
+    arp.extend_from_slice(&NET_PEER_MAC);
+    arp.extend_from_slice(&NET_PEER_IP);
+    arp.extend_from_slice(&target_mac);
+    arp.extend_from_slice(&NET_OUR_IP);
+    ethernet_frame(dst, ETH_TYPE_ARP, &arp)
+}
+
+/// gatewayから自分宛のIPv4 packet。header checksumは正しく埋める。
+fn ipv4_frame(protocol: u8, payload: &[u8]) -> Vec<u8> {
+    let total = u16::try_from(20 + payload.len()).expect("seed packets fit in u16");
+    let mut packet = vec![0x45, 0];
+    packet.extend_from_slice(&total.to_be_bytes());
+    packet.extend_from_slice(&[0, 0, 0, 0, 64, protocol, 0, 0]);
+    packet.extend_from_slice(&NET_PEER_IP);
+    packet.extend_from_slice(&NET_OUR_IP);
+    let sum = checksum(&packet);
+    packet[10..12].copy_from_slice(&sum.to_be_bytes());
+    packet.extend_from_slice(payload);
+    ethernet_frame(NET_OUR_MAC, ETH_TYPE_IPV4, &packet)
+}
+
+/// checksumの正しいICMP echo。`kind`は8がrequest、0がreply。
+fn icmp_echo(kind: u8, seq: u16, data: &[u8]) -> Vec<u8> {
+    let mut message = vec![kind, 0, 0, 0, 0x12, 0x34];
+    message.extend_from_slice(&seq.to_be_bytes());
+    message.extend_from_slice(data);
+    let sum = checksum(&message);
+    message[2..4].copy_from_slice(&sum.to_be_bytes());
+    message
+}
+
+/// checksumを省略（0）したUDP datagram。
+fn udp_datagram(dst_port: u16, data: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(8 + data.len()).expect("seed datagrams fit in u16");
+    let mut datagram = Vec::with_capacity(usize::from(len));
+    datagram.extend_from_slice(&7777u16.to_be_bytes());
+    datagram.extend_from_slice(&dst_port.to_be_bytes());
+    datagram.extend_from_slice(&len.to_be_bytes());
+    datagram.extend_from_slice(&[0, 0]);
+    datagram.extend_from_slice(data);
+    datagram
+}
+
+/// ARP request/reply、ICMP echo request/reply、二つのsocketへのUDPを順に
+/// 並べたseed。どのframeもstackが受理する形で、変異はそれぞれの分岐の
+/// 内側から始まる。
+fn net_seed() -> Vec<u8> {
+    frame_sequence(&[
+        arp_frame(1, [0xff; 6], [0; 6]),
+        arp_frame(2, NET_OUR_MAC, NET_OUR_MAC),
+        ipv4_frame(PROTO_ICMP, &icmp_echo(8, 1, b"ping")),
+        ipv4_frame(PROTO_ICMP, &icmp_echo(0, 2, b"pong")),
+        ipv4_frame(PROTO_UDP, &udp_datagram(NET_SOCKET_PORTS[0], b"first")),
+        ipv4_frame(PROTO_UDP, &udp_datagram(NET_SOCKET_PORTS[1], b"second")),
+    ])
+}
+
 /// 対象の最小seed。corpus fileがなくてもharnessは動作する。
 pub fn builtin_seeds(target: FuzzTarget) -> Vec<Vec<u8>> {
     match target {
@@ -426,6 +629,7 @@ pub fn builtin_seeds(target: FuzzTarget) -> Vec<Vec<u8>> {
             .bytes()
             .to_vec(),
         ],
+        FuzzTarget::Net => vec![net_seed()],
     }
 }
 
@@ -770,6 +974,70 @@ mod tests {
         assert_eq!(FuzzTarget::Fat32.name(), "fat32");
         assert_eq!(FuzzTarget::Elf.name(), "elf");
         assert_eq!(FuzzTarget::BootPayload.name(), "boot-payload");
+        assert_eq!(FuzzTarget::parse("net"), Some(FuzzTarget::Net));
+        assert_eq!(FuzzTarget::Net.name(), "net");
+    }
+
+    #[test]
+    fn net_seed_reaches_arp_icmp_and_udp_paths() {
+        let seed = net_seed();
+        let transmitted = Cell::new(0);
+        let (mut stack, sockets) = feed_net(&seed, &transmitted);
+
+        // ARP requestとICMP echo requestにだけ応答する。replyは応答しない。
+        assert_eq!(transmitted.get(), 2);
+        // ARP replyはcacheへ入り、解決は送信もpollもせずに返る。
+        assert_eq!(stack.resolve(NET_PEER_IP), Ok(NET_PEER_MAC));
+        assert_eq!(transmitted.get(), 2);
+        let mut buf = [0u8; MAX_DATAGRAM_LEN];
+        for ((owner, index), (port, data)) in [1, 2]
+            .into_iter()
+            .zip(sockets)
+            .zip(NET_SOCKET_PORTS.into_iter().zip([&b"first"[..], b"second"]))
+        {
+            let index = index.expect("the stack has room for two sockets");
+            assert_eq!(stack.socket_local_port(owner, index), Some(port));
+            assert_eq!(
+                stack.socket_recv_from(owner, index, &mut buf),
+                Ok(Some((NET_PEER_IP, 7777, data.len())))
+            );
+            assert_eq!(&buf[..data.len()], data);
+        }
+    }
+
+    #[test]
+    fn net_feed_splits_frames_and_keeps_a_truncated_tail() {
+        let transmitted = Cell::new(0);
+        let mut feed = FrameFeed {
+            rest: &[2, 0, 0xaa, 0xbb, 5, 0, 0xcc, 0xdd, 0xee],
+            transmitted: &transmitted,
+        };
+        assert_eq!(feed.next_frame(), Some(&[0xaa, 0xbb][..]));
+        // 宣言長5に対して残りは3 byteしかない。
+        assert_eq!(feed.next_frame(), Some(&[0xcc, 0xdd, 0xee][..]));
+        assert_eq!(feed.next_frame(), None);
+
+        let mut feed = FrameFeed {
+            rest: &[7],
+            transmitted: &transmitted,
+        };
+        assert_eq!(feed.next_frame(), Some(&[7][..]));
+        assert_eq!(feed.next_frame(), None);
+    }
+
+    #[test]
+    fn net_harness_passes_its_seed_and_empty_input() {
+        for input in [net_seed(), Vec::new()] {
+            assert!(matches!(
+                run_input(
+                    FuzzTarget::Net,
+                    &input,
+                    Duration::from_secs(5),
+                    DEFAULT_ALLOC_CAP
+                ),
+                InputOutcome::Pass { .. }
+            ));
+        }
     }
 
     #[test]
