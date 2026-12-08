@@ -67,6 +67,9 @@ pub(crate) fn unlock() {
 /// `sip`/`sie`のsupervisor software割り込みのbit（SSIP/SSIE）。
 pub(crate) const SOFTWARE_INTERRUPT: usize = 1 << 1;
 
+/// `sip`のsupervisor timer割り込みのbit（STIP）。
+const TIMER_INTERRUPT: usize = 1 << 5;
+
 // もう一方のhartを`1 - slot`で引くため、hartは二つに限る。
 const _: () = assert!(super::hart::MAX_HARTS == 2);
 
@@ -75,7 +78,7 @@ const _: () = assert!(super::hart::MAX_HARTS == 2);
 static IDLE: [AtomicBool; super::hart::MAX_HARTS] =
     [const { AtomicBool::new(false) }; super::hart::MAX_HARTS];
 
-/// idleのhartがIPIで起きた回数。`smp-wake`検査が観測する。
+/// idleのhartが、次のtickより先にIPIで起きた回数。`smp-wake`検査が観測する。
 static IPI_WAKES: AtomicUsize = AtomicUsize::new(0);
 
 /// BKLを持ったまま呼ぶ。このhartがidleの`wfi`で眠ることを、他のhartへ示す。
@@ -84,11 +87,18 @@ pub(crate) fn enter_idle() {
 }
 
 /// idleの`wfi`から覚め、BKLを取り直してから呼ぶ。印を下ろし、届いていた
-/// IPIのpendingを下ろす。IPIで起きた回数も数える。
+/// IPIのpendingを下ろす。
+///
+/// IPIが届いていて、tickがまだpendingでなければ、`wfi`を起こしたのはIPIで
+/// ある。その回数を数える。IPIとtickが両方pendingなら、どちらで起きたかを
+/// 見分けられないため数えない。
 pub(crate) fn leave_idle() {
     IDLE[super::hart::current().slot()].store(false, Ordering::Relaxed);
-    if arch::riscv64::csr::read_sip() & SOFTWARE_INTERRUPT != 0 {
-        IPI_WAKES.fetch_add(1, Ordering::Relaxed);
+    let pending = arch::riscv64::csr::read_sip();
+    if pending & SOFTWARE_INTERRUPT != 0 {
+        if pending & TIMER_INTERRUPT == 0 {
+            IPI_WAKES.fetch_add(1, Ordering::Relaxed);
+        }
         clear_ipi();
     }
 }
@@ -116,7 +126,7 @@ pub(crate) fn wake_idle_hart(has_work: impl FnOnce() -> bool) {
     let _ = arch::riscv64::sbi::send_ipi(1 << other.hart_id(), 0);
 }
 
-/// idleのhartがIPIで起きた回数。
+/// idleのhartが、次のtickより先にIPIで起きた回数。
 #[cfg(feature = "qemu-test-smp-wake")]
 pub(crate) fn ipi_wakes() -> usize {
     IPI_WAKES.load(Ordering::Relaxed)
