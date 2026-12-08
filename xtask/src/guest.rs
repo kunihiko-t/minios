@@ -81,6 +81,8 @@ pub const GUEST_SCHED_R: &str = "minios-guest-sched-r";
 pub const GUEST_SMP_SPIN: &str = "minios-guest-smp-spin";
 /// multi-hartのIPI起床検証で、stdin待ちのvictimをkillするbin名。
 pub const GUEST_SMP_WAKE: &str = "minios-guest-smp-wake";
+/// multi-hartのkernel stack溢れ診断の検証で、`yield`を繰り返すpartnerのbin名。
+pub const GUEST_SMP_YIELD: &str = "minios-guest-smp-yield";
 
 /// guestのUDP echo検査binary。`sendto`/`recvfrom`を実device経由で試す。
 pub const GUEST_NET_UDP: &str = "minios-guest-net-udp";

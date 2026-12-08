@@ -6,6 +6,7 @@ SBI HSMの`hart_start`でsecondary hartを起こし、boot hartと同じdispatch
 hartごとに異なる実行状態を`tp`が指す`HartLocal`へ分け、二つのhartがuser processを同時に実行しても値を上書きし合わない仕組みを追います。
 kernelの共有状態をbig kernel lock（BKL）一つで直列化し、trap handlerが`Resume`と`ReturnToKernel`でlockを手放す位置を変える理由を確認します。
 実行中のprocessを`on_cpu`で守る規約と、選べるprocessのないhartを`wfi`で眠らせて別のhartがIPIで起こす仕組みを、`smp-sched`と`smp-wake`のQEMU testで確かめます。
+syscall中にkernel stackが溢れたとき、どちらのhartでも溢れたstackとして診断できることを、`smp-stack`のQEMU testで確かめます。
 
 ## 背景
 
@@ -71,6 +72,13 @@ RISC-VのABIは`tp`をcompilerに割り当てさせないため、hartの入口�
 ただし、U-mode実行中の`tp`はguestの値です。
 [`__run_user`](../../kernel/src/arch/riscv64/user.S)はkernelの`tp`をkernel trap stack上端の固定headerへ保存し、`__user_trap_entry`はhandlerを呼ぶ前にheaderから`tp`を読み戻します。
 handlerが`Resume`を返せばcontextからguestの`tp`を戻し、`ReturnToKernel`を返せば`__user_run_leave`がheaderからkernelの`tp`を戻します。
+
+kernel stackの溢れの診断も、hartごとの値を使います。
+handlerの実行中にS-mode trapが起きると、`__user_trap_entry`はそれを専用stackへ移して`rust_kernel_trap_in_user_window`へ渡し、`stval`がguard page内ならkernel stackの溢れとして報告します（第15章）。
+guard pageの位置は、[`run_user`](../../kernel/src/user_trap.rs)が`__run_user`へ入る前に`HartLocal`へ記録したkernel stack topから求めます。
+この値を全hartで一つの変数に置くと、一方のhartのsyscall中にもう一方のhartが別のprocessで`__run_user`へ入ったとき、値はそのprocessのstackを指します。
+溢れたhartの診断はguard pageを見つけられず、`MiniOS kernel trap`という別の失敗として報告されます。
+専用stackも全hartで一つなので、owner wordを`amoswap`で0から1へ最初に替えたhartだけが使います。後から来たhartは、最初のhartがmachineを止めるまで`wfi`で待ちます。
 
 時間には、hartごとの部分と共有の部分があります。
 timerの期限はhartごとにあり、SBIの`set_timer`は呼んだhartのtimerだけを予約するため、各hartは自分のtick割り込みで自分の次のtickを予約します。
@@ -213,6 +221,32 @@ IPIを送らない実装でも、眠っていたhartは次のtickで起き、kil
 終了の順序だけではIPIの有無を区別できないため、起床の経路はmarkerで確かめます。
 `ipi_wakes`は通常3ですが、最初のIPIによる起床は1 ms前後かかってtickと重なりやすく、2になる回もあります。
 
+`smp-stack` testは、第19章の`sched_b`（pid 0）と、[`guest/src/bin/smp_yield.rs`](../../guest/src/bin/smp_yield.rs)の`yield`を繰り返すpartner（pid 1）を実行します。
+test用のkernelは、`sched_b`の`exit`のsyscallでBKLを取る前に、もう一方のhartがpartnerを2回dispatchするまで待ちます。
+2回目のdispatchが数えられた時点で、もう一方のhartはpartnerのstackで`__run_user`を少なくとも一回通っています。
+その後、`exit`の処理はkernel stackを再帰で使い切り、guard pageでpage faultを起こします。
+
+```console
+$ cargo xtask test smp-stack
+...
+MiniOS sched: spawned pid=0 name=trigger
+MiniOS sched: spawned pid=1 name=partner
+b1
+b2
+b3
+
+MiniOS kernel stack overflow: sepc=0x00000000802281ea stval=0x0000000080308ef8 sp=0x0000000080308ee0 stack_top=0x0000000080319000
+[MINIOS_TEST] smp-stack: overflow detected
+phase 1/1 passed (elapsed: ...)
+summary: PASSED all 1 phases (elapsed: ...)
+```
+
+`stack_top`は溢れたprocessのkernel stackの上端で、`stval`はその下のguard pageにあります。
+kernelはmarkerを出す前に、もう一方のhartが記録したstack topが0でなく、溢れたhartのものと異なることを確かめます。
+同じなら、全hartで一つの値を使う実装でも同じ診断になり、testの前提を満たさないため失敗にします。
+harnessは、溢れの診断とmarkerに加えて、`b1`から`b3`が届くことと、`MiniOS kernel trap`も`ProcExit`も届かないことを確かめます。
+stack topを全hartで一つの変数に置く実装では、同じ溢れが`MiniOS kernel trap: scause=0x000000000000000f ...`と報告され、testは失敗します。
+
 ## よくある失敗
 
 - BKLを持ったまま`wfi`で眠る：もう一方のhartのtrap handlerがlockを取れないため、そのhartで実行中のprocessはsyscallからも割り込みからも戻れず、payloadが止まります。
@@ -221,6 +255,7 @@ IPIを送らない実装でも、眠っていたhartは次のtickで起き、kil
 - 実行中のprocessを`kill`のtrap窓で回収する：対象のhartがまだ使っているkernel trap stackとaddress spaceを解放し、そのhartの次のtrapは解放済みのmemoryへcontextを保存します。
 - 両方のhartで`TICKS`を進める：`clock`が実時間の2倍の速さで進み、`sleep`が指定の半分ほどの時間で戻ります。
 - `sie.SSIE`を立て忘れる：眠っているhartはM-modeの割り込みで起きるため、QEMUでは`smp-wake`が通ります。しかし`wfi`へ入る前にIPIが届いた回は、SSIEのない`wfi`が残った`sip.SSIP`で戻らず、次のtickまで眠ります。SBIの仕様が約束するのはsupervisor software割り込みであり、M-modeを経由しない実装では、IPIで起きる保証そのものがなくなります。
+- 溢れの診断が使うkernel stack topを全hartで一つの変数に置く：一方のhartのsyscall中にもう一方のhartが`__run_user`へ入ると値が上書きされ、kernel stackの溢れが`MiniOS kernel trap`という別の失敗に見えます。1 hartの`kernel-stack`は通るため、`smp-stack`で見つけます。
 - secondary hartで`sscratch`を0にし忘れる：HSMは`sscratch`の値を決めないため、S-modeで例外が起きると、入口はそれをU-modeからのtrapと取り違え、不定な値をstackとして使います。
 
 ## 演習

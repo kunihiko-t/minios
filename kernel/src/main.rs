@@ -964,7 +964,8 @@ fn fatal_payload_error(arguments: core::fmt::Arguments<'_>) -> ! {
         feature = "qemu-test-smp-timer",
         feature = "qemu-test-smp-ipi",
         feature = "qemu-test-smp-irq",
-        feature = "qemu-test-smp-heap"
+        feature = "qemu-test-smp-heap",
+        feature = "qemu-test-smp-stack"
     )
 ))]
 fn successful_qemu_test_shutdown() -> ! {

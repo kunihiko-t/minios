@@ -286,6 +286,7 @@ impl Phase {
             Self::Qemu(qemu::TestKind::SmpHeap) => "QEMU smp-heap test".to_owned(),
             Self::Qemu(qemu::TestKind::SmpSched) => "QEMU smp-sched test".to_owned(),
             Self::Qemu(qemu::TestKind::SmpWake) => "QEMU smp-wake test".to_owned(),
+            Self::Qemu(qemu::TestKind::SmpStack) => "QEMU smp-stack test".to_owned(),
             _ => unreachable!("Cargo phases returned above"),
         }
     }
@@ -351,6 +352,7 @@ fn test_phases() -> Vec<Phase> {
         Phase::Qemu(qemu::TestKind::SmpHeap),
         Phase::Qemu(qemu::TestKind::SmpSched),
         Phase::Qemu(qemu::TestKind::SmpWake),
+        Phase::Qemu(qemu::TestKind::SmpStack),
     ]
 }
 
@@ -451,6 +453,7 @@ fn check_phases() -> Vec<Phase> {
         Phase::Qemu(qemu::TestKind::SmpHeap),
         Phase::Qemu(qemu::TestKind::SmpSched),
         Phase::Qemu(qemu::TestKind::SmpWake),
+        Phase::Qemu(qemu::TestKind::SmpStack),
         Phase::QemuAllOnTwoHarts,
     ]
 }
@@ -664,6 +667,7 @@ fn phase_plan_for(command: &Command) -> Option<Vec<Phase>> {
         Command::Test(TestFilter::SmpHeap) => Some(vec![Phase::Qemu(qemu::TestKind::SmpHeap)]),
         Command::Test(TestFilter::SmpSched) => Some(vec![Phase::Qemu(qemu::TestKind::SmpSched)]),
         Command::Test(TestFilter::SmpWake) => Some(vec![Phase::Qemu(qemu::TestKind::SmpWake)]),
+        Command::Test(TestFilter::SmpStack) => Some(vec![Phase::Qemu(qemu::TestKind::SmpStack)]),
         Command::TestOnTwoHarts(filter) => {
             phase_plan_for(&Command::Test(*filter)).map(on_two_harts)
         }
@@ -822,6 +826,7 @@ mod tests {
                 Phase::Qemu(qemu::TestKind::SmpHeap),
                 Phase::Qemu(qemu::TestKind::SmpSched),
                 Phase::Qemu(qemu::TestKind::SmpWake),
+                Phase::Qemu(qemu::TestKind::SmpStack),
             ]
         );
     }
@@ -920,6 +925,7 @@ mod tests {
             Phase::Qemu(qemu::TestKind::SmpHeap),
             Phase::Qemu(qemu::TestKind::SmpSched),
             Phase::Qemu(qemu::TestKind::SmpWake),
+            Phase::Qemu(qemu::TestKind::SmpStack),
             Phase::QemuAllOnTwoHarts,
         ];
         assert_eq!(check_phases(), expected);
@@ -1009,7 +1015,7 @@ mod tests {
             &plan[host_tests_end + 7..host_tests_end + 7 + expected.len()],
             expected
         );
-        assert_eq!(plan.len(), 72);
+        assert_eq!(plan.len(), 73);
     }
 
     // `check`の2 hart段階は、`check`が1 hartで通す全QEMU testのうち`smp-*`

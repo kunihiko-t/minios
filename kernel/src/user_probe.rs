@@ -169,11 +169,11 @@ pub(crate) fn run_user_mode_probe_test(
     // `trap::init`が設定したものであり、user trapとは混同しない。
     unsafe { arch::riscv64::csr::write_stvec(__user_trap_entry as *const () as usize) };
 
-    // Safety: `context`はこのframeの実引数であり、`__run_user`が返るまで
+    // Safety: `context`はこのframeの実引数であり、`run_user`が返るまで
     // user address spaceの所有権はassembly側にある。両satpは直前に検証した
     // 有効なSv39 rootであり、trap stack topは4 KiB整列した専用staticの上端である。
     let exit = unsafe {
-        __run_user(
+        run_user(
             &raw mut context,
             arch::riscv64::csr::sv39_satp_bits(user_root),
             arch::riscv64::csr::sv39_satp_bits(kernel_root),
@@ -261,7 +261,7 @@ pub(crate) fn run_user_exit_test(
         // Safety: runが両address space、frame memory、連続した専用trap stackを
         // 所有する。assemblyはkernel satpとboot stackを復元してから戻る。
         assembly_exit = unsafe {
-            __run_user(
+            run_user(
                 &raw mut context,
                 launch.user_satp(),
                 launch.kernel_satp(),

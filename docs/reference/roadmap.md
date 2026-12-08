@@ -169,7 +169,7 @@ networkを扱うには、外部割り込みでdeviceの完了を受け取る基�
 - **IPI**（完了）：processの起床、spawn、killで生まれた仕事を、idleで眠る別hartへ通知します。syscallの後とdispatchで、どのhartも手を付けていない仕事が残り、もう一方のhartがidleなら、SBI IPIで起こして次のtick（10 ms）を待たせません。`smp-ipi`がboot hartからsecondary hartへのSBI IPI配送（supervisor software割り込みの受信と`sip.SSIP`クリア）を、`smp-wake`がkillされたprocessの回収のためにidleのhartがIPIで起きることを検証済みです。
 - **外部割り込みの配送先**（完了）：PLICのcontextをhartごとにFDTから引き、OpenSBIがどちらのhartでkernelを起動しても、そのhartのcontextで外部割り込みを受けます。`smp-irq`がsecondary hart自身のcontextでのPLIC割り込みの受信を検証済みです。device割り込みはboot hartのcontextへ集め、dispatch loopの先頭ではどちらのhartもBKLの下でclaimします。
 - **QEMUの`-smp 2`**（完了）：release gateのQEMU経路を`-smp 1`と`-smp 2`の両方で実行します。`cargo xtask check`の最後の段階が`smp-*`以外の全QEMU testを`-smp 2`でもう一度実行し、OpenSBIがhart 1からkernelを起動した回を含めて同じ検査を通します。個別の経路は`cargo xtask test --smp 2 <test>`で再現できます。payloadを走らせるtestでは、二つのhartがprocessを実行します。
-- **multi-hart scheduler**（完了）：二つのhartが同じdispatch loopを回し、実行中でないprocessを選んでU-modeを並行に実行します。実行中のprocessは`on_cpu`で他のhartから守り、別のhartからkillされたprocessは次のtrapでkernelへ戻してから回収します。`smp-sched`が、二つのhartが同時にU-modeでprocessを実行したことを観測します。
+- **multi-hart scheduler**（完了）：二つのhartが同じdispatch loopを回し、実行中でないprocessを選んでU-modeを並行に実行します。実行中のprocessは`on_cpu`で他のhartから守り、別のhartからkillされたprocessは次のtrapでkernelへ戻してから回収します。`smp-sched`が、二つのhartが同時にU-modeでprocessを実行したことを観測します。実行窓でkernel stackが溢れたときの診断は、hartごとに記録したstack topからguard pageを求めます。`smp-stack`が、もう一方のhartが別のstackで`__run_user`へ入った後の溢れを、溢れたhart自身のstackの溢れとして報告することを検証済みです。
 
 受け入れ条件は、全既存経路が`-smp 2`でも同じframe列を出すこと、`cargo xtask test smp-sched`が二つのhartで同時に進むprocessを観測すること、`cargo xtask test smp-wake`がIPIによるidleのhartの起床を観測することです。
 ただし複数processのframeが交差する順序は、2 hartでは同時実行のため変わり得ます。`sched`の2 hart検査は、各process内の順序と終了codeが同じであることを確かめます。

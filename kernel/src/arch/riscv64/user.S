@@ -19,7 +19,8 @@
  *
  * sscratchはU-mode実行中だけkernel stack topを持ち、S-mode実行中は0である。
  * trap入口はこの0でS-modeからのtrapを見分け、溢れたかもしれないkernel stackを
- * 使わずに専用stackで`rust_kernel_trap_in_user_window`へ渡す。
+ * 使わずに専用stackで`rust_kernel_trap_in_user_window`へ渡す。溢れたstackの
+ * topは、Rust側の`run_user`が入る前にhartごとの`HartLocal`へ記録している。
  */
 .section .text.user, "ax"
 .balign 4
@@ -48,9 +49,6 @@ __run_user:
     sd a2, 128(t0)
     sd zero, 136(t0)
     mv sp, t0
-    /* S-mode trapの診断がguard pageを特定できるよう、現在のstack topを残す。 */
-    la t1, __user_kernel_stack_top
-    sd a3, 0(t1)
     /* user address spaceからもこの命令列とstackを参照できるよう、
      * 交換前のtrap入口sscratchにkernel stack topを置いてからsatpを切り替える。 */
     csrw sscratch, a3
@@ -215,13 +213,19 @@ __user_trap_entry:
     j __user_run_leave
 3:
     /* S-mode trap。kernel stackのguard pageへ溢れた場合を含むため、元のspは
-     * 信用せず専用stackへ移る。handlerは診断を出して停止し、戻らない。 */
+     * 信用せず専用stackへ移る。専用stackは全hartで一つなので、owner wordを
+     * 0から1へ最初に替えたhartだけが使う。後から来たhartは、最初のhartが
+     * 診断を出して停止させるまで`wfi`で待つ。handlerは戻らない。
+     * `tp`は入口がこのhartの`HartLocal`へ戻した値のままである。 */
     csrr a0, sscratch
-    la t0, __user_kernel_stack_top
-    ld a1, 0(t0)
+    la t0, __kernel_trap_stack_owner
+    li t1, 1
+    amoswap.w.aq t1, t1, (t0)
+    bnez t1, 4f
     la sp, __kernel_trap_stack_top
     call rust_kernel_trap_in_user_window
 4:
+    wfi
     j 4b
 .size __user_trap_entry, . - __user_trap_entry
 
@@ -253,11 +257,11 @@ __user_run_leave:
     ret
 .size __user_run_leave, . - __user_run_leave
 
-/* 直近の`__run_user`へ渡したkernel stack topと、S-mode trap診断専用のstack。 */
+/* S-mode trap診断専用のstackと、それを使っているhartの有無（0は空き）。 */
 .section .bss.user_trap, "aw", @nobits
 .balign 16
-__user_kernel_stack_top:
-    .space 8
+__kernel_trap_stack_owner:
+    .space 4
 .balign 16
 __kernel_trap_stack:
     .space 8192
