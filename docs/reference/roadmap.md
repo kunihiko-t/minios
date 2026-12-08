@@ -13,7 +13,7 @@ managed RAM末尾の1 MiB固定領域を16バイト粒度のfirst-fit free-list�
 解放時はaddress昇順のlistで隣接ブロックを併合し、二重解放と領域外ポインターを実行時に拒否します。
 `cargo xtask test heap`は、`Vec`の成長、`Box`の割り当てと解放、初期領域を超える割り当てでの動的拡張、統計値の整合をQEMU上で確認します。
 ヒープはOOM時にframe poolの最上位pageを取り込んで下方へ成長し、ヒープとprocess frameが同一poolを分け合います。
-単一ハートかつ割り込み内で割り当てない規約を前提とし、成長したpageはヒープへ返しません。
+hart間の排他は`SpinLock`が担い、割り込み内で割り当てない規約を前提とします。成長分のpageは、下端がpage単位で空けばframe poolへ返します。
 
 Device Tree対応も完了しています。
 `kernel_main`はOpenSBIが`a1`へ渡すDTBをbare modeで解析し、RAM範囲、16550 UARTベース、`/cpus`の`timebase-frequency`を`fdt::MachineSpec`として発見します。
@@ -165,10 +165,10 @@ networkを扱うには、外部割り込みでdeviceの完了を受け取る基�
 この段階は、heapの「割り込み内で割り当てない」規約と、`ProcessTable`のlockなし設計の両方を置き換えるため、前の段階が落ち着いてから着手します。
 
 - **hartごとのboot**（一部完了）：SBI HSMで二つ目以降のhartを起動します。`smp-boot`が`-smp 2`でsecondary hartのS-mode到達を、`smp-timer`がsecondary側のper-hart trap handlerでのtimer割り込み受信を検証済みです。hartごとのtrap stackとscheduler stateはこれからです。
-- **spinlock**（一部完了）：`SpinLock` primitiveを導入し、UART出力をhart間で直列化済みです。heap、`ProcessTable`、fd table、pipe bufferへの適用はこれからです。
+- **spinlock**（一部完了）：`SpinLock` primitiveを導入し、UART出力をhart間で直列化済みです。kernel heapとframe poolも`SpinLock`で守り、`smp-heap`が二つのhartからの同時の割り当て・解放と、heapの成長・返却の競合を検証済みです。`ProcessTable`、fd table、pipe bufferへの適用はこれからです。
 - **IPI**（一部完了）：process終了やpipeの起床を別hartへ通知します。`smp-ipi`がboot hartからsecondary hartへのSBI IPI配送（supervisor software割り込みの受信と`sip.SSIP`クリア）を検証済みですが、scheduler経路への接続はこれからです。
 - **外部割り込みの配送先**（一部完了）：PLICのcontextをhartごとにFDTから引き、OpenSBIがどちらのhartでkernelを起動しても、そのhartのcontextで外部割り込みを受けます。`smp-irq`がsecondary hart自身のcontextでのPLIC割り込みの受信を検証済みです。device割り込みを全hartで受けるか一つのhartへ集めるかは、schedulerのper-hart化と合わせて決めます。
-- **QEMUの`-smp 2`**：release gateのQEMU経路を`-smp 1`と`-smp 2`の両方で実行します（現状は`smp-boot`・`smp-timer`・`smp-ipi`・`smp-irq`のみ`-smp 2`）。
+- **QEMUの`-smp 2`**：release gateのQEMU経路を`-smp 1`と`-smp 2`の両方で実行します（現状は`smp-boot`・`smp-timer`・`smp-ipi`・`smp-irq`・`smp-heap`のみ`-smp 2`）。
 
 受け入れ条件は、全既存経路が`-smp 2`でも同じframe列を出すことと、`cargo xtask test smp-sched`が二つのhartで同時に進むprocessを観測することです。
 

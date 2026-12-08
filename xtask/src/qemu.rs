@@ -41,6 +41,7 @@ const SMP_BOOT_MARKER: &str = "[MINIOS_TEST] smp-boot: ok";
 const SMP_TIMER_MARKER: &str = "[MINIOS_TEST] smp-timer: ok";
 const SMP_IPI_MARKER: &str = "[MINIOS_TEST] smp-ipi: ok";
 const SMP_IRQ_MARKER: &str = "[MINIOS_TEST] smp-irq: ok";
+const SMP_HEAP_MARKER: &str = "[MINIOS_TEST] smp-heap: ok";
 const PAYLOAD_READY_FRAME: &[u8] = b"MCF1\x01\0\0\0\x04\0\0\0\x01\0\x03\0";
 /// Ready frameと同じbyte列の`&str`。live出力のwindow照合で待つ。
 const PAYLOAD_READY_TEXT: &str = "MCF1\x01\0\0\0\x04\0\0\0\x01\0\x03\0";
@@ -206,6 +207,7 @@ pub enum TestKind {
     SmpTimer,
     SmpIpi,
     SmpIrq,
+    SmpHeap,
 }
 
 impl TestKind {
@@ -295,6 +297,7 @@ impl TestKind {
             Self::SmpTimer => "qemu-test-smp-timer",
             Self::SmpIpi => "qemu-test-smp-ipi",
             Self::SmpIrq => "qemu-test-smp-irq",
+            Self::SmpHeap => "qemu-test-smp-heap",
             Self::Shell => unreachable!("the shell test boots the normal kernel"),
         }
     }
@@ -388,6 +391,7 @@ impl TestKind {
             Self::SmpTimer => SMP_TIMER_MARKER,
             Self::SmpIpi => SMP_IPI_MARKER,
             Self::SmpIrq => SMP_IRQ_MARKER,
+            Self::SmpHeap => SMP_HEAP_MARKER,
         }
     }
 
@@ -1286,7 +1290,11 @@ pub fn run_test(kind: TestKind, deadline: Duration) -> Result<String, QemuError>
 
     if matches!(
         kind,
-        TestKind::SmpBoot | TestKind::SmpTimer | TestKind::SmpIpi | TestKind::SmpIrq
+        TestKind::SmpBoot
+            | TestKind::SmpTimer
+            | TestKind::SmpIpi
+            | TestKind::SmpIrq
+            | TestKind::SmpHeap
     ) {
         let kernel = cargo::build_kernel_for_test(kind.feature()).map_err(QemuError::Build)?;
         let (command, command_line) = qemu_command_with_harts(&kernel, 2);

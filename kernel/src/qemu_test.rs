@@ -10,7 +10,8 @@
     feature = "qemu-test-smp-boot",
     feature = "qemu-test-smp-timer",
     feature = "qemu-test-smp-ipi",
-    feature = "qemu-test-smp-irq"
+    feature = "qemu-test-smp-irq",
+    feature = "qemu-test-smp-heap"
 ))]
 use super::*;
 
@@ -906,7 +907,8 @@ fn fatal_memory_test() -> ! {
         feature = "qemu-test-smp-boot",
         feature = "qemu-test-smp-timer",
         feature = "qemu-test-smp-ipi",
-        feature = "qemu-test-smp-irq"
+        feature = "qemu-test-smp-irq",
+        feature = "qemu-test-smp-heap"
     )
 ))]
 pub(crate) mod smp {
@@ -1331,6 +1333,162 @@ pub(crate) mod smp_irq {
             "[MINIOS_TEST] smp-irq: boot hart={boot_hart} context={boot_context} secondary hart={secondary} context={context}"
         );
         crate::println!("[MINIOS_TEST] smp-irq: ok");
+        successful_qemu_test_shutdown()
+    }
+}
+
+#[cfg(all(target_arch = "riscv64", feature = "qemu-test-smp-heap"))]
+pub(crate) mod smp_heap {
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::smp;
+    use super::*;
+
+    /// 各hartがroundごとに同時に抱える割り当ての数と、roundの数。
+    const LIVE: usize = 48;
+    const ROUNDS: usize = 64;
+    /// この間隔のroundで初期領域より大きい割り当てを挟む。heapはframe pool
+    /// から成長し、解放後に成長分を返すので、その経路も他hartの割り当てと
+    /// 競合させる。
+    const GROWTH_EVERY: usize = 16;
+    /// secondaryの結果。完了前は`PENDING`、成功は`PASSED`、それ以外は
+    /// 壊れた割り当てを見つけたround。
+    const PENDING: usize = usize::MAX;
+    const PASSED: usize = usize::MAX - 1;
+
+    static READY: AtomicBool = AtomicBool::new(false);
+    static GO: AtomicBool = AtomicBool::new(false);
+    static RESULT: AtomicUsize = AtomicUsize::new(PENDING);
+
+    /// 割り当ての中身。hartごとに必ず違う値になるので、二つのhartの
+    /// 割り当てが重なると、片方の書き込みが他方の検査で見つかる。
+    fn pattern(hart: usize, round: usize, index: usize) -> u8 {
+        (hart.wrapping_mul(131) ^ round.wrapping_mul(17) ^ index.wrapping_mul(7)) as u8
+    }
+
+    /// 割り当ての大きさ。16 byteから1 KiB弱までを散らし、分割と併合を起こす。
+    fn size(hart: usize, round: usize, index: usize) -> usize {
+        16 + (round * 37 + index * 101 + hart * 53) % 1000
+    }
+
+    fn filled(hart: usize, round: usize, index: usize) -> Box<[u8]> {
+        alloc::vec![pattern(hart, round, index); size(hart, round, index)].into_boxed_slice()
+    }
+
+    fn intact(block: &[u8], hart: usize, round: usize, index: usize) -> bool {
+        let expected = pattern(hart, round, index);
+        block.len() == size(hart, round, index) && block.iter().all(|byte| *byte == expected)
+    }
+
+    /// 一つのhartの負荷。各roundで`LIVE`個の割り当てを抱えて中身を確かめ、
+    /// 奇数番を別の大きさで取り直して（古い方は解放される）もう一度確かめ、
+    /// 全て解放する。壊れた割り当てを見つけたroundを`Err`で返す。
+    fn workload(hart: usize) -> Result<(), usize> {
+        for round in 0..ROUNDS {
+            let mut live: Vec<Box<[u8]>> =
+                (0..LIVE).map(|index| filled(hart, round, index)).collect();
+            let large = (round % GROWTH_EVERY == 0)
+                .then(|| alloc::vec![pattern(hart, round, LIVE); KERNEL_HEAP_LEN + PAGE_SIZE]);
+            if !live
+                .iter()
+                .enumerate()
+                .all(|(index, block)| intact(block, hart, round, index))
+            {
+                return Err(round);
+            }
+            let renewed = round + ROUNDS;
+            for index in (1..LIVE).step_by(2) {
+                live[index] = filled(hart, renewed, index);
+            }
+            let intact_live = live.iter().enumerate().all(|(index, block)| {
+                let generation = if index % 2 == 1 { renewed } else { round };
+                intact(block, hart, generation, index)
+            });
+            let intact_large = large.as_ref().is_none_or(|large| {
+                let expected = pattern(hart, round, LIVE);
+                large.iter().all(|byte| *byte == expected)
+            });
+            if !intact_live || !intact_large {
+                return Err(round);
+            }
+        }
+        Ok(())
+    }
+
+    /// secondary hartはboot hartの合図を待ってから同じ負荷を走らせ、
+    /// 結果を`RESULT`へ残してparkする。bare mode（satp=0）で動くが、heapと
+    /// frame poolはboot hartの恒等mapと同じ物理addressにある。
+    extern "C" fn secondary_main(hart_id: usize) -> ! {
+        READY.store(true, Ordering::Release);
+        while !GO.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        let result = match workload(hart_id) {
+            Ok(()) => PASSED,
+            Err(round) => round,
+        };
+        RESULT.store(result, Ordering::Release);
+        loop {
+            // Safety: `sie`は0のままで、`wfi`は参照を持たない。
+            unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
+        }
+    }
+
+    /// `-smp 2`環境で、二つのhartが同時にkernel heapへ割り当てと解放を重ね、
+    /// どの割り当ても他と重ならずに中身を保つことを確かめる。最後にheapの
+    /// 割り当て量と大きさ、frame poolの占有が開始前へ戻ることも確かめる。
+    pub(crate) fn run(boot_hart: usize) {
+        let baseline = KERNEL_HEAP.stats();
+        let frames_before = GlobalFrames.stats();
+        let secondary = match smp::start(boot_hart, secondary_main) {
+            Ok(secondary) => secondary,
+            Err(error) => fatal_qemu_test(format_args!(
+                "smp-heap: hart_start boot={boot_hart}: {error:?}"
+            )),
+        };
+        let deadline = time::ticks() + 100;
+        while !READY.load(Ordering::Acquire) {
+            if time::ticks() >= deadline {
+                fatal_qemu_test(format_args!("smp-heap: hart {secondary} did not start"));
+            }
+        }
+        GO.store(true, Ordering::Release);
+        if let Err(round) = workload(boot_hart) {
+            fatal_qemu_test(format_args!(
+                "smp-heap: hart {boot_hart} found a corrupted block in round {round}"
+            ));
+        }
+        let deadline = time::ticks() + 500;
+        let result = loop {
+            match RESULT.load(Ordering::Acquire) {
+                PENDING if time::ticks() >= deadline => {
+                    fatal_qemu_test(format_args!("smp-heap: hart {secondary} did not finish"))
+                }
+                PENDING => core::hint::spin_loop(),
+                result => break result,
+            }
+        };
+        if result != PASSED {
+            fatal_qemu_test(format_args!(
+                "smp-heap: hart {secondary} found a corrupted block in round {result}"
+            ));
+        }
+        let stats = KERNEL_HEAP.stats();
+        let frames = GlobalFrames.stats();
+        if stats.allocated != baseline.allocated
+            || stats.total != baseline.total
+            || frames.allocated != frames_before.allocated
+        {
+            fatal_qemu_test(format_args!(
+                "smp-heap: heap did not return to its baseline: before={baseline:?} after={stats:?} frames={frames:?}"
+            ));
+        }
+        crate::println!(
+            "[MINIOS_TEST] smp-heap: boot hart={boot_hart} secondary hart={secondary} rounds={ROUNDS} live={LIVE}"
+        );
+        crate::println!("[MINIOS_TEST] smp-heap: ok");
         successful_qemu_test_shutdown()
     }
 }

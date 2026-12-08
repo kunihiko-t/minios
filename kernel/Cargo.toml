@@ -36,6 +36,9 @@ qemu-test-smp-ipi = []
 # `-smp 2`環境でsecondary hartが、FDTから引いた自分のS-mode contextで
 # PLIC割り込みを受けられることを確かめる。
 qemu-test-smp-irq = []
+# `-smp 2`環境で二つのhartが同時にkernel heapを使っても、割り当てが
+# 重ならず、frame poolからの成長と返却も壊れないことを確かめる。
+qemu-test-smp-heap = []
 qemu-test-fdt = []
 qemu-test-heap = []
 qemu-test-virtio = []

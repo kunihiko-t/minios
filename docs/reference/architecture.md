@@ -64,7 +64,7 @@ NEORV32向けRV32IMカーネルは、M-modeで起動してUARTシェルを実行
 - `memory/heap.rs`：managed RAM末尾の1 MiB初期領域を16バイト粒度で分割するfirst-fit free-listヒープを提供します。
   `dealloc`はaddress昇順の空きリストへ挿入して隣接ブロックを併合し、二重解放と領域外ポインターを拒否します。
   空きが尽きると`extend_down`がframe allocatorの最上位pageを取り込んで領域を下方へ伸ばすため、ヒープとprocess frameは同一poolを動的に分け合います。
-  `#[global_allocator]`経由で`alloc` crateへ供給され、単一ハートかつ割り込み内で割り当てない規約を前提とします。
+  `#[global_allocator]`経由で`alloc` crateへ供給されます。heapとframe poolのhart間の排他は`SpinLock`が担い、lockは割り込みを止めないため、割り込み内で割り当てない規約を前提とします。
 - `memory/mod.rs`：物理メモリーの定数、リンカーセクションを検査する`KernelSections`、フレーム管理の名前空間を提供します。
   汎用ヒープは扱いません。
 
@@ -245,5 +245,6 @@ queueとrequest bufferはframe poolが払い出した1 pageを`VirtioRegion`と�
 - `cargo xtask test smp-timer`：同じ`-smp 2`構成で、secondary hartが自分専用の`stvec` handlerでtimer割り込みを受けます。`stimecmp`はhartごとのCSRなのでSBI `set_timer`はsecondary側にだけ割り込みを立て、handlerは`sie.STIE`を降ろしてから`stvec`をpark loopへ差し替えて`sret`で復帰します。
 - `cargo xtask test smp-ipi`：同じ`-smp 2`構成で、secondaryが`SSIE`/`SIE`を立てて待機したことをatomic flagで公開してから、boot hartがSBI IPIの`send_ipi`（EID `0x735049`）で対象hartへsupervisor software割り込みを送ります。secondaryのhandlerは`sip.SSIP`をクリアし、`sie.SSIE`を降ろして`sret`で復帰します。これは将来process起床や終了通知を別hartへ送るIPI経路の検証です。現段階ではsecondary hartはscheduleに参加せず、per-hartのscheduler stateは今後の仕事です。
 - `cargo xtask test smp-irq`：同じ`-smp 2`構成で、secondary hartがFDTから引いた自分のS-mode contextだけにGoldfish RTCのsourceを開き、alarmを過去の時刻で発火させます。secondaryはbare modeで動くため、boot hartがmapしないRTCのregisterにも直接触れます。`sstatus.SIE`を0のまま`sie.SEIE`だけを立てた`wfi`で自分の`sip.SEIP`を待ってclaimし、RTCのlineを下げてからcompleteします。boot hartは、claimされたsourceがRTCであることと、二つのhartのcontextが異なることを確かめます。
+- `cargo xtask test smp-heap`：同じ`-smp 2`構成で、二つのhartが合図をそろえてから同時にkernel heapへ割り当てと解放を重ねます。各割り当てはhart固有の値で埋め、全てを確かめてから解放します。初期領域より大きい割り当てを周期的に挟み、heap lockの中からframe pool lockを取るheapの成長と、解放後の成長分の返却も競合させます。boot hartは両hartの結果と、heapの割り当て量・大きさ、frame poolの占有が開始前へ戻ることを確かめます。secondaryはbare modeで動きますが、heapとframe poolはboot hartの恒等mapと同じ物理addressにあります。
 
 addressと占有範囲は[メモリーマップ](memory-map.md)、用語は[用語集](glossary.md)を参照してください。
