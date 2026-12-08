@@ -80,6 +80,17 @@
   自動テストでは、エラーに表示されたコマンド、制限時間、回収時の診断を保存し、`cargo test -p xtask qemu::tests::timeout_reaps_process_and_preserves_both_streams`を実行する。
   自分が起動していないQEMUプロセスを一括終了しない。
 
+## 2 hartの検査だけ失敗する
+
+- **症状**：1 hartの段階は通るが、`QEMU tests on two harts`の段階、`cargo xtask test --smp 2 <test>`、または`smp-*`のtestだけが失敗する。同じtestでも、通る回と失敗する回がある。
+- **診断コマンド**：`cargo xtask test --smp 2 boot`（`boot`は失敗したtest名に置き換え、数回実行する）
+- **考えられる原因**：OpenSBIは抽選でどちらのhartからkernelを起動するかを決めるため、hart idやPLICのcontextを0番に固定した実装は、hart 1から起動した回だけ失敗する。
+  payloadを走らせるtestでは二つのhartが同時にprocessを実行するため、big kernel lockや`on_cpu`の扱いの誤りも表に出る。
+- **修正方法**：失敗時の出力にあるOpenSBIのbannerで`Boot HART ID`を確かめる。
+  1のときだけ失敗するなら、hart idを`kernel_main`の`a0`から、PLICのS-mode contextをFDTの`interrupts-extended`から引いているかを調べる。
+  `MiniOS smp: hart slot N took the kernel lock twice`と`released the kernel lock held by`はBKLの取り方と手放し方の誤りを、`MiniOS hart: tp=... does not point at a hart slot`は`tp`の設定漏れを示す。
+  BKLを取る場所と手放す場所は、[第24章](../guide/24-smp.md)と照合する。
+
 ## CIだけ失敗する
 
 - **症状**：ローカルの`cargo xtask check`は通るが、Ubuntu上のGitHub Actionsだけ失敗する。

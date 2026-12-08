@@ -24,9 +24,9 @@ NEORV32向けRV32IMカーネルは、M-modeで起動してUARTシェルを実行
 ### `arch/riscv64`
 
 - `mod.rs`：RISC-V専用のassembly codeと`csr`、`sbi`、`trap`をまとめる境界です。
-- `csr.rs`：`scause`、`sepc`、`stval`、`time`、`sstatus`、`sie`の読み取りと、S-modeや各bitの不変条件を要求する`unsafe`な書き込みを提供します。
+- `csr.rs`：`scause`、`sepc`、`stval`、`time`、`sstatus`、`sie`、`sip`の読み取りと、S-modeや各bitの不変条件を要求する`unsafe`な書き込みを提供します。
   `activate_sv39`はroot PPNから`MODE=8`の`satp`値を作り、`csrw satp`の直後に`sfence.vma`を実行します。
-- `sbi.rs`：`set_timer(deadline)`、型の付いたreset種別と理由、`system_reset`、割り込みを無効にした`wfi`、SBI HSMの`hart_start`を提供します。
+- `sbi.rs`：`set_timer(deadline)`、型の付いたreset種別と理由、`system_reset`、割り込みを無効にした`wfi`、SBI HSMの`hart_start`、SBI IPIの`send_ipi`を提供します。
   共通の`SbiRet`と`SbiError`には、ホストでテストできるlibrary型を再利用します。
 - `user.S`：`sscratch`と`sp`を交換して専用kernel trap stackへ全registerを保存し、`sret`でU-modeと往復します。
   trap入口は、`__run_user`がkernel stackの固定headerへ保存したkernelの`tp`を読み戻してからhandlerを呼びます。
