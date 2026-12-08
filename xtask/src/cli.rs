@@ -10,6 +10,8 @@ pub enum Command {
     Sh(Option<PathBuf>),
     Bundle(BundleOptions),
     Test(TestFilter),
+    /// `cargo xtask test --smp 2`。QEMU testを2 hartのQEMU `virt`で実行する。
+    TestOnTwoHarts(TestFilter),
     Check,
     Fuzz(FuzzOptions),
 }
@@ -109,6 +111,7 @@ pub enum CliError {
     InvalidBundleOptions(String),
     InvalidFuzzOptions(String),
     InvalidShOptions(String),
+    InvalidTestOptions(String),
 }
 
 pub fn help() -> &'static str {
@@ -119,7 +122,7 @@ pub fn help() -> &'static str {
   cargo xtask sh [--disk <path>]\n\
   cargo xtask bundle [--name <name>] [--arg <value>]... [--output <path>]\n\
   cargo xtask bundle --image <guest-bin> [--image <guest-bin>]... [--output <path>]\n\
-  cargo xtask test [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap]\n\
+  cargo xtask test [--smp <1|2>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap]\n\
   cargo xtask check\n\
   cargo xtask fuzz --target <fat32|elf|boot-payload|net> [--seed <n>] [--iters <n>] [--max-bytes <n>] [--input-timeout <secs>] [--time-limit <secs>] [--alloc-cap <n>] [--corpus <dir>] [--output <dir>]\n\
   cargo xtask fuzz --target <fat32|elf|boot-payload|net> --input <file>"
@@ -137,6 +140,7 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
         [command, ..] if command == "sh" => Err(CliError::InvalidShOptions(
             "expected no options or --disk <path>".to_owned(),
         )),
+        [command, flag, rest @ ..] if command == "test" && flag == "--smp" => parse_smp_test(rest),
         [command] if command == "test" => Ok(Command::Test(TestFilter::All)),
         [command, test] if command == "test" && test == "all" => Ok(Command::Test(TestFilter::All)),
         [command, test] if command == "test" && test == "boot" => {
@@ -301,6 +305,34 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
         }
         [] => Err(CliError::MissingCommand),
         [command, ..] => Err(CliError::UnknownCommand(command.clone())),
+    }
+}
+
+/// `test --smp <harts> [filter]`の`--smp`以降をparseする。hart数は1か2で、
+/// 1は`--smp`なしと同じである。filterの規則は`test`と同じである。
+fn parse_smp_test(rest: &[String]) -> Result<Command, CliError> {
+    let Some((harts, filter)) = rest.split_first() else {
+        return Err(CliError::InvalidTestOptions(
+            "--smp requires a hart count (1 or 2)".to_owned(),
+        ));
+    };
+    let mut args = vec!["test".to_owned()];
+    args.extend_from_slice(filter);
+    let filter = match parse(&args) {
+        Ok(Command::Test(filter)) => filter,
+        Ok(_) => {
+            return Err(CliError::InvalidTestOptions(
+                "duplicate test option: --smp".to_owned(),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    match harts.as_str() {
+        "1" => Ok(Command::Test(filter)),
+        "2" => Ok(Command::TestOnTwoHarts(filter)),
+        _ => Err(CliError::InvalidTestOptions(format!(
+            "--smp expects 1 or 2 harts, got {harts}"
+        ))),
     }
 }
 
@@ -598,6 +630,37 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_hart_count_before_the_test_filter() {
+        assert_eq!(
+            parse(&owned(&["test", "--smp", "2"])),
+            Ok(Command::TestOnTwoHarts(TestFilter::All))
+        );
+        assert_eq!(
+            parse(&owned(&["test", "--smp", "2", "net-udp"])),
+            Ok(Command::TestOnTwoHarts(TestFilter::NetUdp))
+        );
+        assert_eq!(
+            parse(&owned(&["test", "--smp", "1", "boot"])),
+            Ok(Command::Test(TestFilter::Boot))
+        );
+        for args in [
+            &["test", "--smp"][..],
+            &["test", "--smp", "3", "boot"][..],
+            &["test", "--smp", "two"][..],
+            &["test", "--smp", "2", "--smp", "2", "boot"][..],
+        ] {
+            assert!(
+                matches!(parse(&owned(args)), Err(CliError::InvalidTestOptions(_))),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            parse(&owned(&["test", "--smp", "2", "bogus"])),
+            Err(CliError::UnknownCommand("test".to_owned()))
+        );
+    }
+
+    #[test]
     fn rejects_unknown_command_with_helpful_name() {
         let args = vec!["unknown".to_owned()];
         assert_eq!(
@@ -616,7 +679,7 @@ mod tests {
             "cargo xtask run",
             "cargo xtask bundle [--name <name>] [--arg <value>]... [--output <path>]",
             "cargo xtask bundle --image <guest-bin> [--image <guest-bin>]... [--output <path>]",
-            "cargo xtask test [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap]",
+            "cargo xtask test [--smp <1|2>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap]",
             "cargo xtask check",
         ] {
             assert!(help.contains(command), "missing help entry: {command}");

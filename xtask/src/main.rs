@@ -27,5 +27,8 @@ fn error_message(error: &cli::CliError) -> String {
         cli::CliError::InvalidShOptions(detail) => {
             format!("invalid sh options: {detail}\n\n{}", cli::help())
         }
+        cli::CliError::InvalidTestOptions(detail) => {
+            format!("invalid test options: {detail}\n\n{}", cli::help())
+        }
     }
 }
