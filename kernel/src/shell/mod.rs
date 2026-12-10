@@ -347,6 +347,14 @@ pub(crate) fn probe_and_mount(
         // Safety: `base`はFDTが報告したMMIO領域で、`with_device_pages`が
         // S-mode R+Wとしてmap済み。
         let mmio = unsafe { crate::drivers::virtio_mmio::MmioRegs::new(base) };
+        if minios_kernel::virtio::probe_device(
+            &mmio,
+            minios_kernel::storage::virtio_blk::DEVICE_ID_BLOCK,
+        )
+        .is_err()
+        {
+            continue;
+        }
         let Some(frame) = frames.allocate() else {
             return Err(Rv64StorageError::NoFrames);
         };

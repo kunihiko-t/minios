@@ -21,7 +21,7 @@ use crate::virtio::{
 #[cfg(test)]
 use crate::virtio::{MMIO_MAGIC, MMIO_VERSION, UsedElem};
 
-const DEVICE_ID_BLOCK: u32 = 2;
+pub const DEVICE_ID_BLOCK: u32 = 2;
 
 const BLK_REQUEST_IN: u32 = 0;
 #[cfg(not(target_arch = "riscv32"))]
@@ -167,6 +167,39 @@ impl<M: Mmio, R: DerefMut<Target = VirtioRegion>> VirtioBlk<M, R> {
         }
 
         // queue 0を登録する。requestには3 descあれば足りる。
+        let mut region = region;
+        let base = region.base();
+        // 不変のdescriptor項目 (request/data/statusのaddrとlen/next) は
+        // 初期化時に1回だけ設定し、submit時は可変fieldだけを更新する。
+        unsafe {
+            core::ptr::write_volatile(
+                &raw mut region.desc[0],
+                Desc {
+                    addr: (base + offset_of!(VirtioRegion, request)) as u64,
+                    len: 16,
+                    flags: DESC_NEXT,
+                    next: 1,
+                },
+            );
+            core::ptr::write_volatile(
+                &raw mut region.desc[1],
+                Desc {
+                    addr: (base + offset_of!(VirtioRegion, data)) as u64,
+                    len: 512,
+                    flags: DESC_NEXT,
+                    next: 2,
+                },
+            );
+            core::ptr::write_volatile(
+                &raw mut region.desc[2],
+                Desc {
+                    addr: (base + offset_of!(VirtioRegion, status)) as u64,
+                    len: 1,
+                    flags: DESC_WRITE,
+                    next: 0,
+                },
+            );
+        }
         let region_ref: &VirtioRegion = &region;
         let queue_len = crate::virtio::setup_queue(
             &mut mmio,
@@ -281,7 +314,6 @@ impl<M: Mmio, R: DerefMut<Target = VirtioRegion>> VirtioBlk<M, R> {
         }
         // 別requestの完了は破棄する。sector読み書きは冪等なので、
         // 本来のcallerが再試行時に同じ要求を投げ直せば済む。
-        let base = self.region.base();
         let data_flags = if request_type == BLK_REQUEST_IN {
             DESC_NEXT | DESC_WRITE
         } else {
@@ -296,33 +328,7 @@ impl<M: Mmio, R: DerefMut<Target = VirtioRegion>> VirtioBlk<M, R> {
                     sector: u64::from(lba),
                 },
             );
-            core::ptr::write_volatile(
-                &raw mut self.region.desc[0],
-                Desc {
-                    addr: (base + offset_of!(VirtioRegion, request)) as u64,
-                    len: 16,
-                    flags: DESC_NEXT,
-                    next: 1,
-                },
-            );
-            core::ptr::write_volatile(
-                &raw mut self.region.desc[1],
-                Desc {
-                    addr: (base + offset_of!(VirtioRegion, data)) as u64,
-                    len: 512,
-                    flags: data_flags,
-                    next: 2,
-                },
-            );
-            core::ptr::write_volatile(
-                &raw mut self.region.desc[2],
-                Desc {
-                    addr: (base + offset_of!(VirtioRegion, status)) as u64,
-                    len: 1,
-                    flags: DESC_WRITE,
-                    next: 0,
-                },
-            );
+            core::ptr::write_volatile(&raw mut self.region.desc[1].flags, data_flags);
             core::ptr::write_volatile(&raw mut self.region.status, 0xff);
             core::ptr::write_volatile(
                 &raw mut self.region.avail.ring[(self.next_avail % self.queue_len) as usize],
@@ -363,6 +369,7 @@ impl<M: Mmio, R: DerefMut<Target = VirtioRegion>> VirtioBlk<M, R> {
                     VirtioError::Timeout
                 });
             }
+            core::hint::spin_loop();
         }
         let Some(done) = self.done.take() else {
             return Err(VirtioError::Timeout);

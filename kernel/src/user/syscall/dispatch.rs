@@ -58,116 +58,128 @@ pub fn dispatch_syscall<M: FrameStore, S: ControlSink, R: ControlSource>(
     source: &mut R,
     read_scratch: &mut [u8; MAX_READ_LEN],
 ) -> SyscallFlow<S::Error, R::Error> {
-    let number = context.register(17);
-    if number == SyscallNumber::Write as usize {
-        dispatch_write(context, space, memory, sink, source)
-    } else if number == SyscallNumber::Read as usize {
-        dispatch_read(context, space, memory, source, read_scratch)
-    } else if number == SyscallNumber::ReadFile as usize {
-        dispatch_read_file(context, space, memory, source, read_scratch)
-    } else if number == SyscallNumber::Open as usize {
-        dispatch_open(context, space, memory, source, false)
-    } else if number == SyscallNumber::Create as usize {
-        dispatch_open(context, space, memory, source, true)
-    } else if number == SyscallNumber::Unlink as usize {
-        dispatch_path_op(context, space, memory, source, |source, path| {
+    const WRITE: usize = SyscallNumber::Write as usize;
+    const READ: usize = SyscallNumber::Read as usize;
+    const READ_FILE: usize = SyscallNumber::ReadFile as usize;
+    const OPEN: usize = SyscallNumber::Open as usize;
+    const CREATE: usize = SyscallNumber::Create as usize;
+    const UNLINK: usize = SyscallNumber::Unlink as usize;
+    const MKDIR: usize = SyscallNumber::Mkdir as usize;
+    const RMDIR: usize = SyscallNumber::Rmdir as usize;
+    const LSEEK: usize = SyscallNumber::Lseek as usize;
+    const PREAD: usize = SyscallNumber::Pread as usize;
+    const PWRITE: usize = SyscallNumber::Pwrite as usize;
+    const RENAME: usize = SyscallNumber::Rename as usize;
+    const CLOSE: usize = SyscallNumber::Close as usize;
+    const GETPID: usize = SyscallNumber::Getpid as usize;
+    const SPAWN: usize = SyscallNumber::Spawn as usize;
+    const WAITPID: usize = SyscallNumber::Waitpid as usize;
+    const STAT: usize = SyscallNumber::Stat as usize;
+    const FSTAT: usize = SyscallNumber::Fstat as usize;
+    const READDIR: usize = SyscallNumber::Readdir as usize;
+    const EXEC: usize = SyscallNumber::Exec as usize;
+    const PIPE: usize = SyscallNumber::Pipe as usize;
+    const SBRK: usize = SyscallNumber::Sbrk as usize;
+    const CLOCK: usize = SyscallNumber::Clock as usize;
+    const REALTIME: usize = SyscallNumber::Realtime as usize;
+    const PROCINFO: usize = SyscallNumber::Procinfo as usize;
+    const SLEEP: usize = SyscallNumber::Sleep as usize;
+    const YIELD: usize = SyscallNumber::Yield as usize;
+    const DUP2: usize = SyscallNumber::Dup2 as usize;
+    const KILL: usize = SyscallNumber::Kill as usize;
+    const FCNTL: usize = SyscallNumber::Fcntl as usize;
+    const CHDIR: usize = SyscallNumber::Chdir as usize;
+    const GETCWD: usize = SyscallNumber::Getcwd as usize;
+    const SOCKET: usize = SyscallNumber::Socket as usize;
+    const SEND_TO: usize = SyscallNumber::SendTo as usize;
+    const RECV_FROM: usize = SyscallNumber::RecvFrom as usize;
+    const EXIT: usize = SyscallNumber::Exit as usize;
+
+    match context.register(17) {
+        WRITE => dispatch_write(context, space, memory, sink, source, read_scratch),
+        READ => dispatch_read(context, space, memory, source, read_scratch),
+        READ_FILE => dispatch_read_file(context, space, memory, source, read_scratch),
+        OPEN => dispatch_open(context, space, memory, source, false),
+        CREATE => dispatch_open(context, space, memory, source, true),
+        UNLINK => dispatch_path_op(context, space, memory, source, |source, path| {
             source.unlink(path)
-        })
-    } else if number == SyscallNumber::Mkdir as usize {
-        dispatch_path_op(context, space, memory, source, |source, path| {
+        }),
+        MKDIR => dispatch_path_op(context, space, memory, source, |source, path| {
             source.make_dir(path)
-        })
-    } else if number == SyscallNumber::Rmdir as usize {
-        dispatch_path_op(context, space, memory, source, |source, path| {
+        }),
+        RMDIR => dispatch_path_op(context, space, memory, source, |source, path| {
             source.remove_dir(path)
-        })
-    } else if number == SyscallNumber::Lseek as usize {
-        dispatch_lseek(context, source)
-    } else if number == SyscallNumber::Pread as usize {
-        dispatch_pread(context, space, memory, source, read_scratch)
-    } else if number == SyscallNumber::Pwrite as usize {
-        dispatch_pwrite(context, space, memory, source)
-    } else if number == SyscallNumber::Rename as usize {
-        dispatch_rename(context, space, memory, source)
-    } else if number == SyscallNumber::Close as usize {
-        dispatch_close(context, source)
-    } else if number == SyscallNumber::Getpid as usize {
-        dispatch_getpid(context, source)
-    } else if number == SyscallNumber::Spawn as usize {
-        dispatch_spawn(context, space, memory, source)
-    } else if number == SyscallNumber::Waitpid as usize {
-        dispatch_waitpid(context, source)
-    } else if number == SyscallNumber::Stat as usize {
-        dispatch_stat(context, space, memory, source, read_scratch)
-    } else if number == SyscallNumber::Fstat as usize {
-        dispatch_fstat(context, space, memory, source, read_scratch)
-    } else if number == SyscallNumber::Readdir as usize {
-        dispatch_readdir(context, space, memory, source, read_scratch)
-    } else if number == SyscallNumber::Exec as usize {
-        dispatch_exec(context, space, memory, source)
-    } else if number == SyscallNumber::Pipe as usize {
-        dispatch_pipe(context, space, memory, source, read_scratch)
-    } else if number == SyscallNumber::Sbrk as usize {
-        let result = source.sbrk(context.register(10) as isize);
-        context.set_register(
-            10,
-            result.map_or_else(|errno| errno as usize, |old| old as usize),
-        );
-        SyscallFlow::Resume
-    } else if number == SyscallNumber::Clock as usize {
-        context.set_register(10, source.clock() as usize);
-        SyscallFlow::Resume
-    } else if number == SyscallNumber::Realtime as usize {
-        context.set_register(10, source.realtime() as usize);
-        SyscallFlow::Resume
-    } else if number == SyscallNumber::Procinfo as usize {
-        dispatch_procinfo(context, space, memory, source, read_scratch)
-    } else if number == SyscallNumber::Sleep as usize {
-        // `sleep(0)`はmarkせずyieldと同じ経路へ流す。
-        let millis = context.register(10);
-        match if millis == 0 {
-            Ok(())
-        } else {
-            source.sleep(millis)
-        } {
-            Ok(()) => {
-                context.set_register(10, 0);
-                SyscallFlow::Yield
-            }
-            Err(errno) => errno_flow(context, errno),
+        }),
+        LSEEK => dispatch_lseek(context, source),
+        PREAD => dispatch_pread(context, space, memory, source, read_scratch),
+        PWRITE => dispatch_pwrite(context, space, memory, source, read_scratch),
+        RENAME => dispatch_rename(context, space, memory, source),
+        CLOSE => dispatch_close(context, source),
+        GETPID => dispatch_getpid(context, source),
+        SPAWN => dispatch_spawn(context, space, memory, source),
+        WAITPID => dispatch_waitpid(context, source),
+        STAT => dispatch_stat(context, space, memory, source, read_scratch),
+        FSTAT => dispatch_fstat(context, space, memory, source, read_scratch),
+        READDIR => dispatch_readdir(context, space, memory, source, read_scratch),
+        EXEC => dispatch_exec(context, space, memory, source),
+        PIPE => dispatch_pipe(context, space, memory, source, read_scratch),
+        SBRK => {
+            let result = source.sbrk(context.register(10) as isize);
+            context.set_register(
+                10,
+                result.map_or_else(|errno| errno as usize, |old| old as usize),
+            );
+            SyscallFlow::Resume
         }
-    } else if number == SyscallNumber::Yield as usize {
-        context.set_register(10, 0);
-        SyscallFlow::Yield
-    } else if number == SyscallNumber::Dup2 as usize {
-        dispatch_dup2(context, source)
-    } else if number == SyscallNumber::Kill as usize {
-        dispatch_kill(context, source)
-    } else if number == SyscallNumber::Fcntl as usize {
-        dispatch_fcntl(context, source)
-    } else if number == SyscallNumber::Chdir as usize {
-        dispatch_path_op(context, space, memory, source, |source, path| {
+        CLOCK => {
+            context.set_register(10, source.clock() as usize);
+            SyscallFlow::Resume
+        }
+        REALTIME => {
+            context.set_register(10, source.realtime() as usize);
+            SyscallFlow::Resume
+        }
+        PROCINFO => dispatch_procinfo(context, space, memory, source, read_scratch),
+        SLEEP => {
+            // `sleep(0)`はmarkせずyieldと同じ経路へ流す。
+            let millis = context.register(10);
+            match if millis == 0 {
+                Ok(())
+            } else {
+                source.sleep(millis)
+            } {
+                Ok(()) => {
+                    context.set_register(10, 0);
+                    SyscallFlow::Yield
+                }
+                Err(errno) => errno_flow(context, errno),
+            }
+        }
+        YIELD => {
+            context.set_register(10, 0);
+            SyscallFlow::Yield
+        }
+        DUP2 => dispatch_dup2(context, source),
+        KILL => dispatch_kill(context, source),
+        FCNTL => dispatch_fcntl(context, source),
+        CHDIR => dispatch_path_op(context, space, memory, source, |source, path| {
             source.chdir(path)
-        })
-    } else if number == SyscallNumber::Getcwd as usize {
-        dispatch_getcwd(context, space, memory, source, read_scratch)
-    } else if number == SyscallNumber::Socket as usize {
-        match source.socket() {
+        }),
+        GETCWD => dispatch_getcwd(context, space, memory, source, read_scratch),
+        SOCKET => match source.socket() {
             Ok(sock) => {
                 context.set_register(10, sock);
                 SyscallFlow::Resume
             }
             Err(errno) => errno_flow(context, errno),
+        },
+        SEND_TO => dispatch_send_to(context, space, memory, source, read_scratch),
+        RECV_FROM => dispatch_recv_from(context, space, memory, source, read_scratch),
+        EXIT => SyscallFlow::Exit(context.register(10) as u32),
+        _ => {
+            context.set_register(10, ENOSYS as usize);
+            SyscallFlow::Resume
         }
-    } else if number == SyscallNumber::SendTo as usize {
-        dispatch_send_to(context, space, memory, source, read_scratch)
-    } else if number == SyscallNumber::RecvFrom as usize {
-        dispatch_recv_from(context, space, memory, source, read_scratch)
-    } else if number == SyscallNumber::Exit as usize {
-        SyscallFlow::Exit(context.register(10) as u32)
-    } else {
-        context.set_register(10, ENOSYS as usize);
-        SyscallFlow::Resume
     }
 }
 
@@ -748,7 +760,9 @@ fn dispatch_pwrite<M: FrameStore, E, R: ControlSource>(
     space: &AddressSpace,
     memory: &M,
     source: &mut R,
+    scratch: &mut [u8; MAX_READ_LEN],
 ) -> SyscallFlow<E, R::Error> {
+    const { assert!(MAX_WRITE_LEN <= MAX_READ_LEN) };
     let fd = context.register(10);
     if let Some(errno) = unseekable_fd(source, fd) {
         context.set_register(10, errno as usize);
@@ -763,20 +777,19 @@ fn dispatch_pwrite<M: FrameStore, E, R: ControlSource>(
         context.set_register(10, 0);
         return SyscallFlow::Resume;
     }
-    let mut buffer = [0u8; MAX_WRITE_LEN];
     // storageのlazy mountを起こし得るsourceへ触れる前にEFAULTを確定する。
     if copy_from_user(
         space,
         memory,
         context.register(11) as u64,
-        &mut buffer[..len],
+        &mut scratch[..len],
     )
     .is_err()
     {
         context.set_register(10, EFAULT as usize);
         return SyscallFlow::Resume;
     }
-    match source.pwrite_fd(fd, context.register(13) as u64, &buffer[..len]) {
+    match source.pwrite_fd(fd, context.register(13) as u64, &scratch[..len]) {
         Ok(count) => context.set_register(10, count.min(len)),
         Err(errno) => return errno_flow(context, errno),
     }
@@ -986,7 +999,9 @@ fn dispatch_write<M: FrameStore, S: ControlSink, R: ControlSource>(
     memory: &M,
     sink: &mut S,
     source: &mut R,
+    scratch: &mut [u8; MAX_READ_LEN],
 ) -> SyscallFlow<S::Error, R::Error> {
+    const { assert!(MAX_WRITE_LEN <= MAX_READ_LEN) };
     let fd = context.register(10);
     let kind = match source.console_fd(fd) {
         Some(ConsoleFd::Stdout) => Some(FrameKind::Stdout),
@@ -1003,14 +1018,13 @@ fn dispatch_write<M: FrameStore, S: ControlSink, R: ControlSource>(
         return SyscallFlow::Resume;
     }
 
-    // kernel stackに置く一次bufferは最大4,096 byteとする規約である。
+    // 呼び出し側が1つだけ確保した4,096 byte scratchを再利用する。
     // 検証付きcopyが拒絶した場合、kernel panicではなくEFAULTとして返す。
-    let mut buffer = [0u8; MAX_WRITE_LEN];
     match copy_from_user(
         space,
         memory,
         context.register(11) as u64,
-        &mut buffer[..len],
+        &mut scratch[..len],
     ) {
         Ok(()) => {}
         Err(_) => {
@@ -1020,14 +1034,14 @@ fn dispatch_write<M: FrameStore, S: ControlSink, R: ControlSource>(
     }
 
     match kind {
-        Some(kind) => match sink.frame(kind, &buffer[..len]) {
+        Some(kind) => match sink.frame(kind, &scratch[..len]) {
             Ok(()) => {
                 context.set_register(10, len);
                 SyscallFlow::Resume
             }
             Err(error) => SyscallFlow::Fatal(error),
         },
-        None => match source.write_fd(fd, &buffer[..len]) {
+        None => match source.write_fd(fd, &scratch[..len]) {
             Ok(count) => {
                 context.set_register(10, count.min(len));
                 SyscallFlow::Resume

@@ -29,8 +29,8 @@ impl ByteReader for UartBytes {
     }
 
     fn try_read_byte(&mut self) -> Option<u8> {
-        // 受信FIFOを空見てから読むため、この経路は決して受信待ちで停まらない。
-        crate::console::stdin_pending().then(crate::console::read_byte)
+        // 受信FIFOを一度だけ検査して取り出すため、この経路は決して受信待ちで停まらない。
+        crate::console::try_read_byte()
     }
 }
 

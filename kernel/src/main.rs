@@ -496,23 +496,33 @@ unsafe impl core::alloc::GlobalAlloc for KernelHeap {
             }
             // 空きが尽きたらframe poolの最上位（heap領域の直下）を
             // 取り込んで下端を伸ばし、要求が収まるまで繰り返す。
-            // 隣接pageが取れなければpoolは実質枯渇しておりOOMとなる。
+            // 必要な最低page数をまとめて取り込み、1 pageごとの
+            // free-list再走査(O(pages^2))を避ける。
             let mut frames = GlobalFrames;
+            let mut needed_pages = layout
+                .size()
+                .saturating_add(layout.align().max(16))
+                .saturating_add(32)
+                .div_ceil(PAGE_SIZE)
+                .max(1);
             loop {
-                let Some(new_start) = heap.start().checked_sub(PAGE_SIZE) else {
-                    return core::ptr::null_mut();
-                };
-                let Some(frame) = frames.allocate_at(new_start) else {
-                    return core::ptr::null_mut();
-                };
-                if heap.extend_down(frame.start(), PAGE_SIZE).is_err() {
-                    // 隣接検査は必ず通る想定だが、万一の場合はframeを返してOOMとする。
-                    let _ = frames.deallocate(frame);
-                    return core::ptr::null_mut();
+                for _ in 0..needed_pages {
+                    let Some(new_start) = heap.start().checked_sub(PAGE_SIZE) else {
+                        return core::ptr::null_mut();
+                    };
+                    let Some(frame) = frames.allocate_at(new_start) else {
+                        return core::ptr::null_mut();
+                    };
+                    if heap.extend_down(frame.start(), PAGE_SIZE).is_err() {
+                        // 隣接検査は必ず通る想定だが、万一の場合はframeを返してOOMとする。
+                        let _ = frames.deallocate(frame);
+                        return core::ptr::null_mut();
+                    }
                 }
                 if let Ok(ptr) = heap.alloc(layout) {
                     return ptr.as_ptr();
                 }
+                needed_pages = 1;
             }
         })
     }
@@ -523,19 +533,19 @@ unsafe impl core::alloc::GlobalAlloc for KernelHeap {
         };
         // spanの検証失敗（領域外・二重解放）は安全側の見逃しとして
         // 解放せずに残す。破壊よりリークを選ぶ。
-        let _ = self.with(|heap| unsafe { heap.dealloc(ptr) });
         // 成長分の下端がpage単位で空いたらframe poolへ返す。
         // 初期領域はpoolの管理範囲外なので`init_start`を境に返さない。
         // lock順序はallocと同じheap→framesである。
         let mut frames = GlobalFrames;
         self.with(|heap| {
+            let _ = unsafe { heap.dealloc(ptr) };
             heap.release_grown_pages(|start| {
                 // Safety: heapが切り離したpageは成長時にpoolから借りた
                 // frameであり、管理外になった今、所有者はここだけである。
                 if let Ok(frame) = unsafe { PhysFrame::from_start(start) } {
                     let _ = frames.deallocate(frame);
                 }
-            })
+            });
         });
     }
 }
