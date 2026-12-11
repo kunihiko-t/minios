@@ -372,6 +372,13 @@ impl<R: SectorReader + SectorWriter> Fat32<R> {
 
     /// `file`のcluster chainを`end` byteが収まるまで延ばす。空fileは
     /// `first_cluster`を確保し、末尾はfree clusterをFAT検査で割当てる。
+    ///
+    /// chainは今のsizeを収める長さを持っていなければならない。dir entryの
+    /// sizeよりchainが短いfileは壊れており、そのまま延ばすとsizeまでの残りを
+    /// すべてclusterの確保とzero-fillで埋めることになる。sizeの途中への数byteの
+    /// 書き込みでもvolumeのfree領域を使い切りうるため、読み出し（`read_range`）
+    /// と同じく`CorruptChain`として何も書かずに拒否する。この検査により、
+    /// 1回の書き込みが確保するcluster数は書き込む長さの分までに収まる。
     fn ensure_capacity(
         &mut self,
         file: &mut FileDesc,
@@ -383,7 +390,11 @@ impl<R: SectorReader + SectorWriter> Fat32<R> {
         if needed == 0 {
             return Ok(());
         }
+        let held = u64::from(file.size).div_ceil(bytes_per_cluster);
         let (mut last, mut count) = if file.first_cluster == 0 {
+            if held != 0 {
+                return Err(FatError::CorruptChain);
+            }
             let first = self.alloc_cluster(scratch)?;
             file.first_cluster = first;
             (first, 1u64)
@@ -393,6 +404,9 @@ impl<R: SectorReader + SectorWriter> Fat32<R> {
             }
             self.chain_tail(file.first_cluster, scratch)?
         };
+        if count < held {
+            return Err(FatError::CorruptChain);
+        }
         while count < needed {
             let new = self.alloc_cluster(scratch)?;
             self.set_fat_entry(last, new, scratch)?;
