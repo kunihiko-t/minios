@@ -117,6 +117,7 @@ cargo build -p minios-kernel --bin minios-kernel --target riscv32im-unknown-none
 22. [file descriptorとpipe](docs/guide/22-file-descriptors-and-pipes.md)
 23. [spawn、waitpid、exec](docs/guide/23-process-syscalls.md)
 24. [二つのhartでprocessを実行する](docs/guide/24-smp.md)
+25. [外部割り込みとUDP通信](docs/guide/25-interrupts-and-network.md)
 
 ## 設計資料
 

@@ -21,18 +21,19 @@ U-mode実行が動いた後にDevice Treeとヒープを導入し、所有フレ
 
 ## 実装
 
-第13章から第24章は、次の順序で機能を追います。
+第13章から第25章は、次の順序で機能を追います。
 各章の前提は直前までの章であり、順序そのものが依存関係を表しています。
 
 1. **アドレス空間と実行**：[第13章](13-sv39.md)のSv39、[第14章](14-elf-loading.md)のELF配置、[第15章](15-user-mode.md)のU-mode実行、[第16章](16-boot-payload.md)のboot payload、[第17章](17-rust-guest.md)のRust guest。
 2. **動的な資源管理**：[第18章](18-heap-and-fdt.md)のDevice Treeとヒープの成長、[第19章](19-scheduler.md)のプリエンプティブscheduler。
 3. **永続データとprocess間の連携**：[第20章](20-virtio-blk.md)のvirtio-blk、[第21章](21-fat32.md)のFAT32、[第22章](22-file-descriptors-and-pipes.md)のfile descriptorとpipe、[第23章](23-process-syscalls.md)の`spawn`、`waitpid`、`exec`。
 4. **複数のhart**：[第24章](24-smp.md)の、二つのhartでのprocessの実行。
+5. **割り込み駆動のI/Oとnetwork**：[第25章](25-interrupts-and-network.md)の、PLICによる外部割り込みとUDP通信。
 
 NEORV32向けには、RV32IMのM-mode起動、UART0、SD/FAT32の読み出し、対話シェルまでを実装しています。
 この実機経路はQEMU側のSv39やU-modeを前提にせず、共通のコンソール、入力処理、FAT32 parserを別のハードウェアへ接続します。
 
-第24章より先の計画は[発展ロードマップ](../reference/roadmap.md)にあります。
+第25章より先の計画は[発展ロードマップ](../reference/roadmap.md)にあります。
 ロードマップは作業を段階に分け、各段階の受け入れ条件を`cargo xtask test`の経路として書いています。
 
 ## 実行と確認

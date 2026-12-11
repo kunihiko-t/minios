@@ -318,5 +318,6 @@ process 0を実行中のまま残し、process 1の`on_cpu`だけを下ろした
 
 ## 次の章
 
-このガイドの実装順はここで終わります。
-今後の実装計画は[ロードマップ](../reference/roadmap.md)を、全章の索引は[学習ガイド](README.md)を参照してください。
+[第25章「外部割り込みとUDP通信」](25-interrupts-and-network.md)では、この章でboot hartのcontextへ集めたdevice割り込みが、PLICのclaimとcompleteを通って待っているprocessを起こすまでを追います。
+その上で、virtio-netの上に組んだ小さなnetwork stackと、guestが使うUDP socketのsystem callを扱います。
+前の章は[第23章「spawn、waitpid、exec」](23-process-syscalls.md)、全章の索引は[学習ガイド](README.md)です。
