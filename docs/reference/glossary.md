@@ -63,6 +63,12 @@ MiniOSの物理ページは4 KiBで、先頭アドレスは4096バイト境界�
 この値を作る`unsafe`な境界は、同じアドレスを表す別の値と、別のサブシステムによる所有がないことを呼び出し側へ要求します。
 アラインメントは検査できますが、ハードウェア上の所有者重複は自動検出できません。
 
+## PLIC
+
+**Platform-Level Interrupt Controller（PLIC）**は、機器の割り込みの信号線を受け止め、hartと特権modeの組（context）ごとに配送する割り込みcontrollerです。
+kernelはclaim registerを読んで割り込みのsource番号を受け取り、処置を終えたら同じ番号を書き戻してcompleteします。
+MiniOSは、UARTとvirtio deviceの割り込みをboot hartのS-mode contextへ集めます（[第25章](../guide/25-interrupts-and-network.md)）。
+
 ## privilege mode
 
 **特権モード**は、RISC-Vにおける権限レベルです。
@@ -73,6 +79,12 @@ OpenSBIはMachineモード、MiniOSのカーネルはSupervisorモード、ユ�
 **Supervisor Binary Interface（SBI）**は、S-modeのソフトウェアがファームウェアへタイマーやリセットを依頼する標準ABIです。
 MiniOSはTIME拡張、SRST拡張、hartを起動するHSM拡張、IPI拡張を使います。
 
+## slirp
+
+**slirp**は、QEMUの`-netdev user`が使う、QEMUの中で動く小さなTCP/IP stackです。
+root権限なしで、guestに`10.0.2.0/24`の仮想networkを見せます。
+gatewayの`10.0.2.2`はhost自身の別名を兼ね、guestがそこへ送ったUDP datagramはhostの`127.0.0.1`の同じportへ届きます（[第25章](../guide/25-interrupts-and-network.md)）。
+
 ## trap
 
 **トラップ**は、例外または割り込みにより、通常の制御の流れから特権ハンドラーへ移る事象です。
@@ -82,6 +94,12 @@ MiniOSはTIME拡張、SRST拡張、hartを起動するHSM拡張、IPI拡張を�
 
 **Universal Asynchronous Receiver/Transmitter（UART）**は、MiniOSのコンソールに使う、1バイト単位のシリアル機器です。
 QEMU `virt`の16550互換実装を標準入出力へ接続します。
+
+## virtqueue
+
+**virtqueue**は、virtio deviceとdriverがmemory上で要求と完了をやり取りするring構造です。
+driverはdescriptor tableに並べたbufferをavail ringで渡し、deviceは処理を終えたbufferをused ringで返します。
+MiniOSのvirtio-blkは1本、virtio-netは受信と送信の2本のqueueを使います（[第20章](../guide/20-virtio-blk.md)、[第25章](../guide/25-interrupts-and-network.md)）。
 
 ## volatile access
 
