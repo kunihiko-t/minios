@@ -151,7 +151,8 @@ pathを受けるsyscallは[`kernel/src/path.rs`](../../kernel/src/path.rs)の`re
 `spawn`したchildは呼び出し側の作業directoryを引き継ぐため、`cd work`の後の`ls`や`cat a.txt`は`work`の中で動きます。
 shellはcommandを`/BIN/NAME.ELF`という絶対pathへ解決するので、作業directoryを変えてもtoolは見つかります。
 `cd`と`pwd`は1段のcommandでredirectがない場合だけbuilt-inとして扱います。
-起動されるtoolは[`cat.rs`](../../guest/src/bin/cat.rs)、[`wc.rs`](../../guest/src/bin/wc.rs)、[`echo.rs`](../../guest/src/bin/echo.rs)と、file操作の[`ls.rs`](../../guest/src/bin/ls.rs)、[`mkdir.rs`](../../guest/src/bin/mkdir.rs)、[`rmdir.rs`](../../guest/src/bin/rmdir.rs)、[`rm.rs`](../../guest/src/bin/rm.rs)、[`mv.rs`](../../guest/src/bin/mv.rs)、実時刻を出す[`date.rs`](../../guest/src/bin/date.rs)、指定した秒数だけ待つ[`sleep.rs`](../../guest/src/bin/sleep.rs)、process一覧を出す[`ps.rs`](../../guest/src/bin/ps.rs)です。
+起動されるtoolは[`cat.rs`](../../guest/src/bin/cat.rs)、[`wc/main.rs`](../../guest/src/bin/wc/main.rs)、[`echo.rs`](../../guest/src/bin/echo.rs)と、file操作の[`ls.rs`](../../guest/src/bin/ls.rs)、[`mkdir.rs`](../../guest/src/bin/mkdir.rs)、[`rmdir.rs`](../../guest/src/bin/rmdir.rs)、[`rm.rs`](../../guest/src/bin/rm.rs)、[`mv.rs`](../../guest/src/bin/mv.rs)、実時刻を出す[`date.rs`](../../guest/src/bin/date.rs)、指定した秒数だけ待つ[`sleep.rs`](../../guest/src/bin/sleep.rs)、process一覧を出す[`ps.rs`](../../guest/src/bin/ps.rs)です。
+`wc`は引数のfile（なければstdin）の行数、単語数、byte数の合計を1行で出します。単語はfileの境界をまたがないため、合計はfileごとの数の和です。数え方は[`count.rs`](../../guest/src/bin/wc/count.rs)へ分けてあり、`syntax.rs`と同じくhost上の`cargo test -p minios-guest --lib`が検査します。
 file操作のtoolはそれぞれ`readdir`、`mkdir`、`rmdir`、`unlink`、`rename`を1回ずつ呼ぶだけの薄いprogramで、`ls`はdirectoryの名前に`/`を付けます。
 `ls -l`は`DirEnt`の`size`と`mtime`から`- 18 1980-01-01 00:00 HELLO.TXT`の形の行を作り、fileを指す引数には`stat`の値を使います。
 `"…"`か`'…'`で囲んだ語は、中の空白や`|`、`<`、`>`を文字として含む1語になるため、LFNの`"my notes.txt"`のような名前もtoolへ渡せます。
@@ -277,6 +278,7 @@ echo redirected > out.txt
 cat out.txt
 ls -l HELLO.TXT out.txt DOCS/NOTE.TXT
 wc < HELLO.TXT
+wc HELLO.TXT DOCS/NOTE.TXT
 echo a b c | cat | wc
 echo a b c | cat | cat | cat | cat | cat | wc
 echo a | cat | cat | cat | cat | cat | cat | wc

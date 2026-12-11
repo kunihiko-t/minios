@@ -237,7 +237,7 @@ doctest = false
 
 [[bin]]
 name = "minios-guest-wc"
-path = "src/bin/wc.rs"
+path = "src/bin/wc/main.rs"
 test = false
 bench = false
 doctest = false

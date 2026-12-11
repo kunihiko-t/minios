@@ -21,6 +21,11 @@ pub mod time;
 #[path = "bin/sh/syntax.rs"]
 mod sh_syntax;
 
+// `wc`（`WC.ELF`）の数え方。`sh_syntax`と同じく、binの`mod count`をhost上で検査する。
+#[cfg(test)]
+#[path = "bin/wc/count.rs"]
+mod wc_count;
+
 use core::{ffi::CStr, iter::FusedIterator};
 
 /// panic時の終了code。全sample guestが失敗時に使う値と同じ。
