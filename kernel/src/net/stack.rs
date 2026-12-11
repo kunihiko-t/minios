@@ -83,20 +83,40 @@ struct UdpSocket {
     /// 通さず、processの終了時に`close_sockets_for`がまとめて回収する。
     owner: usize,
     local_port: u16,
+    /// 未読datagramのring。`head`が最も古い1件を指し、そこから`len`件が
+    /// 到着順に並ぶ。
     queue: [Option<QueuedDatagram>; SOCKET_QUEUE_LEN],
+    head: usize,
+    len: usize,
 }
 
 impl UdpSocket {
-    fn push(&mut self, datagram: QueuedDatagram) {
-        if let Some(slot) = self.queue.iter_mut().find(|slot| slot.is_none()) {
-            *slot = Some(datagram);
+    fn new(owner: usize, local_port: u16) -> Self {
+        Self {
+            owner,
+            local_port,
+            queue: [const { None }; SOCKET_QUEUE_LEN],
+            head: 0,
+            len: 0,
         }
-        // queueが満杯ならdatagramを捨てる。UDPのbest-effortに従う。
+    }
+
+    fn push(&mut self, datagram: QueuedDatagram) {
+        // queueが満杯なら、届いたdatagramを捨てる。UDPのbest-effortに従う。
+        if self.len == SOCKET_QUEUE_LEN {
+            return;
+        }
+        self.queue[(self.head + self.len) % SOCKET_QUEUE_LEN] = Some(datagram);
+        self.len += 1;
     }
 
     fn pop(&mut self, buf: &mut [u8]) -> Option<([u8; 4], u16, usize)> {
-        let slot = self.queue.iter_mut().find(|slot| slot.is_some())?;
-        let datagram = slot.take()?;
+        if self.len == 0 {
+            return None;
+        }
+        let datagram = self.queue[self.head].take()?;
+        self.head = (self.head + 1) % SOCKET_QUEUE_LEN;
+        self.len -= 1;
         let len = (datagram.len as usize).min(buf.len()).min(MAX_DATAGRAM_LEN);
         buf[..len].copy_from_slice(&datagram.data[..len]);
         Some((datagram.src_ip, datagram.src_port, len))
@@ -340,11 +360,7 @@ impl<L: Link> Stack<L> {
     /// ephemeral範囲から割当。
     pub fn socket_open(&mut self, owner: usize) -> Option<usize> {
         let index = self.sockets.iter().position(|slot| slot.is_none())?;
-        self.sockets[index] = Some(UdpSocket {
-            owner,
-            local_port: EPHEMERAL_PORT_BASE + index as u16,
-            queue: [const { None }; SOCKET_QUEUE_LEN],
-        });
+        self.sockets[index] = Some(UdpSocket::new(owner, EPHEMERAL_PORT_BASE + index as u16));
         Some(index)
     }
 
@@ -592,6 +608,64 @@ mod tests {
                 .expect("socket")
                 .is_none()
         );
+    }
+
+    /// PEERの9999番portから、index 0のsocketのportへ届くUDP frameを組む。
+    fn udp_frame_to_first_socket(payload: &[u8]) -> Vec<u8> {
+        let mut datagram = [0u8; 64];
+        let len = encode_datagram(&mut datagram, 9999, EPHEMERAL_PORT_BASE, payload).expect("fits");
+        ipv4_frame(PROTO_UDP, &datagram[..len])
+    }
+
+    /// socketのqueueから1件取り出し、payloadを返す。空なら`None`。
+    fn recv_payload(stack: &mut Stack<FakeLink>, index: usize) -> Option<Vec<u8>> {
+        let mut buf = [0u8; 64];
+        stack
+            .socket_recv_from(7, index, &mut buf)
+            .expect("socket")
+            .map(|(_, _, got)| buf[..got].to_vec())
+    }
+
+    #[test]
+    fn a_full_socket_queue_drops_the_newest_datagram() {
+        let mut link = FakeLink::new();
+        for payload in [b"0", b"1", b"2", b"3", b"4"] {
+            link.rx.push(udp_frame_to_first_socket(payload));
+        }
+        let mut stack = Stack::new(link, OUR_IP);
+        let index = stack.socket_open(7).expect("socket");
+        stack.poll().expect("drains");
+
+        for expected in [b"0", b"1", b"2", b"3"] {
+            assert_eq!(
+                recv_payload(&mut stack, index).as_deref(),
+                Some(&expected[..])
+            );
+        }
+        assert_eq!(recv_payload(&mut stack, index), None);
+    }
+
+    #[test]
+    fn socket_queue_returns_datagrams_in_arrival_order() {
+        let mut link = FakeLink::new();
+        for payload in [b"a", b"b", b"c", b"d"] {
+            link.rx.push(udp_frame_to_first_socket(payload));
+        }
+        let mut stack = Stack::new(link, OUR_IP);
+        let index = stack.socket_open(7).expect("socket");
+        stack.poll().expect("drains");
+        assert_eq!(recv_payload(&mut stack, index).as_deref(), Some(&b"a"[..]));
+
+        // 先頭を取り出して空いたslotへ後から届いた`e`は、残りの3件の後に並ぶ。
+        stack.link.rx.push(udp_frame_to_first_socket(b"e"));
+        stack.poll().expect("drains");
+        for expected in [b"b", b"c", b"d", b"e"] {
+            assert_eq!(
+                recv_payload(&mut stack, index).as_deref(),
+                Some(&expected[..])
+            );
+        }
+        assert_eq!(recv_payload(&mut stack, index), None);
     }
 
     #[test]

@@ -167,7 +167,7 @@ QEMU上では`VirtioNet`が`Link`を実装し、host testは送信frameへscript
 - ARP（`0x0806`）：自分宛のreplyならcacheへ記録し、自分のIP addressを問うrequestならreplyを返す。cacheは1組だけで、QEMUの仮想networkでは相手がgatewayだけなので足ります。
 - IPv4（`0x0800`）：`parse_packet`がversion、header長、全長、header checksum（RFC 1071の1の補数和）を検査し、fragmentは再構成せずに捨てる。宛先が自分のpacketだけを、ICMPとUDPへ振り分けます。
 - ICMP：echo requestにはreplyを返す。宛先MACにはrequestの送信元MACをそのまま使うため、ARPを引きません。echo replyは`ping`が待つ記録へ残します。
-- UDP：宛先portが一致するsocketのqueueへ積む。queueはsocketごとに4件で、満杯なら捨てます。
+- UDP：宛先portが一致するsocketのqueueへ積む。queueはsocketごとに4件のringで、到着順に取り出し、満杯なら届いたdatagramを捨てます。
 
 送信側では、`resolve`がARPで宛先MACを求めます。
 cacheに無ければbroadcastのARP requestを2回送り、replyが来るまで`poll`を最大100,000回繰り返します。
@@ -326,9 +326,10 @@ maskを外したcodeが仕様どおりのPLICでどう動くかを考え、受�
 確認後は二つの変更を元に戻します。
 
 [`kernel/src/net/stack.rs`](../../kernel/src/net/stack.rs)の`SOCKET_QUEUE_LEN`は、socketごとに溜められる未読datagramの数です。
-1件だけ送ってechoを待つ`net_udp`では溢れませんが、相手が続けて5件送るとどうなるかを、host testのfake linkで確かめてください。
-`Stack`へ5件のdatagramを届けてから`socket_recv_from`を5回呼ぶtestを書き、取り出せる件数と、捨てられるのがどれかを確かめます。
-試験後は`cargo test -p minios-kernel net::stack --locked`を実行します。
+host testの`a_full_socket_queue_drops_the_newest_datagram`は、4件のqueueへ5件を届けると、先の4件が到着順に残り、5件目が捨てられることを確かめます。
+`UdpSocket::push`を、満杯なら最も古い1件を捨てて新しいdatagramを積む形へ書き換え、`cargo test -p minios-kernel net::stack --locked`でどのtestがどう失敗するかを確かめてください。
+要求と応答を1件ずつ往復する`net_udp`のような使い方と、最新の値だけに意味がある計測値の配信とで、どちらの方針が向くかを考えます。
+確認後は`push`を元に戻します。
 
 `cargo xtask test --smp 2 net-udp`を実行し、1 hartと同じ出力になることを確かめてください。
 device割り込みはboot hartのcontextだけへ届くため、net-udpがsecondary hartで`BlockedOnIo`に入った回も、boot hartがclaimしてから起こします。
