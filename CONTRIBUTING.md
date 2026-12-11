@@ -18,7 +18,7 @@ cargo xtask check
 
 ## parserのfuzz検査
 
-FAT32 volume parser、ELF headerとload plan、boot payloadのmanifest経路、network stackの受信frame処理、firmwareが渡すDevice Tree（DTB）のparserに対して、`cargo xtask fuzz`で決定性の変異入力を流せます。
+FAT32 volume parserとFAT32の書き込み経路、ELF headerとload plan、boot payloadのmanifest経路、network stackの受信frame処理、firmwareが渡すDevice Tree（DTB）のparserに対して、`cargo xtask fuzz`で決定性の変異入力を流せます。
 QEMUもゲスト用toolchainも要りません。
 
 ```sh
@@ -26,13 +26,19 @@ cargo xtask fuzz --target fat32
 cargo xtask fuzz --target elf --seed 9 --iters 100000
 cargo xtask fuzz --target net --iters 200000
 cargo xtask fuzz --target fdt --iters 300000
+cargo xtask fuzz --target fat32-write --iters 20000
 ```
 
-対象は`fat32`、`elf`、`boot-payload`、`net`、`fdt`の五つで、入力は`xtask/corpus/<target>/`のseedを乱数seedで変異させて作ります。
+対象は`fat32`、`elf`、`boot-payload`、`net`、`fdt`、`fat32-write`の六つで、入力は`xtask/corpus/<target>/`のseedを乱数seedで変異させて作ります。
 `net`の入力は「little-endianの2 byte長とethernet frame」の繰り返しで、UDP socketを二つ開いたstackへ順に受信させ、積まれたdatagramを取り出すまでを一連で試します。
 `fdt`の入力はDTBそのもので、corpusにはQEMU `virt`（`-smp 2 -m 128M`）が渡すDTBを置いています。
 `MachineSpec::from_dtb`が受理した記述からは、kernelが使う値をすべて計算します。
 virtio-mmioのslot数やPLICのsource番号とcontext番号がPLIC仕様などの上限を超える記述と、RAMの範囲から引いたpayload窓とFDT予約の不整合は、panicとしてfindingにします。
+`fat32-write`の入力は「little-endianの4 byte LBAと512 byteのsector」の繰り返しで、recordに無いsectorは0として読みます。
+FAT32 volumeは最小でも約32 MiBあるため、使っているsectorだけを入力に載せる形にしています。
+復元したvolumeへ、fileとdirectoryの作成、書き込み、rename、削除を順に流します。
+組み込みseedはQEMU検査が使うdisk imageで、corpusにはMBRのpartitionの中に作った、1 clusterが4 sectorのmkfs.fatのimageを置いています。
+書き込んだsectorはmemory上に残すため、小さな操作が大量のsectorを書く増幅は、allocation上限の超過としてfindingになります。
 同じseedは同じ入力列を生成します。
 panic、入力あたりtimeout（`--input-timeout`、既定5秒）、allocation上限（`--alloc-cap`、既定16 MiB）の超過だけをfindingとして報告し、parserが返す通常のerrorはfindingに含めません。
 

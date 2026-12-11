@@ -130,8 +130,10 @@ user heap、時刻と待機、fdの複製、spawnへの引数渡し、user libra
 - **FAT32 write pathの整合性**（完了）：FSInfoは読まず実値も維持せず、最初のFAT更新で`free`・`next`を規定の「不明」値へ揃える形に決めました。
   signatureの無いsectorへは正しいFSInfoをまるごと書き、二面目が失われたimageは一面目で読み進めて次の更新で再同期します。cluster chainとcluster再利用の規約はhost testで固定しています。
 - **host側のfuzz test**（完了）：FAT32 volume parser、ELF headerとload plan、boot payloadのmanifest経路に`cargo xtask fuzz`の決定性harnessを置きました。
-  後からnetwork stackの受信frame処理（`net`）と、firmwareが渡すDevice Treeのparser（`fdt`）も対象に加えました。
+  後からnetwork stackの受信frame処理（`net`）、firmwareが渡すDevice Treeのparser（`fdt`）、FAT32の書き込み経路（`fat32-write`）も対象に加えました。
   `fdt`はPLIC仕様の上限を超えるsource番号を受理する経路を見つけたため、parserはその番号を割り込みなしとして扱うようにしました。
+  `fat32-write`は、directory recordのsizeよりcluster chainが短いfileへの数byteの書き込みが、volumeのfree領域を使い切る経路を見つけました。
+  `write_range`は、そのようなfileを`CorruptChain`として拒否するようにしました。
   `cargo fuzz`依存は持ち込まず、標準libraryだけのrunnerでseed・corpus・replay・入力あたりtimeout・allocation上限を扱います。
   release gateには含めず、手動実行の手順を`CONTRIBUTING.md`へ書いています。
 
