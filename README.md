@@ -166,7 +166,7 @@ OCI image、volume、Linux binary互換、multi-tenant isolation、Windowsは保
 - `cargo xtask run`と各testは起動ごとにdisk imageを作り直して終了時に削除するため、書き込んだ内容は次の起動へ残りません。`cargo xtask sh --disk <path>`だけは指定したpathのimageを使い続けます。
 - ヒープはmanaged RAM末尾の1 MiBから始まり、不足するとframe poolのpageを取り込んで成長します。下端の空きがpage単位で揃うと、取り込んだpageをframe poolへ返します。
 - ハードウェアアドレス、タイムベース、RAMの上端はOpenSBIが渡すDevice Treeから発見しますが、対象machineはQEMU `virt`の配置契約に限定しています。
-- シェルが受け付ける入力は印字可能なASCIIで最大128バイトです。
+- kernelのUART対話シェル（[第10章](docs/guide/10-shell.md)）が受け付ける1行は、印字可能なASCIIで最大128バイトです。
 
 今後の計画は[発展ロードマップ](docs/reference/roadmap.md)にあります。
 

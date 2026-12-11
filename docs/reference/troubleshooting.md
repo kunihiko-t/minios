@@ -64,12 +64,14 @@
 
 ## シェル入力が上限を超える
 
-- **症状**：129バイト以上の行で`error: input exceeds 128 bytes`が表示され、Backspaceを押しても実行されない。
-- **診断コマンド**：`cargo test -p minios-kernel --lib shell::line::tests`
+- **症状**：kernelのUART対話シェルでは、129バイト以上の行で`error: input exceeds 128 bytes`が表示され、Backspaceを押しても実行されない。
+  `cargo xtask sh`のuser shellでは、257バイト以上の行で`sh: line too long (max 256 bytes)`が表示され、その行は実行されない。
+- **診断コマンド**：kernelのシェルは`cargo test -p minios-kernel --lib shell::line::tests`、user shellは`cargo xtask test user-shell`
 - **考えられる原因**：長い入力では設計どおりの動作である。
   短い入力でも起きる場合は、容量の計算かCRとLFの処理が退行している。
 - **修正方法**：長い行を短くして再入力する。
-  実装を直す場合も、上限を超えた後のBackspaceで無効状態を解除せず、次のプロンプトで呼ぶ`clear()`だけが戻す個別テストを保つ。
+  kernelのシェルの実装を直す場合も、上限を超えた後のBackspaceで無効状態を解除せず、次のプロンプトで呼ぶ`clear()`だけが戻す個別テストを保つ。
+  user shellの上限を変える場合は、`guest/src/bin/sh.rs`の`LINE_MAX`と、`user-shell`検査の`USER_SHELL_LINE_MAX`を揃える。
 
 ## QEMUプロセスが残る
 
