@@ -254,3 +254,30 @@ fn lfn_names_too_long_for_utf8_fall_back_to_the_alias() {
     // basisは`_`8文字で、tailの分だけ切り詰めたaliasになる。
     assert!(listed.contains(&String::from("______~1")), "{listed:?}");
 }
+
+// Catches a foreign LFN that path resolution cannot take back being listed
+// as is: a name with `/` or `\`, or exactly `.` or `..`, would show up in
+// `ls` yet fail to open (or open another entry), so such an entry must be
+// listed by its 8.3 alias, and that alias must resolve to the same entry.
+#[test]
+fn lfn_names_that_are_not_path_components_fall_back_to_the_alias() {
+    let mut fs = mounted_writable_fixture();
+    let mut scratch = [0u8; 512];
+    let foreign = ["a/b", "x\\y", ".", ".."];
+    for (size, name) in (1u32..).zip(foreign) {
+        let slot = fs.reserve_long_entry(2, name, None, &mut scratch).unwrap();
+        fs.write_long_entry(&slot, name, &mut scratch, |record| {
+            record[11] = 0x20;
+            record[28..32].copy_from_slice(&size.to_le_bytes());
+        })
+        .unwrap();
+    }
+    let listed = names(&mut fs, "");
+    for name in foreign {
+        assert!(!listed.iter().any(|entry| entry == name), "{listed:?}");
+    }
+    for (size, alias) in (1u32..).zip(["A_B~1", "X_Y~1", "_~1", "_~2"]) {
+        assert!(listed.contains(&String::from(alias)), "{listed:?}");
+        assert_eq!(fs.stat(alias).unwrap().size, size, "{alias}");
+    }
+}

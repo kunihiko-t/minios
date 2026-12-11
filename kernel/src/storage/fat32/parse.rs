@@ -239,6 +239,8 @@ impl PendingLfn {
     /// 収集条件が合わなければ8.3名のままにし、どちらでも状態をresetする。
     /// 名前はUCS-2からUTF-8へ直す。制御文字やsurrogateを含む名前と、UTF-8で
     /// 255 byte（`DirEnt`の名前欄）に収まらない名前も8.3名のままにする。
+    /// 一覧に出した名前はpathの要素として引き直せなければならないため、
+    /// `/`か`\`を含む名前と、`.`や`..`そのものも8.3名のままにする。
     pub(super) fn apply(&mut self, entry: &mut DirEntry, record: &[u8]) {
         if self.complete
             && !self.invalid
@@ -265,7 +267,7 @@ impl PendingLfn {
                 ch.encode_utf8(slot);
                 written += ch.len_utf8();
             }
-            if valid {
+            if valid && core::str::from_utf8(&name[..written]).is_ok_and(is_valid_component) {
                 entry.name = name;
                 entry.name_len = written as u8;
             }
