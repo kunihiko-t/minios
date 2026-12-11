@@ -1134,6 +1134,48 @@ mod tests {
     }
 
     #[test]
+    fn run_guarded_reports_a_panicking_task_with_its_message() {
+        let outcome = run_guarded(|| panic!("planted finding"), Duration::from_secs(5));
+        assert!(
+            matches!(&outcome, GuardOutcome::Panic { message } if message == "planted finding"),
+            "{outcome:?}"
+        );
+    }
+
+    /// `cargo xtask fuzz`はdev profileでbuildされる。profileが`panic = "abort"`を
+    /// 指定すると、panicした入力は`run_guarded`のcatch_unwindへ届く前にprocessを
+    /// 止める。findingは保存されず、再現commandも表示されない。testはprofileの
+    /// 指定にかかわらずunwindでbuildされ、上のtestでは気づけないため、profileを
+    /// 書けるfileを直接検査する。
+    #[test]
+    fn cargo_profiles_leave_the_panic_strategy_to_each_target() {
+        let root = crate::workspace_root();
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml"))
+            .expect("must read the workspace manifest");
+        // 読む先を取り違えると空の結果で素通りするため、workspaceの宣言へ届いたことを確かめる。
+        assert!(manifest.contains("[workspace]"), "{manifest}");
+        let config = std::fs::read_to_string(root.join(".cargo/config.toml")).unwrap_or_default();
+        let mut offending = Vec::new();
+        for (file, text) in [("Cargo.toml", &manifest), (".cargo/config.toml", &config)] {
+            let mut table = "";
+            for line in text.lines().map(str::trim) {
+                if line.starts_with('[') {
+                    table = line;
+                } else if table.starts_with("[profile")
+                    && line.split('=').next().map(str::trim) == Some("panic")
+                {
+                    offending.push(format!("{file}: {table} {line}"));
+                }
+            }
+        }
+        assert!(
+            offending.is_empty(),
+            "a profile must not fix the panic strategy; the RISC-V targets already abort, \
+             and `cargo xtask fuzz` needs unwinding to save panicking inputs: {offending:?}"
+        );
+    }
+
+    #[test]
     fn run_rejects_missing_corpus_and_zero_iters() {
         let config = FuzzConfig {
             target: FuzzTarget::Elf,

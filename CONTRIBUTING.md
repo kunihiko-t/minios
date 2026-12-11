@@ -33,6 +33,8 @@ cargo xtask fuzz --target net --iters 200000
 panic、入力あたりtimeout（`--input-timeout`、既定5秒）、allocation上限（`--alloc-cap`、既定16 MiB）の超過だけをfindingとして報告し、parserが返す通常のerrorはfindingに含めません。
 
 findingの入力は`target/fuzz/`に保存され、次のcommandで再現できます。
+panicした入力を`catch_unwind`で捕まえて保存するため、workspaceの`Cargo.toml`は`panic = "abort"`をprofileで指定しません。
+kernelとguestのRISC-V targetは、指定しなくても既定でabortになります。
 
 ```sh
 cargo xtask fuzz --target elf --input target/fuzz/<file>.bin
