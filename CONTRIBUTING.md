@@ -43,6 +43,9 @@ FAT32 volumeは最小でも約32 MiBあるため、使っているsectorだけ�
 書いてよいのはFSInfo（BPBが予約領域内を指し、元の中身がFSInfoか0だけのsector）、全面のFAT、data clusterだけで、それ以外への書き込みと、書いたFAT sectorの位置で面の中身が食い違う状態はpanicとしてfindingになります。
 さらに、操作の前にdosfstoolsの`fsck.fat -n`が受け入れたvolumeは、操作の後にもう一度`fsck.fat`で調べ、問題が報告されればpanicとしてfindingになります。
 終了codeが0でも、自動では直さない問題（LFNのchecksumの不一致など）の報告は問題として扱います。
+harnessが作ったentryは最後にすべて消えるため、entryを作ってrenameし終えた途中のvolumeも`fsck.fat`で調べます。
+同じ時点で、harnessの操作がすべて成功したことと、書いた中身をkernelがそのとおりに読み直せることも求め、元からあるfileも上書きと追記の後に読み直して比べます。
+harnessが使う名前のentryが元からあるvolumeでは、harnessの操作の成功とharnessのfileの読み直しは求めません。
 ただし、終端印（先頭byteが0のrecord）より後ろに生きたrecordを持つdirectoryがあるvolumeは比べません。
 FATの仕様とkernelは終端印より後ろを空きとして読みますが、`fsck.fat`はそこにあるentryも生きたentryとして読むためです。
 そのため`fat32-write`の実行には`fsck.fat`が要ります（`cargo xtask setup`で確認できます）。

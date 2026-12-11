@@ -141,6 +141,7 @@ user heap、時刻と待機、fdの複製、spawnへの引数渡し、user libra
   さらに`fat32-write`は、操作の前にdosfstoolsの`fsck.fat`が受け入れたvolumeを、操作の後にもう一度`fsck.fat`で調べます。
   この検査は、kernelが名前として扱えないentry（OEM文字を含む8.3名や、volume labelの印を持つfile）だけを持つdirectoryを、rmdirやrenameの置換で空とみなして消し、そのentryのclusterを漏らす経路を見つけました。
   directoryが空かは、削除跡、LFN record、`.`、`..`以外のrecordが無いことで判断するようにしました。
+  harnessが作ったentryは最後にすべて消えるため、操作の後の`fsck.fat`はその中身を見られません。そこでentryを作ってrenameし終えた途中のvolumeも`fsck.fat`で調べ、同じ時点でharnessの操作がすべて成功したことと、書いた中身をkernelがそのとおりに読み直せることも求めます。
   `cargo fuzz`依存は持ち込まず、標準libraryだけのrunnerでseed・corpus・replay・入力あたりtimeout・allocation上限を扱います。
   release gateには含めず、手動実行の手順を`CONTRIBUTING.md`へ書いています。
 
