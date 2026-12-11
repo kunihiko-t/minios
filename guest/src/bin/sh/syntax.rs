@@ -271,6 +271,8 @@ pub fn resolve<'a>(name: &'a [u8], buffer: &'a mut [u8; MAX_PATH_LEN]) -> &'a [u
 }
 
 /// `exit [code]`の引数を10進数として読む。
+///
+/// 負の値は負のまま積み上げるため、`$?`が取りうる`i32::MIN`も読める。
 pub fn parse_code(word: &[u8]) -> Option<i32> {
     let (negative, digits) = match word {
         [b'-', rest @ ..] => (true, rest),
@@ -284,9 +286,15 @@ pub fn parse_code(word: &[u8]) -> Option<i32> {
         if !byte.is_ascii_digit() {
             return None;
         }
-        value = value.checked_mul(10)?.checked_add(i32::from(byte - b'0'))?;
+        let digit = i32::from(byte - b'0');
+        value = value.checked_mul(10)?;
+        value = if negative {
+            value.checked_sub(digit)?
+        } else {
+            value.checked_add(digit)?
+        };
     }
-    Some(if negative { -value } else { value })
+    Some(value)
 }
 
 /// 1行に並べたpipelineの区切り。
@@ -682,10 +690,11 @@ mod tests {
         }
     }
 
-    // Catches `exit $?` failing to reproduce a status the shell printed.
+    // Catches `exit $?` failing to reproduce a status the shell printed,
+    // including the most negative code a child can exit with.
     #[test]
     fn exit_codes_round_trip_through_status_text() {
-        for code in [0, 1, 2, 75, 127, 255, -1, i32::MAX] {
+        for code in [0, 1, 2, 75, 127, 255, -1, i32::MAX, i32::MIN] {
             let mut buffer = [0u8; 11];
             let written = format_status(code, &mut buffer);
             assert_eq!(text(written), code.to_string());
