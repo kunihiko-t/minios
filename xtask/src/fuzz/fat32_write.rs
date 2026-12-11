@@ -25,10 +25,20 @@
 //! 満たない端数への書き込みは、panicとしてfindingになる。kernelが書いたFAT
 //! sectorの位置で面の中身が食い違う場合（一面だけへの書き込みや、一面の範囲を
 //! 越えたentryの書き込み）もfindingになる。
+//!
+//! 操作の前にdosfstoolsの`fsck.fat -n`が受け入れたvolumeは、操作の後にもう一度
+//! `fsck.fat`で調べ、問題が報告されればfindingになる。kernelとは別の実装で、
+//! clusterの漏れやdirectory entryの破損を見つけるためである。ただし、終端印
+//! （先頭byteが0のrecord）より後ろに生きたrecordを持つdirectoryがあるvolumeは
+//! 比べない。FATの仕様とkernelは終端印より後ろを空きとして読むが、`fsck.fat`は
+//! そこにあるentryも生きたentryとして読むためである。大きすぎるvolume
+//! （[`FSCK_MAX_SECTORS`]超）も比べない。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use minios_kernel::storage::fat32::{Fat32, FatError};
 use minios_kernel::storage::{SectorReader, SectorWriter};
@@ -46,6 +56,10 @@ const FUZZDIR_FILES: usize = 20;
 const PAYLOAD_LEN: usize = 1300;
 /// 既存のfileへ書く長さ。sectorの境界をまたぐ。
 const PATCH_LEN: usize = 700;
+/// 操作の前後を`fsck.fat`で比べるvolumeの大きさの上限（sector数、512 MiB）。
+/// BPBを変異させた入力は大きなvolumeを宣言でき、`fsck.fat`はFATを丸ごと読む。
+/// 組み込みseedは70,000 sector、corpusのpartitionは278,528 sectorである。
+const FSCK_MAX_SECTORS: u64 = 1 << 20;
 
 /// 入力のrecord列から復元したvolume。
 #[derive(Debug, Default)]
@@ -93,6 +107,14 @@ struct Layout {
     /// data cluster。volumeの末尾にcluster一つに満たないsectorが余れば、
     /// それは含まない。
     data: Range<u64>,
+    /// boot sectorのLBA。partitionがあればその先頭である。
+    boot: u64,
+    /// volumeの最後のsectorの次のLBA（BPBのsector数で決まる）。
+    end: u64,
+    /// root directoryの先頭cluster。
+    root_cluster: u32,
+    /// 1 clusterのsector数。
+    sectors_per_cluster: u64,
 }
 
 impl Layout {
@@ -137,7 +159,94 @@ impl Layout {
             fat: fat_start..data_start,
             fat_sectors,
             data: data_start..data_start + clusters * sectors_per_cluster,
+            boot: start,
+            end: start + volume_sectors,
+            root_cluster: u32::from_le_bytes(bpb[44..48].try_into().expect("4 bytes")),
+            sectors_per_cluster,
         })
+    }
+
+    /// 操作の前後のvolumeを`fsck.fat`で比べられるか。volumeが
+    /// [`FSCK_MAX_SECTORS`]以下で、終端印より後ろに生きたrecordを持つ
+    /// directoryが無いことを求める。
+    fn fsck_comparable(&self, volume: &SparseVolume) -> bool {
+        self.end - self.boot <= FSCK_MAX_SECTORS && !self.has_records_past_an_end_marker(volume)
+    }
+
+    /// rootから辿れるdirectoryのどれかが、終端印（先頭byteが0のrecord）より
+    /// 後ろに、先頭byteが0でないrecordを持つか。FATの仕様とkernelは終端印より
+    /// 後ろを空きとして読み、新しいentryで上書きする。`fsck.fat`はそこにある
+    /// entryも生きたentryとして読むため、上書きされたentryのclusterを漏れと
+    /// して報告してしまう。
+    ///
+    /// 各clusterは一度だけ読む。dataの全clusterを1 bitずつの表で覚えるので、
+    /// 変異したFATがどう繋がっていても、手間と確保はcluster数で抑えられる。
+    fn has_records_past_an_end_marker(&self, volume: &SparseVolume) -> bool {
+        let clusters = (self.data.end - self.data.start) / self.sectors_per_cluster;
+        let mut seen = vec![0u64; clusters.div_ceil(64) as usize];
+        let mut mark = |cluster: u32| {
+            let index = u64::from(cluster) - 2;
+            let (word, bit) = ((index / 64) as usize, 1 << (index % 64));
+            let fresh = seen[word] & bit == 0;
+            seen[word] |= bit;
+            fresh
+        };
+        if !self.is_data_cluster(self.root_cluster) {
+            return false;
+        }
+        mark(self.root_cluster);
+        let mut directories = vec![self.root_cluster];
+        while let Some(first) = directories.pop() {
+            let mut ended = false;
+            let mut cluster = first;
+            loop {
+                let start = self.data.start + u64::from(cluster - 2) * self.sectors_per_cluster;
+                for lba in start..start + self.sectors_per_cluster {
+                    let sector =
+                        volume.sector(u32::try_from(lba).expect("the data is inside the volume"));
+                    for record in sector.as_chunks::<32>().0 {
+                        if record[0] == 0 {
+                            ended = true;
+                        } else if ended {
+                            return true;
+                        } else if record[0] != 0xe5
+                            && record[0] != b'.'
+                            && record[11] != 0x0f
+                            && record[11] & 0x10 != 0
+                        {
+                            let child = u32::from(u16::from_le_bytes([record[20], record[21]]))
+                                << 16
+                                | u32::from(u16::from_le_bytes([record[26], record[27]]));
+                            if self.is_data_cluster(child) && mark(child) {
+                                directories.push(child);
+                            }
+                        }
+                    }
+                }
+                match self.next_cluster(volume, cluster) {
+                    Some(next) if mark(next) => cluster = next,
+                    _ => break,
+                }
+            }
+        }
+        false
+    }
+
+    /// `cluster`がdata clusterの番号か。
+    fn is_data_cluster(&self, cluster: u32) -> bool {
+        let clusters = (self.data.end - self.data.start) / self.sectors_per_cluster;
+        cluster >= 2 && u64::from(cluster - 2) < clusters
+    }
+
+    /// 第1 FATが`cluster`の次として記すcluster。chainの終わりや、data clusterで
+    /// ない値なら`None`を返す。
+    fn next_cluster(&self, volume: &SparseVolume, cluster: u32) -> Option<u32> {
+        let offset = u64::from(cluster) * 4;
+        let lba = u32::try_from(self.fat.start + offset / SECTOR as u64).ok()?;
+        let at = (offset % SECTOR as u64) as usize;
+        let entry = u32::from_le_bytes(volume.sector(lba)[at..at + 4].try_into().expect("4 bytes"));
+        let next = entry & 0x0fff_ffff;
+        self.is_data_cluster(next).then_some(next)
     }
 
     /// kernelが書いたsectorのうち、書いてよい領域の外にある最初のLBA。
@@ -211,12 +320,14 @@ pub(super) fn builtin_seed() -> Vec<u8> {
 
 /// fuzz入力から復元したvolumeへ操作列を流す。操作が返すerrorは無視する。
 /// kernelがFSInfo、FAT、data cluster以外のsectorを書くか、書いたFAT sectorの
-/// 位置で面の中身が食い違えばpanicする。
+/// 位置で面の中身が食い違えばpanicする。操作の前に`fsck.fat`が受け入れた
+/// volumeを、操作の後の`fsck.fat`が拒んでもpanicする。
 pub(super) fn execute(bytes: &[u8]) {
     let mut volume = SparseVolume::from_records(bytes);
     let Some(layout) = Layout::of_mount(&mut volume) else {
         return;
     };
+    let check_after = layout.fsck_comparable(&volume) && fsck_volume(&volume, &layout).is_ok();
     let _ = run_script(&mut volume);
     if let Some(lba) = layout.first_stray_write(&volume.written) {
         panic!(
@@ -226,6 +337,32 @@ pub(super) fn execute(bytes: &[u8]) {
     if let Some(lba) = layout.first_unmirrored_fat_write(&volume) {
         panic!("the kernel wrote FAT sector {lba}, but the FAT copies differ there: {layout:?}");
     }
+    if check_after && let Err(report) = fsck_volume(&volume, &layout) {
+        panic!("fsck.fat accepted the volume before the operations but not after them:\n{report}");
+    }
+}
+
+/// `fsck.fat`のpath。見つからなければpanicする。fuzzのrunnerは始める前に
+/// 見つかることを確かめるので、このpanicはtestが直接呼んだときにだけ起きる。
+fn fsck_program() -> &'static Path {
+    static PROGRAM: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PROGRAM
+        .get_or_init(crate::disk::find_fsck)
+        .as_deref()
+        .unwrap_or_else(|| panic!("{}", crate::tools::missing_fsck_message()))
+}
+
+/// volumeをboot sectorから始まるimageとしてtemp dirへ書き、`fsck.fat -n`で
+/// 調べる。問題があれば`fsck.fat`の報告を返す。imageは調べ終えたら消す。
+fn fsck_volume(volume: &SparseVolume, layout: &Layout) -> Result<(), String> {
+    let first = u32::try_from(layout.boot).expect("the boot sector was read by its LBA");
+    let sectors = volume
+        .sectors
+        .range(first..)
+        .map(|(lba, sector)| (u64::from(*lba) - layout.boot, sector));
+    let image = crate::disk::DiskImage::from_sectors(layout.end - layout.boot, sectors)
+        .unwrap_or_else(|error| panic!("could not write the volume for fsck.fat: {error}"));
+    crate::disk::fsck_with(fsck_program(), image.path())
 }
 
 type Volume<'a> = Fat32<&'a mut SparseVolume>;
@@ -480,6 +617,32 @@ mod tests {
         std::fs::read(&path).expect("the corpus holds the partitioned volume")
     }
 
+    /// FATが4 sectorずつ2面、1 clusterが4 sectorで、volume（LBA 102まで）の
+    /// 末尾に2 sectorの端数が余るlayout。FSInfoは持たない。
+    fn small_layout() -> Layout {
+        Layout {
+            fsinfo: None,
+            fat: 32..40,
+            fat_sectors: 4,
+            data: 40..100,
+            boot: 0,
+            end: 102,
+            root_cluster: 2,
+            sectors_per_cluster: 4,
+        }
+    }
+
+    /// 組み込みseedの`DOCS`（cluster 4、LBA 1112）のslot `index`にある
+    /// recordを`edit`で書き換えた入力。
+    fn builtin_seed_with_docs_record(index: usize, edit: impl FnOnce(&mut [u8])) -> Vec<u8> {
+        let mut volume = SparseVolume::from_records(&builtin_seed());
+        let mut docs = volume.sector(1112);
+        assert_eq!(&docs[..11], b".          ");
+        edit(&mut docs[index * 32..(index + 1) * 32]);
+        volume.sectors.insert(1112, docs);
+        encode_records(volume.sectors.iter().map(|(lba, sector)| (*lba, sector)))
+    }
+
     /// volumeのFATを一面分、上位4 bitを除いたentryの列として読む。
     fn fat_entries(volume: &mut SparseVolume, partition_start: u32, copy: u32) -> Vec<u32> {
         let mut sector = [0u8; SECTOR];
@@ -586,6 +749,8 @@ mod tests {
         assert_eq!(layout.fat, 32..1110);
         assert_eq!(layout.fat_sectors, 539);
         assert_eq!(layout.data, 1110..70_000);
+        assert_eq!((layout.boot, layout.end), (0, 70_000));
+        assert_eq!((layout.root_cluster, layout.sectors_per_cluster), (2, 1));
 
         let layout = Layout::of_mount(&mut SparseVolume::from_records(&corpus_seed()))
             .expect("the corpus image mounts");
@@ -593,6 +758,8 @@ mod tests {
         assert_eq!(layout.fat, 2080..3168);
         assert_eq!(layout.fat_sectors, 544);
         assert_eq!(layout.data, 3168..280_576);
+        assert_eq!((layout.boot, layout.end), (2048, 280_576));
+        assert_eq!((layout.root_cluster, layout.sectors_per_cluster), (2, 4));
     }
 
     /// FSInfoとして書いてよいのは、元の中身がFSInfoか0だけのsectorだけである。
@@ -616,13 +783,9 @@ mod tests {
 
     #[test]
     fn writes_outside_the_layout_are_stray() {
-        // 1 clusterが4 sectorで、volume（LBA 102まで）の末尾に2 sectorの端数が
-        // 余る形。
         let layout = Layout {
             fsinfo: Some(1),
-            fat: 32..40,
-            fat_sectors: 4,
-            data: 40..100,
+            ..small_layout()
         };
         let stray = |lbas: &[u32]| layout.first_stray_write(&lbas.iter().copied().collect());
         assert_eq!(stray(&[1, 32, 39, 40, 99]), None);
@@ -642,12 +805,7 @@ mod tests {
     #[test]
     fn a_fat_sector_written_to_one_copy_only_is_unmirrored() {
         let mut volume = SparseVolume::default();
-        let layout = Layout {
-            fsinfo: None,
-            fat: 32..40,
-            fat_sectors: 4,
-            data: 40..100,
-        };
+        let layout = small_layout();
         // 二面へ同じ内容を書いた位置は揃っている。
         let mut disk = &mut volume;
         disk.write_sector(33, &[1; SECTOR]).unwrap();
@@ -705,5 +863,87 @@ mod tests {
             .filter(|cluster| fat[*cluster] != 0)
             .collect();
         assert_eq!(allocated, chain);
+    }
+    /// 二つのseedは操作の前にも後にも`fsck.fat`を通る。通らなければ、
+    /// 操作の前後を比べる検査はseedの近くで働かない。
+    #[test]
+    fn fsck_accepts_the_seeds_before_and_after_the_script() {
+        for seed in [builtin_seed(), corpus_seed()] {
+            let mut volume = SparseVolume::from_records(&seed);
+            let layout = Layout::of_mount(&mut volume).expect("the seed mounts");
+            assert!(layout.fsck_comparable(&volume));
+            fsck_volume(&volume, &layout).expect("fsck.fat accepts the seed");
+            run_script(&mut volume).expect("the seed mounts");
+            fsck_volume(&volume, &layout).expect("fsck.fat accepts the seed after the script");
+        }
+    }
+
+    /// FATで確保済みなのに、どのentryからも辿れないclusterを`fsck.fat`は
+    /// 報告する。partitionの中のvolumeも、imageの先頭へboot sectorを置いて
+    /// 渡せていることを、corpusのimageで確かめる。
+    #[test]
+    fn fsck_reports_a_cluster_no_entry_points_at() {
+        for seed in [builtin_seed(), corpus_seed()] {
+            let mut volume = SparseVolume::from_records(&seed);
+            let layout = Layout::of_mount(&mut volume).expect("the seed mounts");
+            // cluster 100を、両面のFATで確保済み（chainの終わり）にする。
+            for copy in 0..2 {
+                let lba = (layout.fat.start + copy * layout.fat_sectors) as u32;
+                let mut fat = volume.sector(lba);
+                fat[400..404].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+                volume.sectors.insert(lba, fat);
+            }
+            assert!(fsck_volume(&volume, &layout).is_err());
+        }
+    }
+
+    /// kernelが名前として扱えないentry（OEM文字を含む8.3名、volume labelの
+    /// 印を持つfile）だけを持つdirectoryを、kernelは空とみなして消していた。
+    /// entryのclusterは確保済みのまま残り、`fsck.fat`が操作の後にだけ漏れを
+    /// 報告する。`fsck.fat`は操作の前のvolumeを受け入れるので、この検査が働く。
+    #[test]
+    fn entries_the_kernel_cannot_name_keep_their_directory() {
+        // `PIPECH.ELF`の拡張子の先頭をOEM文字（0xdc）にする。
+        let oem = builtin_seed_with_docs_record(5, |record| record[8] = 0xdc);
+        // `PIPECH.ELF`のattributeへvolume labelの印（0x08）を足す。
+        let label = builtin_seed_with_docs_record(5, |record| record[11] |= 0x08);
+        for input in [oem, label] {
+            let mut volume = SparseVolume::from_records(&input);
+            let layout = Layout::of_mount(&mut volume).expect("the volume mounts");
+            assert!(layout.fsck_comparable(&volume));
+            fsck_volume(&volume, &layout).expect("fsck.fat accepts the volume");
+            execute(&input);
+        }
+    }
+
+    /// 終端印より後ろに生きたrecordが残るvolumeは、`fsck.fat`と比べない。
+    /// `DOCS`のslot 2を終端印にすると、`NOTE.TXT`から後ろのentryは仕様と
+    /// kernelには空きだが、`fsck.fat`には生きたentryである。
+    #[test]
+    fn records_past_an_end_marker_are_not_compared_with_fsck() {
+        for seed in [builtin_seed(), corpus_seed()] {
+            let mut volume = SparseVolume::from_records(&seed);
+            let layout = Layout::of_mount(&mut volume).expect("the seed mounts");
+            assert!(!layout.has_records_past_an_end_marker(&volume));
+        }
+        let input = builtin_seed_with_docs_record(2, |record| record[0] = 0);
+        let mut volume = SparseVolume::from_records(&input);
+        let layout = Layout::of_mount(&mut volume).expect("the volume mounts");
+        assert!(layout.has_records_past_an_end_marker(&volume));
+        assert!(!layout.fsck_comparable(&volume));
+        execute(&input);
+    }
+
+    /// [`FSCK_MAX_SECTORS`]を超えるvolumeは`fsck.fat`へ渡さない。
+    #[test]
+    fn a_volume_over_the_fsck_limit_is_not_compared() {
+        let volume = SparseVolume::default();
+        let layout = small_layout();
+        assert!(layout.fsck_comparable(&volume));
+        let huge = Layout {
+            end: FSCK_MAX_SECTORS + 1,
+            ..small_layout()
+        };
+        assert!(!huge.fsck_comparable(&volume));
     }
 }

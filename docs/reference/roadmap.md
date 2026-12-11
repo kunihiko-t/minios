@@ -137,6 +137,9 @@ user heap、時刻と待機、fdの複製、spawnへの引数渡し、user libra
   `write_range`は、そのようなfileを`CorruptChain`として拒否するようにしました。
   `fat32-write`には、kernelがFSInfo、FAT、data cluster以外のsectorを書いた場合と、書いたFAT sectorの位置で面の中身が食い違う場合をfindingにする検査も加えました。
   この検査は、BPBのFSInfo欄が指すsectorを中身を問わず上書きする経路を見つけました。FSInfo欄がbackup boot sectorを指すvolumeではbackupが壊れるため、kernelはFSInfoか0だけのsectorだけを書き換えるようにしました。
+  さらに`fat32-write`は、操作の前にdosfstoolsの`fsck.fat`が受け入れたvolumeを、操作の後にもう一度`fsck.fat`で調べます。
+  この検査は、kernelが名前として扱えないentry（OEM文字を含む8.3名や、volume labelの印を持つfile）だけを持つdirectoryを、rmdirやrenameの置換で空とみなして消し、そのentryのclusterを漏らす経路を見つけました。
+  directoryが空かは、削除跡、LFN record、`.`、`..`以外のrecordが無いことで判断するようにしました。
   `cargo fuzz`依存は持ち込まず、標準libraryだけのrunnerでseed・corpus・replay・入力あたりtimeout・allocation上限を扱います。
   release gateには含めず、手動実行の手順を`CONTRIBUTING.md`へ書いています。
 

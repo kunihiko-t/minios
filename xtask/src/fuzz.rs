@@ -168,6 +168,8 @@ pub enum FuzzError {
         /// OSのmessage。
         message: String,
     },
+    /// 対象が使うhostのtoolが見つからない。導入方法の案内を持つ。
+    MissingTool(&'static str),
     /// corpus directoryが存在しない。
     MissingCorpus {
         /// 期待したpath。
@@ -200,6 +202,7 @@ impl fmt::Display for FuzzError {
                 path,
                 message,
             } => write!(formatter, "{} {}: {message}", context, path.display()),
+            Self::MissingTool(message) => formatter.write_str(message),
             Self::MissingCorpus { path } => write!(
                 formatter,
                 "fuzz corpus directory not found: {}",
@@ -223,6 +226,11 @@ impl std::error::Error for FuzzError {}
 /// Fuzzを実行する。findingがあれば保存して`FindingFound`を返す。
 pub fn run(config: &FuzzConfig) -> Result<FuzzReport, FuzzError> {
     validate(config)?;
+    // `fat32-write`は操作の前後のvolumeを`fsck.fat`で比べる。見つからない
+    // まま始めると、最初の入力がtoolの不在をfindingとして報告してしまう。
+    if config.target == FuzzTarget::Fat32Write && crate::disk::find_fsck().is_none() {
+        return Err(FuzzError::MissingTool(crate::tools::missing_fsck_message()));
+    }
     if let Some(input) = &config.replay_input {
         return replay(config, input);
     }
