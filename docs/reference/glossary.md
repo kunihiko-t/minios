@@ -37,6 +37,7 @@ release gateは、QEMUを`-smp 1`と`-smp 2`の両方で起動して検査しま
 
 **Inter-Processor Interrupt（IPI）**は、あるhartが別のhartへ送る割り込みです。
 MiniOSはSBIのIPI拡張でsupervisor software割り込みを送り、選べるprocessがなくて`wfi`で眠るhartを、仕事が生まれたときに起こします。
+別のhartで実行中のprocessを`kill`したときにも、そのhartへ送ってU-modeからkernelへ戻らせ、次のtickを待たずに止めます。
 
 ## ISA
 
