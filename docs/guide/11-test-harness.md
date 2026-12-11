@@ -151,6 +151,9 @@ guard pageで止まった診断の後にマーカーが出ることを要求し�
 
 `user-exit`、`payload`、`payload-args`、`payload-stdin`、`file`、`file-fd`、`file-write`、`file-unlink`、`file-seek`、`file-rename`、`file-mkdir`、`file-spawn`、`file-waitpid`、`file-stat`、`file-readdir`、`file-exec`、`file-fdinherit`、`file-pipe`、`user-heap`、`user-sleep`、`user-dup`、`spawn-args`、`user-shell`、`sched`、`sched-io`、`irq-uart`、`irq-blk`、`net-udp`、`net-sock`、`proc-fault`、`proc-kill`、`smp-sched`、`smp-wake`、`smp-stack`は**control frameモード**です。
 MiniContainer control protocolのframeを解析し、Ready、標準出力、標準エラー、Exit、回収診断の順序と内容を検査します。
+harnessはQEMUの出力をbyte列のまま受け取り、frameはそのbyte列から読みます。
+長さが128から255 byteのframeは長さのbyteが0x80以上になり、UTF-8の文字列へ直すと置換文字に変わってframe境界がずれるためです。
+文字列へ直すのは、失敗時の診断と、マーカーモードの行の照合だけです。
 `payload-args`ではmanifestの`name`と二つの`arg=`が、初期スタックの`argv`を通って順番どおり標準出力へ届くことを確認します。
 この経路には標準エラーframeがないため、検証部はReady、三つの標準出力、Exit、回収診断だけを要求します。
 `sched`ではmanifest v2の二つのimageを通常カーネルへ渡し、出力のたびに`yield`するprocessの出力`a1`と`a3`の間に短命processの`b1`が挟まること、二つの`ProcExit`frameが届くこと、回収診断が`switches`を1以上として報告することを要求します。
@@ -190,8 +193,7 @@ test用のkernelは、`sched_b`の`exit`のsyscallでBKLを取る前に、もう
 kernelは溢れたhart自身のstack topからguard pageを求めて診断し、もう一方のhartが別のstack topで`__run_user`へ入っていたことを確かめてから`[MINIOS_TEST] smp-stack: overflow detected`を出します。
 harnessは、溢れの診断とマーカーがGuestError frameで届くこと、`b1`から`b3`が届くこと、`MiniOS kernel trap`が出ないこと、どのprocessの`ProcExit`も届かないことを要求します。
 stack topを全hartで一つの変数に置く実装では、溢れがもう一方のhartのstackと照合され、`MiniOS kernel trap`として報告されます。
-長さが128から255 byteのframeは長さのbyteが0x80以上になり、出力をUTF-8の文字列へ直すと置換文字に変わってframe境界がずれます。
-溢れの診断はこの長さに入るため、harnessはこのtestのframeを、文字列へ直す前のbyte列から読みます。
+溢れの診断のframeは133 byteあり、長さのbyteが0x80以上になるframeの例です。
 
 `cargo xtask test --smp 2 net-udp`のように`--smp 2`を付けると、`smp-*`以外のQEMU testも2 hartのQEMU `virt`で起動します。
 `smp-*`は元から2 hartで起動し、`--smp 1`は付けない場合と同じです。
