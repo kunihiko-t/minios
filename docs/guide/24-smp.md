@@ -288,7 +288,7 @@ pipeline、background job、`kill`を組み合わせて、二つのhartが同時
 - BKLを持ったまま`wfi`で眠る：もう一方のhartのtrap handlerがlockを取れないため、そのhartで実行中のprocessはsyscallからも割り込みからも戻れず、payloadが止まります。
 - `enter_idle`を、BKLを手放した後に呼ぶ：手放してから印を立てるまでの間にもう一方のhartが仕事を作ると、印がまだないためIPIは送られず、仕事は次のtickまで残ります。窓が狭いため`smp-wake`はほとんどの回で通り、testでは見つけにくい誤りです。
 - `on_cpu`を立てる前にBKLを手放す：もう一方のhartが同じprocessを選び、二つのhartが同じcontextとkernel trap stackを同時に使って壊します。
-- `kick_other_hart`で、IPIの送り先のmaskをslotの番号で作る：OpenSBIはどちらのhartからでもkernelを起動し得るため、slotとhart IDは一致するとは限りません。boot hartがhart 1になった回は、IPIが`kill`を呼んだhart自身へ届き、対象は次のtickまで止まりません。boot hartがhart 0の回は通るため、`smp-kill`を何回か実行して確かめます。
+- `kick_other_hart`で、IPIの送り先のmaskをslotの番号で作る：OpenSBIはどちらのhartからでもkernelを起動し得るため、slotとhart IDは一致するとは限りません。boot hartがhart 1になった回は、IPIが`kill`を呼んだhart自身へ届き、対象は次のtickまで止まりません。boot hartがhart 0の回は通るため、`cargo xtask test --repeat 10 smp-kill`のように繰り返して確かめます。
 - 実行中のprocessを`kill`のtrap窓で回収する：対象のhartがまだ使っているkernel trap stackとaddress spaceを解放し、そのhartの次のtrapは解放済みのmemoryへcontextを保存します。
 - 両方のhartで`TICKS`を進める：`clock`が実時間の2倍の速さで進み、`sleep`が指定の半分ほどの時間で戻ります。
 - `sie.SSIE`を立て忘れる：眠っているhartはM-modeの割り込みで起きるため、QEMUでは`smp-wake`が通ります。しかし`wfi`へ入る前にIPIが届いた回は、SSIEのない`wfi`が残った`sip.SSIP`で戻らず、次のtickまで眠ります。SBIの仕様が約束するのはsupervisor software割り込みであり、M-modeを経由しない実装では、IPIで起きる保証そのものがなくなります。

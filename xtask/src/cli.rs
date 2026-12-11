@@ -8,9 +8,7 @@ pub enum Command {
     /// user shell（`SH.ELF`）をboot payloadにして端末から対話的に使う。
     Sh(ShOptions),
     Bundle(BundleOptions),
-    Test(TestFilter),
-    /// `cargo xtask test --smp 2`。QEMU testを2 hartのQEMU `virt`で実行する。
-    TestOnTwoHarts(TestFilter),
+    Test(TestRequest),
     Check,
     Fuzz(FuzzOptions),
 }
@@ -62,6 +60,92 @@ pub struct FuzzOptions {
     /// 指定時はこの一つのfileを変異なしで再生する。
     pub input: Option<PathBuf>,
 }
+
+/// `cargo xtask test`の入力。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TestRequest {
+    pub filter: TestFilter,
+    /// QEMU `virt`のhart数。1か2で、2なら`smp-*`以外のQEMU testも2 hartで起動する。
+    pub harts: usize,
+    /// 計画全体を続けて実行する回数。最初の失敗で止まる。
+    pub repeat: usize,
+}
+
+impl TestRequest {
+    /// `filter`を1 hartで1回だけ実行する要求。
+    pub const fn new(filter: TestFilter) -> Self {
+        Self {
+            filter,
+            harts: 1,
+            repeat: 1,
+        }
+    }
+}
+
+/// `--repeat`の上限。打ち間違えた大きな値で計画を作らないためのもの。
+pub const MAX_TEST_REPEAT: usize = 1000;
+
+/// `cargo xtask test`が受け付けるtest名。helpの一覧と同じ順に並べる。
+pub(crate) const TEST_NAMES: [(&str, TestFilter); 58] = [
+    ("all", TestFilter::All),
+    ("boot", TestFilter::Boot),
+    ("trap", TestFilter::Trap),
+    ("timer", TestFilter::Timer),
+    ("memory", TestFilter::Memory),
+    ("vm", TestFilter::Vm),
+    ("elf", TestFilter::Elf),
+    ("user-entry", TestFilter::UserEntry),
+    ("user-trap", TestFilter::UserTrap),
+    ("user-syscall", TestFilter::UserSyscall),
+    ("user-exit", TestFilter::UserExit),
+    ("kernel-stack", TestFilter::KernelStack),
+    ("fdt", TestFilter::Fdt),
+    ("heap", TestFilter::Heap),
+    ("virtio", TestFilter::Virtio),
+    ("payload", TestFilter::Payload),
+    ("payload-args", TestFilter::PayloadArgs),
+    ("payload-stdin", TestFilter::PayloadStdin),
+    ("file", TestFilter::File),
+    ("file-fd", TestFilter::FileFd),
+    ("file-write", TestFilter::FileWrite),
+    ("file-unlink", TestFilter::FileUnlink),
+    ("file-seek", TestFilter::FileSeek),
+    ("file-rename", TestFilter::FileRename),
+    ("file-mkdir", TestFilter::FileMkdir),
+    ("file-spawn", TestFilter::FileSpawn),
+    ("file-waitpid", TestFilter::FileWaitpid),
+    ("file-stat", TestFilter::FileStat),
+    ("file-readdir", TestFilter::FileReaddir),
+    ("file-exec", TestFilter::FileExec),
+    ("file-fdinherit", TestFilter::FileFdinherit),
+    ("file-pipe", TestFilter::FilePipe),
+    ("user-heap", TestFilter::UserHeap),
+    ("user-sleep", TestFilter::UserSleep),
+    ("user-dup", TestFilter::UserDup),
+    ("spawn-args", TestFilter::SpawnArgs),
+    ("user-shell", TestFilter::UserShell),
+    ("sched", TestFilter::Sched),
+    ("sched-io", TestFilter::SchedIo),
+    ("sched-io-partial", TestFilter::SchedIoPartial),
+    ("irq-uart", TestFilter::IrqUart),
+    ("irq-blk", TestFilter::IrqBlk),
+    ("net-arp", TestFilter::NetArp),
+    ("net-ping", TestFilter::NetPing),
+    ("net-udp", TestFilter::NetUdp),
+    ("net-sock", TestFilter::NetSock),
+    ("proc-fault", TestFilter::ProcFault),
+    ("proc-kill", TestFilter::ProcKill),
+    ("shell", TestFilter::Shell),
+    ("smp-boot", TestFilter::SmpBoot),
+    ("smp-timer", TestFilter::SmpTimer),
+    ("smp-ipi", TestFilter::SmpIpi),
+    ("smp-irq", TestFilter::SmpIrq),
+    ("smp-heap", TestFilter::SmpHeap),
+    ("smp-sched", TestFilter::SmpSched),
+    ("smp-wake", TestFilter::SmpWake),
+    ("smp-stack", TestFilter::SmpStack),
+    ("smp-kill", TestFilter::SmpKill),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestFilter {
@@ -143,7 +227,7 @@ pub fn help() -> &'static str {
   cargo xtask sh [--disk <path>] [--smp <1|2>]\n\
   cargo xtask bundle [--name <name>] [--arg <value>]... [--output <path>]\n\
   cargo xtask bundle --image <guest-bin> [--image <guest-bin>]... [--output <path>]\n\
-  cargo xtask test [--smp <1|2>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill]\n\
+  cargo xtask test [--smp <1|2>] [--repeat <n>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill]\n\
   cargo xtask check\n\
   cargo xtask fuzz --target <fat32|elf|boot-payload|net> [--seed <n>] [--iters <n>] [--max-bytes <n>] [--input-timeout <secs>] [--time-limit <secs>] [--alloc-cap <n>] [--corpus <dir>] [--output <dir>]\n\
   cargo xtask fuzz --target <fat32|elf|boot-payload|net> --input <file>"
@@ -155,173 +239,8 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
         [command] if command == "build" => Ok(Command::Build),
         [command] if command == "run" => Ok(Command::Run),
         [command, options @ ..] if command == "sh" => parse_sh_options(options).map(Command::Sh),
-        [command, flag, rest @ ..] if command == "test" && flag == "--smp" => parse_smp_test(rest),
-        [command] if command == "test" => Ok(Command::Test(TestFilter::All)),
-        [command, test] if command == "test" && test == "all" => Ok(Command::Test(TestFilter::All)),
-        [command, test] if command == "test" && test == "boot" => {
-            Ok(Command::Test(TestFilter::Boot))
-        }
-        [command, test] if command == "test" && test == "trap" => {
-            Ok(Command::Test(TestFilter::Trap))
-        }
-        [command, test] if command == "test" && test == "timer" => {
-            Ok(Command::Test(TestFilter::Timer))
-        }
-        [command, test] if command == "test" && test == "memory" => {
-            Ok(Command::Test(TestFilter::Memory))
-        }
-        [command, test] if command == "test" && test == "vm" => Ok(Command::Test(TestFilter::Vm)),
-        [command, test] if command == "test" && test == "elf" => Ok(Command::Test(TestFilter::Elf)),
-        [command, test] if command == "test" && test == "user-entry" => {
-            Ok(Command::Test(TestFilter::UserEntry))
-        }
-        [command, test] if command == "test" && test == "user-trap" => {
-            Ok(Command::Test(TestFilter::UserTrap))
-        }
-        [command, test] if command == "test" && test == "user-syscall" => {
-            Ok(Command::Test(TestFilter::UserSyscall))
-        }
-        [command, test] if command == "test" && test == "user-exit" => {
-            Ok(Command::Test(TestFilter::UserExit))
-        }
-        [command, test] if command == "test" && test == "kernel-stack" => {
-            Ok(Command::Test(TestFilter::KernelStack))
-        }
-        [command, test] if command == "test" && test == "fdt" => Ok(Command::Test(TestFilter::Fdt)),
-        [command, test] if command == "test" && test == "heap" => {
-            Ok(Command::Test(TestFilter::Heap))
-        }
-        [command, test] if command == "test" && test == "virtio" => {
-            Ok(Command::Test(TestFilter::Virtio))
-        }
-        [command, test] if command == "test" && test == "payload" => {
-            Ok(Command::Test(TestFilter::Payload))
-        }
-        [command, test] if command == "test" && test == "payload-args" => {
-            Ok(Command::Test(TestFilter::PayloadArgs))
-        }
-        [command, test] if command == "test" && test == "payload-stdin" => {
-            Ok(Command::Test(TestFilter::PayloadStdin))
-        }
-        [command, test] if command == "test" && test == "file" => {
-            Ok(Command::Test(TestFilter::File))
-        }
-        [command, test] if command == "test" && test == "file-fd" => {
-            Ok(Command::Test(TestFilter::FileFd))
-        }
-        [command, test] if command == "test" && test == "file-write" => {
-            Ok(Command::Test(TestFilter::FileWrite))
-        }
-        [command, test] if command == "test" && test == "file-unlink" => {
-            Ok(Command::Test(TestFilter::FileUnlink))
-        }
-        [command, test] if command == "test" && test == "file-seek" => {
-            Ok(Command::Test(TestFilter::FileSeek))
-        }
-        [command, test] if command == "test" && test == "file-rename" => {
-            Ok(Command::Test(TestFilter::FileRename))
-        }
-        [command, test] if command == "test" && test == "file-mkdir" => {
-            Ok(Command::Test(TestFilter::FileMkdir))
-        }
-        [command, test] if command == "test" && test == "file-spawn" => {
-            Ok(Command::Test(TestFilter::FileSpawn))
-        }
-        [command, test] if command == "test" && test == "file-waitpid" => {
-            Ok(Command::Test(TestFilter::FileWaitpid))
-        }
-        [command, test] if command == "test" && test == "file-stat" => {
-            Ok(Command::Test(TestFilter::FileStat))
-        }
-        [command, test] if command == "test" && test == "file-readdir" => {
-            Ok(Command::Test(TestFilter::FileReaddir))
-        }
-        [command, test] if command == "test" && test == "file-exec" => {
-            Ok(Command::Test(TestFilter::FileExec))
-        }
-        [command, test] if command == "test" && test == "file-fdinherit" => {
-            Ok(Command::Test(TestFilter::FileFdinherit))
-        }
-        [command, test] if command == "test" && test == "file-pipe" => {
-            Ok(Command::Test(TestFilter::FilePipe))
-        }
-        [command, test] if command == "test" && test == "user-heap" => {
-            Ok(Command::Test(TestFilter::UserHeap))
-        }
-        [command, test] if command == "test" && test == "user-sleep" => {
-            Ok(Command::Test(TestFilter::UserSleep))
-        }
-        [command, test] if command == "test" && test == "user-dup" => {
-            Ok(Command::Test(TestFilter::UserDup))
-        }
-        [command, test] if command == "test" && test == "spawn-args" => {
-            Ok(Command::Test(TestFilter::SpawnArgs))
-        }
-        [command, test] if command == "test" && test == "user-shell" => {
-            Ok(Command::Test(TestFilter::UserShell))
-        }
-        [command, test] if command == "test" && test == "sched" => {
-            Ok(Command::Test(TestFilter::Sched))
-        }
-        [command, test] if command == "test" && test == "sched-io" => {
-            Ok(Command::Test(TestFilter::SchedIo))
-        }
-        [command, test] if command == "test" && test == "sched-io-partial" => {
-            Ok(Command::Test(TestFilter::SchedIoPartial))
-        }
-        [command, test] if command == "test" && test == "irq-uart" => {
-            Ok(Command::Test(TestFilter::IrqUart))
-        }
-        [command, test] if command == "test" && test == "irq-blk" => {
-            Ok(Command::Test(TestFilter::IrqBlk))
-        }
-        [command, test] if command == "test" && test == "net-arp" => {
-            Ok(Command::Test(TestFilter::NetArp))
-        }
-        [command, test] if command == "test" && test == "net-ping" => {
-            Ok(Command::Test(TestFilter::NetPing))
-        }
-        [command, test] if command == "test" && test == "net-udp" => {
-            Ok(Command::Test(TestFilter::NetUdp))
-        }
-        [command, test] if command == "test" && test == "net-sock" => {
-            Ok(Command::Test(TestFilter::NetSock))
-        }
-        [command, test] if command == "test" && test == "proc-fault" => {
-            Ok(Command::Test(TestFilter::ProcFault))
-        }
-        [command, test] if command == "test" && test == "proc-kill" => {
-            Ok(Command::Test(TestFilter::ProcKill))
-        }
-        [command, test] if command == "test" && test == "smp-boot" => {
-            Ok(Command::Test(TestFilter::SmpBoot))
-        }
-        [command, test] if command == "test" && test == "shell" => {
-            Ok(Command::Test(TestFilter::Shell))
-        }
-        [command, test] if command == "test" && test == "smp-timer" => {
-            Ok(Command::Test(TestFilter::SmpTimer))
-        }
-        [command, test] if command == "test" && test == "smp-ipi" => {
-            Ok(Command::Test(TestFilter::SmpIpi))
-        }
-        [command, test] if command == "test" && test == "smp-irq" => {
-            Ok(Command::Test(TestFilter::SmpIrq))
-        }
-        [command, test] if command == "test" && test == "smp-heap" => {
-            Ok(Command::Test(TestFilter::SmpHeap))
-        }
-        [command, test] if command == "test" && test == "smp-sched" => {
-            Ok(Command::Test(TestFilter::SmpSched))
-        }
-        [command, test] if command == "test" && test == "smp-wake" => {
-            Ok(Command::Test(TestFilter::SmpWake))
-        }
-        [command, test] if command == "test" && test == "smp-stack" => {
-            Ok(Command::Test(TestFilter::SmpStack))
-        }
-        [command, test] if command == "test" && test == "smp-kill" => {
-            Ok(Command::Test(TestFilter::SmpKill))
+        [command, options @ ..] if command == "test" => {
+            parse_test_options(options).map(Command::Test)
         }
         [command] if command == "check" => Ok(Command::Check),
         [command, options @ ..] if command == "bundle" => {
@@ -335,32 +254,75 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
     }
 }
 
-/// `test --smp <harts> [filter]`の`--smp`以降をparseする。hart数は1か2で、
-/// 1は`--smp`なしと同じである。filterの規則は`test`と同じである。
-fn parse_smp_test(rest: &[String]) -> Result<Command, CliError> {
-    let Some((harts, filter)) = rest.split_first() else {
-        return Err(CliError::InvalidTestOptions(
-            "--smp requires a hart count (1 or 2)".to_owned(),
-        ));
-    };
-    let mut args = vec!["test".to_owned()];
-    args.extend_from_slice(filter);
-    let filter = match parse(&args) {
-        Ok(Command::Test(filter)) => filter,
-        Ok(_) => {
-            return Err(CliError::InvalidTestOptions(
-                "duplicate test option: --smp".to_owned(),
-            ));
+/// `test`以降をparseする。`--smp <1|2>`と`--repeat <n>`はそれぞれ一回まで、
+/// test名の前後どちらにも置ける。test名は一つまでで、省略は`all`と同じである。
+fn parse_test_options(options: &[String]) -> Result<TestRequest, CliError> {
+    let invalid = CliError::InvalidTestOptions;
+    let mut request = TestRequest::new(TestFilter::All);
+    let mut seen_smp = false;
+    let mut seen_repeat = false;
+    let mut seen_name = false;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        match option.as_str() {
+            "--smp" if seen_smp => {
+                return Err(invalid("duplicate test option: --smp".to_owned()));
+            }
+            "--smp" => {
+                seen_smp = true;
+                let Some(value) = options.next() else {
+                    return Err(invalid("--smp requires a hart count (1 or 2)".to_owned()));
+                };
+                request.harts = match value.as_str() {
+                    "1" => 1,
+                    "2" => 2,
+                    _ => {
+                        return Err(invalid(format!("--smp expects 1 or 2 harts, got {value}")));
+                    }
+                };
+            }
+            "--repeat" if seen_repeat => {
+                return Err(invalid("duplicate test option: --repeat".to_owned()));
+            }
+            "--repeat" => {
+                seen_repeat = true;
+                let Some(value) = options.next() else {
+                    return Err(invalid(format!(
+                        "--repeat requires a count (1 to {MAX_TEST_REPEAT})"
+                    )));
+                };
+                request.repeat = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|count| (1..=MAX_TEST_REPEAT).contains(count))
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "--repeat expects a count from 1 to {MAX_TEST_REPEAT}, got {value}"
+                        ))
+                    })?;
+            }
+            option if option.starts_with("--") => {
+                return Err(invalid(format!("unknown test option: {option}")));
+            }
+            name if seen_name => {
+                return Err(invalid(format!("unexpected test argument: {name}")));
+            }
+            name => {
+                seen_name = true;
+                request.filter =
+                    test_filter(name).ok_or_else(|| invalid(format!("unknown test: {name}")))?;
+            }
         }
-        Err(error) => return Err(error),
-    };
-    match harts.as_str() {
-        "1" => Ok(Command::Test(filter)),
-        "2" => Ok(Command::TestOnTwoHarts(filter)),
-        _ => Err(CliError::InvalidTestOptions(format!(
-            "--smp expects 1 or 2 harts, got {harts}"
-        ))),
     }
+    Ok(request)
+}
+
+/// test名に対応する`TestFilter`。知らない名前は`None`である。
+fn test_filter(name: &str) -> Option<TestFilter> {
+    TEST_NAMES
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|&(_, filter)| filter)
 }
 
 /// `sh`以降のoption列をparseする。`--disk <path>`と`--smp <1|2>`を
@@ -562,10 +524,13 @@ mod tests {
             parse(&owned(&["sh", "--keep"])),
             Err(CliError::InvalidShOptions(_))
         ));
-        assert_eq!(parse(&owned(&["test"])), Ok(Command::Test(TestFilter::All)));
+        assert_eq!(
+            parse(&owned(&["test"])),
+            Ok(Command::Test(TestRequest::new(TestFilter::All)))
+        );
         assert_eq!(
             parse(&owned(&["test", "timer"])),
-            Ok(Command::Test(TestFilter::Timer))
+            Ok(Command::Test(TestRequest::new(TestFilter::Timer)))
         );
         assert_eq!(parse(&owned(&["check"])), Ok(Command::Check));
         assert_eq!(
@@ -716,29 +681,69 @@ mod tests {
             (vec!["test", "smp-stack"], TestFilter::SmpStack),
             (vec!["test", "smp-kill"], TestFilter::SmpKill),
         ] {
-            assert_eq!(parse(&owned(&args)), Ok(Command::Test(expected)));
+            assert_eq!(
+                parse(&owned(&args)),
+                Ok(Command::Test(TestRequest::new(expected)))
+            );
         }
     }
 
     #[test]
-    fn parses_the_hart_count_before_the_test_filter() {
+    fn parses_hart_count_and_repeat_around_the_test_filter() {
+        let request = |filter, harts, repeat| {
+            Ok(Command::Test(TestRequest {
+                filter,
+                harts,
+                repeat,
+            }))
+        };
         assert_eq!(
             parse(&owned(&["test", "--smp", "2"])),
-            Ok(Command::TestOnTwoHarts(TestFilter::All))
+            request(TestFilter::All, 2, 1)
         );
         assert_eq!(
             parse(&owned(&["test", "--smp", "2", "net-udp"])),
-            Ok(Command::TestOnTwoHarts(TestFilter::NetUdp))
+            request(TestFilter::NetUdp, 2, 1)
         );
         assert_eq!(
             parse(&owned(&["test", "--smp", "1", "boot"])),
-            Ok(Command::Test(TestFilter::Boot))
+            request(TestFilter::Boot, 1, 1)
+        );
+        assert_eq!(
+            parse(&owned(&["test", "--repeat", "5", "smp-kill"])),
+            request(TestFilter::SmpKill, 1, 5)
+        );
+        // optionはtest名の前後どちらにも、どの順にも置ける。
+        for args in [
+            &["test", "--smp", "2", "--repeat", "10", "boot"][..],
+            &["test", "--repeat", "10", "--smp", "2", "boot"][..],
+            &["test", "boot", "--smp", "2", "--repeat", "10"][..],
+            &["test", "--repeat", "10", "boot", "--smp", "2"][..],
+        ] {
+            assert_eq!(
+                parse(&owned(args)),
+                request(TestFilter::Boot, 2, 10),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            parse(&owned(&["test", "--repeat", "1000"])),
+            request(TestFilter::All, 1, MAX_TEST_REPEAT)
         );
         for args in [
             &["test", "--smp"][..],
             &["test", "--smp", "3", "boot"][..],
             &["test", "--smp", "two"][..],
             &["test", "--smp", "2", "--smp", "2", "boot"][..],
+            &["test", "--repeat"][..],
+            &["test", "--repeat", "0", "boot"][..],
+            &["test", "--repeat", "1001", "boot"][..],
+            &["test", "--repeat", "-1", "boot"][..],
+            &["test", "--repeat", "many", "boot"][..],
+            &["test", "--repeat", "2", "--repeat", "2", "boot"][..],
+            &["test", "--forever", "boot"][..],
+            &["test", "boot", "trap"][..],
+            &["test", "bogus"][..],
         ] {
             assert!(
                 matches!(parse(&owned(args)), Err(CliError::InvalidTestOptions(_))),
@@ -747,7 +752,9 @@ mod tests {
         }
         assert_eq!(
             parse(&owned(&["test", "--smp", "2", "bogus"])),
-            Err(CliError::UnknownCommand("test".to_owned()))
+            Err(CliError::InvalidTestOptions(
+                "unknown test: bogus".to_owned()
+            ))
         );
     }
 
@@ -770,11 +777,16 @@ mod tests {
             "cargo xtask run",
             "cargo xtask bundle [--name <name>] [--arg <value>]... [--output <path>]",
             "cargo xtask bundle --image <guest-bin> [--image <guest-bin>]... [--output <path>]",
-            "cargo xtask test [--smp <1|2>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill]",
+            "cargo xtask test [--smp <1|2>] [--repeat <n>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill]",
             "cargo xtask check",
         ] {
             assert!(help.contains(command), "missing help entry: {command}");
         }
+        let names: Vec<&str> = TEST_NAMES.iter().map(|(name, _)| *name).collect();
+        assert!(
+            help.contains(&format!("[{}]", names.join("|"))),
+            "the help must list every test name in table order"
+        );
     }
 
     #[test]

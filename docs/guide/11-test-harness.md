@@ -28,7 +28,7 @@ cargo xtask build
 cargo xtask run
 cargo xtask sh [--disk <path>] [--smp <1|2>]
 cargo xtask bundle [--name <name>] [--arg <value>]... [--output <path>]
-cargo xtask test [--smp <1|2>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill]
+cargo xtask test [--smp <1|2>] [--repeat <n>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill]
 cargo xtask check
 ```
 
@@ -209,6 +209,9 @@ marker modeのtestではsecondary hartはSBI HSMで止まったまま残るた�
 hart 1から起動した回では、PLICのcontextやhart番号をhart 0に固定した実装が失敗します。
 `check`の最後の段階（QEMU tests on two harts）は、1 hartで通した全QEMU testを同じ順に2 hartでもう一度実行し、testごとの結果とOpenSBIが起動したhartを1行ずつ表示します。
 どのhartから起動するかは回ごとに変わるため、hart 1からの起動は実行を重ねて覆います。
+`--repeat <n>`を付けると、選んだtestの計画全体をn回（1から1000）続けて実行し、最初の失敗で止まります。
+`cargo xtask test --smp 2 --repeat 10 boot`のように使うと、hart 1から起動する回を含めて同じtestを確かめられます。各回の出力には、OpenSBIのbannerの`Boot HART ID`が含まれます。
+optionは`--smp`と`--repeat`のどちらもtest名の前後どちらにも置けますが、それぞれ一回までです。
 `file`ではfile_read guestのimageをpayload loaderとvirtio-blk diskの両方とともに起動し、guestが`read_file` syscallで`DOCS/NOTE.TXT`を読んで内容を標準出力へ出し、終了コード42を返すことを要求します。
 `file-fd`ではfile_fd guestが同じfileを`open`して分割`read`でoffsetを進め、EOF、二重`close`と未割り当てfdの`EBADF`、存在しないfileの`ENOENT`を確かめてから終了コード42を返すことを要求します。
 `file-write`ではfile_write guestが`GUEST.TXT`を`create`して内容を`write`し、閉じてから`open`で読み直して内容を往復させます。
