@@ -49,6 +49,13 @@ MiniOSはSBIのIPI拡張でsupervisor software割り込みを送り、選べるp
 **Memory-Mapped I/O（MMIO）**は、機器のレジスターを物理アドレスへ割り当てる方式です。
 UARTのベースアドレス`0x1000_0000`はRAMではなく、その読み書きが機器への操作になります。
 
+## next hop
+
+**next hop**は、IPv4 packetを載せたethernet frameを最初に受け取るhostです。
+宛先がsubnet maskで決まる自分のsubnetにあれば宛先自身、subnetの外にあればdefault gatewayです。
+IP headerの宛先は最終的な宛先のままで、ethernetの宛先MACだけがnext hopのものになります。
+MiniOSのnetwork stackは`Ipv4Config::next_hop`でnext hopを選び、QEMU user-netでは`10.0.2.0/24`の外の宛先をgatewayの`10.0.2.2`へ渡します（[第25章](../guide/25-interrupts-and-network.md)）。
+
 ## OpenSBI
 
 **OpenSBI**は、RISC-V Supervisor Binary Interfaceのファームウェア実装です。

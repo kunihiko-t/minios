@@ -265,6 +265,7 @@ pipeのread端への`read`は、bufferにdataがあれば読んでbyte数を返�
 socket indexは呼び出したprocessに所有され、他のprocessのindexへの`sendto`/`recvfrom`は`EBADF`を返します。fdと同じくprocess終了時に所有socketは自動的に閉じられ、indexは再利用されます。
 `sendto`と`recvfrom`の`a3`は`SOCKADDR_LEN`（8）byteの`SockAddr`を指します。`SockAddr`はlittle-endianで、先頭4 byteがIPv4 addressをdotted-quad順の整数として持つ`ip`（`10.0.2.15`なら`0x0A00020F`）、次の2 byteが`port`、末尾2 byteが予約の0です。
 `sendto`の`a2`は`MAX_READ_LEN`（4,096）以下でなければ`EINVAL`、組み立てたframeが1 ethernet frame（1,514 byte）に収まらないdatagramも`EINVAL`です。`a1`のpayloadと`a3`の`sockaddr`はともに読み取り可能であることを要求し、どちらかが読めなければ`EFAULT`です。
+`sendto`の宛先は、wireへ出せるunicastのIPv4 addressでなければ`EINVAL`です。対象は`0.0.0.0/8`、`127.0.0.0/8`、`224.0.0.0/4`、`240.0.0.0/4`（`255.255.255.255`を含む）、guestのsubnet `10.0.2.0/24`のnetwork addressとbroadcast、guest自身の`10.0.2.15`で、このときframeは1つも送りません。subnetの外の宛先へのdatagramは、IP headerの宛先をそのままに、gateway `10.0.2.2`のMACへ送ります。宛先（subnetの外ならgateway）のMACをARPで解決できないときと、network deviceが送受信に失敗したときは`EIO`です。
 `recvfrom`は受信queueから1 datagramを取り出し、`a1`へ最大`a2` byteのpayload、`a3`へ送信元の`SockAddr`を書き戻します。受信byte数より長いdatagramは`a2`で切り詰められ、残りは捨てられます。stackは着信datagramを`MAX_DATAGRAM_LEN`（512）byteで切り詰めてqueueへ積むため、それより長いpayloadは到着時点で既に欠けています。`a2` + `SOCKADDR_LEN`が`MAX_READ_LEN`を越える指定は`EINVAL`です。`a1`の`a2` byteと`a3`の8 byteはともに書き込み可能であることを要求し、queueが空なら`waitpid`やpipeと同じく`sepc`がecallへ戻されてcallerがblockし、virtio-netの受信割り込みで起きた後に同じecallが再実行されてdatagramを返します。
 `recvfrom`のblock待ちはstorageの`BlockedOnIo`と同じ起床経路を使い、virtio-netのused-buffer割り込みがPLIC経由でclaimされるとwakeします。
 network deviceが見つからない場合の`ENODEV`は`socket`の初回probeで確定し、以後の`sendto`/`recvfrom`でも同じerrnoが返ります。未割り当てのsocket indexへの操作は`EBADF`です。
@@ -294,7 +295,7 @@ runnableなprocessがほかになければ、呼び出し側がすぐに再び�
 | 値 | 名前 | 条件 |
 | ---: | --- | --- |
 | `-2` | `ENOENT` | fileが存在しない |
-| `-5` | `EIO` | storageの読み取りまたはfilesystem構造の失敗 |
+| `-5` | `EIO` | storageの読み取りまたはfilesystem構造の失敗、`sendto`のARP解決の時間切れ、network deviceの送受信の失敗 |
 | `-9` | `EBADF` | fd tableの範囲外のfile descriptor、未割り当てfdへの`read`/`write`/`pread`/`pwrite`/`lseek`/`close`/`fstat`/`dup2`、範囲外の`newfd`への`dup2`、未割り当てか範囲外のfdへの`fcntl`、console入力への`write`とconsole出力への`read`、writable fdへの`read`/`pread`、read-only fdへの`write`/`pwrite`、pipeのread端への`write`とwrite端への`read`、`unlink`や`rename`の置き換えで失効したfdへの操作、未割り当てまたは他process所有のsocket indexへの`sendto`/`recvfrom` |
 | `-10` | `ECHILD` | `waitpid`の対象が自分自身・存在しない・reap済み・異常終了でstatusを持たない、`kill`の対象が存在しない |
 | `-11` | `EAGAIN` | pipeの`read`/`write`や`recvfrom`が条件未達でcallerをblockへ移したことを示すkernel内部のsignal。dispatchがecallを巻き戻して再実行するためguestへは返らない |
@@ -304,7 +305,7 @@ runnableなprocessがほかになければ、呼び出し側がすぐに再び�
 | `-19` | `ENODEV` | block deviceやnetwork deviceが見つからない、RTCを持たないmachineでの`realtime` |
 | `-20` | `ENOTDIR` | パス途中の要素がfileである、`rmdir`の対象がfileである、`rename`でdirectoryをfileへ改名しようとした |
 | `-21` | `EISDIR` | `read_file`や`create`、`unlink`、`spawn`の対象がdirectoryである |
-| `-22` | `EINVAL` | `fcntl`の未知のcommandや`FD_CLOEXEC`以外のflag bit、4 KiBを超える入出力長、256 byteを超えるpath、UTF-8でないpath、無効なパス要素、FATが禁じる文字・制御文字・BMP外の文字を含む作成名、file sizeを越えるwrite offset、負になる`lseek`結果や未知のwhence、directoryを自身または子孫の中へ移す`rename`、`spawn`の対象がELFとして受理できない、`spawn`の`argc`の上限超過、上限を超えるかNULを含むかUTF-8でない`spawn`のargv文字列、`waitpid`のwait連鎖が呼び出し側へ戻るcycle、heap先頭より下へ戻す`sbrk`、`kill`の対象が自分自身、`sendto`/`recvfrom`の上限を超える長さ |
+| `-22` | `EINVAL` | `fcntl`の未知のcommandや`FD_CLOEXEC`以外のflag bit、4 KiBを超える入出力長、256 byteを超えるpath、UTF-8でないpath、無効なパス要素、FATが禁じる文字・制御文字・BMP外の文字を含む作成名、file sizeを越えるwrite offset、負になる`lseek`結果や未知のwhence、directoryを自身または子孫の中へ移す`rename`、`spawn`の対象がELFとして受理できない、`spawn`の`argc`の上限超過、上限を超えるかNULを含むかUTF-8でない`spawn`のargv文字列、`waitpid`のwait連鎖が呼び出し側へ戻るcycle、heap先頭より下へ戻す`sbrk`、`kill`の対象が自分自身、`sendto`/`recvfrom`の上限を超える長さ、unicastで送れない`sendto`の宛先 |
 | `-24` | `EMFILE` | processの同時open数（fd 0、1、2とは別に16個）を超えた。pipeの両端もこのtableのslotを使う。socket table（4個）が満杯 |
 | `-28` | `ENOSPC` | freeなclusterやdirectory entryが残っていない |
 | `-29` | `ESPIPE` | pipe fdとconsole entryへの`lseek`/`pread`/`pwrite` |

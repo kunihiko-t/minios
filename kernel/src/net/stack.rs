@@ -8,7 +8,8 @@
 //! - 自分宛ICMP echo request → replyを返す
 //! - 自分宛UDP datagram → dst_portのsocket queueへ積む
 //!
-//! 送信はARPで宛先MACを解決してからethernet+IPv4でwrapする。
+//! 送信は宛先からnext hop（同じsubnetなら宛先自身、外ならgateway）を選び、
+//! そのMACをARPで解決してからethernet+IPv4でwrapする。
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -18,7 +19,7 @@ use crate::net::arp::{
     parse_request,
 };
 use crate::net::icmp::{build_echo_reply, encode_echo_request, parse_echo};
-use crate::net::ipv4::{PROTO_ICMP, PROTO_UDP, encode_packet, parse_packet};
+use crate::net::ipv4::{Ipv4Config, PROTO_ICMP, PROTO_UDP, encode_packet, parse_packet};
 use crate::net::udp::{encode_datagram, parse_datagram};
 use crate::net::virtio_net::{ETH_FRAME_MAX, NetError};
 
@@ -60,6 +61,8 @@ pub enum StackError {
     BadSocket,
     /// 空きsocketが無い。
     NoSocket,
+    /// wireへ出せるunicastの宛先ではない（`Ipv4Config::next_hop`が`None`）。
+    InvalidDestination,
 }
 
 impl From<NetError> for StackError {
@@ -125,8 +128,9 @@ impl UdpSocket {
 
 pub struct Stack<L: Link> {
     link: L,
-    our_ip: [u8; 4],
-    /// 解決済みの`(ip, mac)`。QEMU user-netでは事実上gateway一つで足りる。
+    config: Ipv4Config,
+    /// 解決済みの`(ip, mac)`。subnetの外への送信もgatewayのMACを使うため、
+    /// QEMU user-netでは事実上gateway一つで足りる。
     arp_cache: Option<([u8; 4], [u8; 6])>,
     /// poll中に受け取ったecho replyの`(src_ip, id, seq)`。`ping`が待つ。
     echo_seen: Option<([u8; 4], u16, u16)>,
@@ -141,10 +145,10 @@ pub struct Stack<L: Link> {
 }
 
 impl<L: Link> Stack<L> {
-    pub fn new(link: L, our_ip: [u8; 4]) -> Self {
+    pub fn new(link: L, config: Ipv4Config) -> Self {
         Self {
             link,
-            our_ip,
+            config,
             arp_cache: None,
             echo_seen: None,
             sockets: vec![None; MAX_SOCKETS].into_boxed_slice(),
@@ -155,7 +159,7 @@ impl<L: Link> Stack<L> {
     }
 
     pub fn our_ip(&self) -> [u8; 4] {
-        self.our_ip
+        self.config.address
     }
 
     pub fn our_mac(&self) -> [u8; 6] {
@@ -198,7 +202,12 @@ impl<L: Link> Stack<L> {
             return Ok(mac);
         }
         let mut request = [0u8; ARP_FRAME_LEN];
-        encode_request(&mut request, self.link.mac(), self.our_ip, target_ip);
+        encode_request(
+            &mut request,
+            self.link.mac(),
+            self.config.address,
+            target_ip,
+        );
         // requestは2回投げておく。1回で届かないpacket dropに備えて。
         for _ in 0..2 {
             self.link.transmit(&request)?;
@@ -218,6 +227,16 @@ impl<L: Link> Stack<L> {
         }
     }
 
+    /// `dst_ip`宛のframeを渡すnext hopを選び、そのMACを解決する。
+    /// 同じsubnetの宛先なら宛先自身、外ならgatewayのMACである。
+    fn resolve_next_hop(&mut self, dst_ip: [u8; 4]) -> Result<[u8; 6], StackError> {
+        let next_hop = self
+            .config
+            .next_hop(dst_ip)
+            .ok_or(StackError::InvalidDestination)?;
+        self.resolve(next_hop)
+    }
+
     /// ethernet+IPv4でwrapして`payload`を送る。
     fn send_ipv4(
         &mut self,
@@ -228,7 +247,7 @@ impl<L: Link> Stack<L> {
     ) -> Result<(), StackError> {
         let ip_len = encode_packet(
             &mut self.tx_scratch[ETH_HEADER_LEN..],
-            self.our_ip,
+            self.config.address,
             dst_ip,
             protocol,
             payload,
@@ -258,9 +277,10 @@ impl<L: Link> Stack<L> {
                 }) = parse_reply(frame, &self.link.mac())
                 {
                     self.arp_cache = Some((sender_ip, sender_mac));
-                } else if let Some(_sender) = parse_request(frame, self.our_ip) {
+                } else if let Some(_sender) = parse_request(frame, self.config.address) {
                     let mut reply = [0u8; ARP_FRAME_LEN];
-                    if let Some(len) = build_reply(frame, self.link.mac(), self.our_ip, &mut reply)
+                    if let Some(len) =
+                        build_reply(frame, self.link.mac(), self.config.address, &mut reply)
                     {
                         let _ = self.link.transmit(&reply[..len]);
                     }
@@ -268,7 +288,7 @@ impl<L: Link> Stack<L> {
             }
             ETH_TYPE_IPV4 => {
                 if let Some(packet) = parse_packet(&frame[ETH_HEADER_LEN..])
-                    && packet.dst == self.our_ip
+                    && packet.dst == self.config.address
                 {
                     match packet.protocol {
                         PROTO_ICMP => self.handle_icmp(eth_src, packet.src, packet.payload),
@@ -302,7 +322,7 @@ impl<L: Link> Stack<L> {
 
     /// UDP datagramをdst_portのsocket queueへ積む。
     fn handle_udp(&mut self, src_ip: [u8; 4], packet: &[u8]) {
-        let Some(datagram) = parse_datagram(src_ip, self.our_ip, packet) else {
+        let Some(datagram) = parse_datagram(src_ip, self.config.address, packet) else {
             return;
         };
         let Some(socket) = self
@@ -333,7 +353,7 @@ impl<L: Link> Stack<L> {
         seq: u16,
         data: &[u8],
     ) -> Result<(), StackError> {
-        let dst_mac = self.resolve(dst_ip)?;
+        let dst_mac = self.resolve_next_hop(dst_ip)?;
         let mut message = [0u8; 512];
         let msg_len =
             encode_echo_request(&mut message, id, seq, data).ok_or(StackError::PacketTooLarge)?;
@@ -381,7 +401,8 @@ impl<L: Link> Stack<L> {
     }
 
     /// `data`を`dst_ip:dst_port`へUDPで送る。source portはsocketのlocal port。
-    /// socketの所有者でない呼び出しは`BadSocket`で拒否する。
+    /// socketの所有者でない呼び出しは`BadSocket`、unicastで送れない宛先は
+    /// `InvalidDestination`で拒否する。
     pub fn socket_send_to(
         &mut self,
         owner: usize,
@@ -393,11 +414,17 @@ impl<L: Link> Stack<L> {
         let src_port = self
             .socket_local_port(owner, index)
             .ok_or(StackError::BadSocket)?;
-        let dst_mac = self.resolve(dst_ip)?;
+        let dst_mac = self.resolve_next_hop(dst_ip)?;
         let mut datagram = [0u8; ETH_FRAME_MAX - ETH_HEADER_LEN - 20];
-        let dgram_len =
-            encode_datagram(&mut datagram, self.our_ip, dst_ip, src_port, dst_port, data)
-                .ok_or(StackError::PacketTooLarge)?;
+        let dgram_len = encode_datagram(
+            &mut datagram,
+            self.config.address,
+            dst_ip,
+            src_port,
+            dst_port,
+            data,
+        )
+        .ok_or(StackError::PacketTooLarge)?;
         self.send_ipv4(dst_mac, dst_ip, PROTO_UDP, &datagram[..dgram_len])
     }
 
@@ -427,10 +454,12 @@ mod tests {
     use super::*;
     use std::vec::Vec;
 
+    const CONFIG: Ipv4Config = Ipv4Config::QEMU_USER_NET;
     const OUR_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
-    const OUR_IP: [u8; 4] = [10, 0, 2, 15];
+    const OUR_IP: [u8; 4] = CONFIG.address;
+    /// slirpと同じく、gatewayの`10.0.2.2`がpeerを兼ねる。
     const PEER_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
-    const PEER_IP: [u8; 4] = [10, 0, 2, 2];
+    const PEER_IP: [u8; 4] = CONFIG.gateway;
 
     /// 送信frameへscriptした応答を次のdrainで返すfake link。
     /// `respond`がframeを返せばそれをrx queueへ積む。
@@ -518,7 +547,7 @@ mod tests {
     fn resolve_sends_arp_request_and_caches_the_reply() {
         let mut link = FakeLink::new();
         link.respond = Some(|_| Some(arp_reply_frame()));
-        let mut stack = Stack::new(link, OUR_IP);
+        let mut stack = Stack::new(link, CONFIG);
         let mac = stack.resolve(PEER_IP).expect("resolves");
         assert_eq!(mac, PEER_MAC);
         // requestがbroadcast ARPで出ている。
@@ -548,7 +577,7 @@ mod tests {
             let len = build_echo_reply(packet.payload, &mut reply)?;
             Some(ipv4_frame(PROTO_ICMP, &reply[..len]))
         });
-        let mut stack = Stack::new(link, OUR_IP);
+        let mut stack = Stack::new(link, CONFIG);
         stack
             .ping(PEER_IP, 0x1234, 9, b"hello")
             .expect("reply arrives");
@@ -562,7 +591,7 @@ mod tests {
         let mut request = [0u8; 64];
         let len = encode_echo_request(&mut request, 7, 3, b"ping").expect("fits");
         link.rx.push(ipv4_frame(PROTO_ICMP, &request[..len]));
-        let mut stack = Stack::new(link, OUR_IP);
+        let mut stack = Stack::new(link, CONFIG);
         stack.poll().expect("drains");
         assert_eq!(stack.link.tx.len(), 1);
         let sent = &stack.link.tx[0];
@@ -594,7 +623,7 @@ mod tests {
             encode_datagram(&mut datagram, PEER_IP, OUR_IP, 9999, 1, b"drop").expect("fits");
         link.rx.push(ipv4_frame(PROTO_UDP, &datagram[..other]));
 
-        let mut stack = Stack::new(link, OUR_IP);
+        let mut stack = Stack::new(link, CONFIG);
         let index = stack.socket_open(7).expect("socket");
         // socket index 0はEPHEMERAL_PORT_BASE。portを+1に合わせるため
         // index 1を使うsocketを開く。
@@ -623,7 +652,7 @@ mod tests {
     fn sent_udp_datagrams_carry_a_checksum_the_peer_accepts() {
         let mut link = FakeLink::new();
         link.respond = Some(|_| Some(arp_reply_frame()));
-        let mut stack = Stack::new(link, OUR_IP);
+        let mut stack = Stack::new(link, CONFIG);
         let index = stack.socket_open(7).expect("socket");
         stack
             .socket_send_to(7, index, PEER_IP, 7777, b"udp-data")
@@ -641,6 +670,62 @@ mod tests {
             parse_datagram(OUR_IP, PEER_IP, packet.payload).expect("the checksum verifies");
         assert_eq!(datagram.dst_port, 7777);
         assert_eq!(datagram.data, b"udp-data");
+    }
+
+    /// 問われたaddressがgatewayの`PEER_IP`のときだけARP replyを返す。
+    /// slirpと同じく、subnetの外のaddressを問うrequestには誰も答えない。
+    fn answer_arp_for_the_gateway_only(frame: &[u8]) -> Option<Vec<u8>> {
+        (frame[12..14] == ETH_TYPE_ARP.to_be_bytes() && frame[38..42] == PEER_IP)
+            .then(arp_reply_frame)
+    }
+
+    #[test]
+    fn datagrams_outside_the_subnet_go_to_the_gateway_mac() {
+        const REMOTE_IP: [u8; 4] = [192, 0, 2, 1];
+        let mut link = FakeLink::new();
+        link.respond = Some(answer_arp_for_the_gateway_only);
+        let mut stack = Stack::new(link, CONFIG);
+        let index = stack.socket_open(7).expect("socket");
+        stack
+            .socket_send_to(7, index, REMOTE_IP, 7777, b"udp-data")
+            .expect("sends through the gateway");
+
+        // ARPで問うのは宛先ではなく、gatewayのaddressである。
+        assert_eq!(&stack.link.tx[0][38..42], &PEER_IP);
+        // frameはgatewayのMACへ出るが、IP headerの宛先は元の宛先のままである。
+        let frame = stack.link.tx.last().expect("the datagram is transmitted");
+        assert_eq!(&frame[0..6], &PEER_MAC);
+        let packet = parse_packet(&frame[ETH_HEADER_LEN..]).expect("an IPv4 packet");
+        assert_eq!(packet.dst, REMOTE_IP);
+        let datagram =
+            parse_datagram(OUR_IP, REMOTE_IP, packet.payload).expect("the checksum verifies");
+        assert_eq!(datagram.data, b"udp-data");
+    }
+
+    #[test]
+    fn destinations_that_are_not_unicast_are_rejected_before_sending() {
+        let mut link = FakeLink::new();
+        link.respond = Some(|_| Some(arp_reply_frame()));
+        let mut stack = Stack::new(link, CONFIG);
+        let index = stack.socket_open(7).expect("socket");
+        for dst in [
+            [127, 0, 0, 1],
+            [255, 255, 255, 255],
+            [10, 0, 2, 255],
+            OUR_IP,
+        ] {
+            assert_eq!(
+                stack.socket_send_to(7, index, dst, 7777, b"x"),
+                Err(StackError::InvalidDestination),
+                "{dst:?}"
+            );
+        }
+        assert_eq!(
+            stack.ping([224, 0, 0, 1], 1, 1, b"x"),
+            Err(StackError::InvalidDestination)
+        );
+        // ARP requestも含め、1 frameも送っていない。
+        assert!(stack.link.tx.is_empty());
     }
 
     /// PEERの9999番portから、index 0のsocketのportへ届くUDP frameを組む。
@@ -673,7 +758,7 @@ mod tests {
         for payload in [b"0", b"1", b"2", b"3", b"4"] {
             link.rx.push(udp_frame_to_first_socket(payload));
         }
-        let mut stack = Stack::new(link, OUR_IP);
+        let mut stack = Stack::new(link, CONFIG);
         let index = stack.socket_open(7).expect("socket");
         stack.poll().expect("drains");
 
@@ -692,7 +777,7 @@ mod tests {
         for payload in [b"a", b"b", b"c", b"d"] {
             link.rx.push(udp_frame_to_first_socket(payload));
         }
-        let mut stack = Stack::new(link, OUR_IP);
+        let mut stack = Stack::new(link, CONFIG);
         let index = stack.socket_open(7).expect("socket");
         stack.poll().expect("drains");
         assert_eq!(recv_payload(&mut stack, index).as_deref(), Some(&b"a"[..]));
@@ -711,7 +796,7 @@ mod tests {
 
     #[test]
     fn socket_ops_reject_foreign_owners_and_reap_frees_slots() {
-        let mut stack = Stack::new(FakeLink::new(), OUR_IP);
+        let mut stack = Stack::new(FakeLink::new(), CONFIG);
         // tableを満杯にして別ownerの操作が`BadSocket`になることを見る。
         for _ in 0..MAX_SOCKETS {
             stack.socket_open(3).expect("open");
@@ -739,7 +824,7 @@ mod tests {
         let mut request = [0u8; ARP_FRAME_LEN];
         encode_request(&mut request, PEER_MAC, PEER_IP, OUR_IP);
         link.rx.push(request.to_vec());
-        let mut stack = Stack::new(link, OUR_IP);
+        let mut stack = Stack::new(link, CONFIG);
         stack.poll().expect("drains");
         assert_eq!(stack.link.tx.len(), 1);
         let sent = &stack.link.tx[0];
