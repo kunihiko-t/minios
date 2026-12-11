@@ -250,9 +250,9 @@ fn fat_sectors() -> u32 {
     }
 }
 
-/// `lba`番目のsectorへ`bytes` (512 byteちょうど) を書き込む。
-fn write_sector(file: &mut std::fs::File, lba: u32, bytes: &[u8]) -> Result<(), std::io::Error> {
-    debug_assert_eq!(bytes.len(), SECTOR);
+/// `lba`番目のsector先頭へ`bytes`を書き込む。末尾の未書込領域は
+/// `set_len`のsparse holeとして0埋めされる。
+fn write_at_lba(file: &mut std::fs::File, lba: u32, bytes: &[u8]) -> Result<(), std::io::Error> {
     file.seek(SeekFrom::Start(u64::from(lba) * SECTOR as u64))?;
     file.write_all(bytes)
 }
@@ -336,13 +336,17 @@ fn short_name(name: &str) -> [u8; 11] {
 /// `DOCS/NAME.EXT`か`BIN/NAME.EXT`で、`BIN`のfileが1個でもあればrootに
 /// `BIN` directoryを作り、そのclusterを追加fileより先に取る。
 /// spawn-args検査は`DOCS/ECHO.ELF`、user-shell検査は`BIN`配下のtoolを渡す。
-fn image_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+/// 非0のsectorだけを生成して`emit(lba, data)`へ順に渡す。
+/// 35.8 MiBの全面bufferを確保せずにsparse disk imageを直接書き出せる。
+fn emit_image_sectors<E>(
+    files: &[(&str, &[u8])],
+    mut emit: impl FnMut(u32, &[u8]) -> Result<(), E>,
+) -> Result<(), E> {
     let fat_sectors = fat_sectors();
     let data_start = u32::from(RESERVED_SECTORS) + FAT_COUNT as u32 * fat_sectors;
-    let mut image = std::vec![0u8; VOLUME_SECTORS as usize * SECTOR];
 
     // --- boot sector (BPB) ---
-    let boot = &mut image[..SECTOR];
+    let mut boot = [0u8; SECTOR];
     boot[0..3].copy_from_slice(&[0xeb, 0x58, 0x90]); // jump
     boot[3..11].copy_from_slice(b"MSWIN4.1");
     boot[11..13].copy_from_slice(&(SECTOR as u16).to_le_bytes());
@@ -366,12 +370,33 @@ fn image_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
     boot[71..82].copy_from_slice(b"NO NAME    ");
     boot[82..90].copy_from_slice(b"FAT32   ");
     boot[510..512].copy_from_slice(&[0x55, 0xaa]);
+    emit(0, &boot)?;
     // BPBが宣言したsector 6へbackup boot sectorを置く。
-    let backup = boot.to_vec();
-    image[6 * SECTOR..7 * SECTOR].copy_from_slice(&backup);
+    emit(6, &boot)?;
 
     // --- FAT (2面同一): [0]=media, [1]=EOC, [2]〜[9]=固定entryのEOC ---
-    let mut fat = std::vec![0u8; fat_sectors as usize * SECTOR];
+    let mut next_cluster = EXTRA_FIRST_CLUSTER;
+    let bin_cluster = files
+        .iter()
+        .any(|(path, _)| path.starts_with("BIN/"))
+        .then(|| {
+            let assigned = next_cluster;
+            next_cluster += 1;
+            assigned
+        });
+    let mut placed = Vec::with_capacity(files.len());
+    for (path, bytes) in files {
+        let (parent, name) = path.split_once('/').expect("fixture path needs a parent");
+        assert!(
+            matches!(parent, "DOCS" | "BIN"),
+            "fixture parent {parent} is not supported"
+        );
+        let clusters = bytes.len().div_ceil(SECTOR).max(1) as u32;
+        placed.push((parent, short_name(name), next_cluster, clusters, *bytes));
+        next_cluster += clusters;
+    }
+    let used_fat_sectors = (next_cluster as usize * 4).div_ceil(SECTOR);
+    let mut fat = std::vec![0u8; used_fat_sectors * SECTOR];
     let set = |fat: &mut [u8], index: u32, value: u32| {
         let offset = index as usize * 4;
         fat[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -386,45 +411,27 @@ fn image_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
     set(&mut fat, CHILD_CLUSTER, 0x0fff_ffff);
     set(&mut fat, FDCHILD_CLUSTER, 0x0fff_ffff);
     set(&mut fat, PIPECH_CLUSTER, 0x0fff_ffff);
-    // 追加fileのcluster割り当て。`BIN` directoryを先に、fileを順に置く。
-    let mut next_cluster = EXTRA_FIRST_CLUSTER;
-    let bin_cluster = files
-        .iter()
-        .any(|(path, _)| path.starts_with("BIN/"))
-        .then(|| {
-            set(&mut fat, next_cluster, 0x0fff_ffff);
-            next_cluster += 1;
-            next_cluster - 1
-        });
-    let mut placed = Vec::new();
-    for (path, bytes) in files {
-        let (parent, name) = path.split_once('/').expect("fixture path needs a parent");
-        assert!(
-            matches!(parent, "DOCS" | "BIN"),
-            "fixture parent {parent} is not supported"
-        );
-        let clusters = bytes.len().div_ceil(SECTOR).max(1) as u32;
-        for cluster in next_cluster..next_cluster + clusters {
-            let last = cluster + 1 == next_cluster + clusters;
+    if let Some(cluster) = bin_cluster {
+        set(&mut fat, cluster, 0x0fff_ffff);
+    }
+    for &(_, _, start_cluster, clusters, _) in &placed {
+        for cluster in start_cluster..start_cluster + clusters {
+            let last = cluster + 1 == start_cluster + clusters;
             set(
                 &mut fat,
                 cluster,
                 if last { 0x0fff_ffff } else { cluster + 1 },
             );
         }
-        placed.push((parent, short_name(name), next_cluster, *bytes));
-        next_cluster += clusters;
     }
     for copy in 0..FAT_COUNT {
-        let start = (u32::from(RESERVED_SECTORS) + u32::from(copy) * fat_sectors) as usize * SECTOR;
-        image[start..start + fat.len()].copy_from_slice(&fat);
+        let base_lba = u32::from(RESERVED_SECTORS) + u32::from(copy) * fat_sectors;
+        emit(base_lba, &fat)?;
     }
 
-    // --- root directory (cluster 2): HELLO.TXT + DOCS + LFN file (+ BIN) ---
-    let root_start = data_start as usize * SECTOR;
     let dir_entry =
-        |image: &mut [u8], index: usize, name: &[u8; 11], attr: u8, cluster: u32, size: u32| {
-            let record = &mut image[index * 32..index * 32 + 32];
+        |sector: &mut [u8], index: usize, name: &[u8; 11], attr: u8, cluster: u32, size: u32| {
+            let record = &mut sector[index * 32..index * 32 + 32];
             record[..11].copy_from_slice(name);
             record[11] = attr;
             record[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
@@ -437,109 +444,121 @@ fn image_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
                 record[offset..offset + 2].copy_from_slice(&FIXTURE_FAT_DATE.to_le_bytes());
             }
         };
-    {
-        let root = &mut image[root_start..root_start + SECTOR];
-        dir_entry(
-            root,
-            0,
-            b"HELLO   TXT",
-            0x20,
-            FILE_CLUSTER,
-            HELLO_TXT.len() as u32,
-        );
-        dir_entry(root, 1, b"DOCS       ", 0x10, DOCS_CLUSTER, 0);
-        write_lfn_entries(root, 2, "Long File Name.txt", b"LONGFI~1TXT");
-        dir_entry(
-            root,
-            4,
-            b"LONGFI~1TXT",
-            0x20,
-            LFN_CLUSTER,
-            LFN_TXT.len() as u32,
-        );
-        if let Some(cluster) = bin_cluster {
-            dir_entry(root, 5, b"BIN        ", 0x10, cluster, 0);
-        }
+
+    // --- root directory (cluster 2): HELLO.TXT + DOCS + LFN file (+ BIN) ---
+    let mut root = [0u8; SECTOR];
+    dir_entry(
+        &mut root,
+        0,
+        b"HELLO   TXT",
+        0x20,
+        FILE_CLUSTER,
+        HELLO_TXT.len() as u32,
+    );
+    dir_entry(&mut root, 1, b"DOCS       ", 0x10, DOCS_CLUSTER, 0);
+    write_lfn_entries(&mut root, 2, "Long File Name.txt", b"LONGFI~1TXT");
+    dir_entry(
+        &mut root,
+        4,
+        b"LONGFI~1TXT",
+        0x20,
+        LFN_CLUSTER,
+        LFN_TXT.len() as u32,
+    );
+    if let Some(cluster) = bin_cluster {
+        dir_entry(&mut root, 5, b"BIN        ", 0x10, cluster, 0);
     }
+    emit(data_start, &root)?;
 
     // --- DOCS directory (cluster 4): `.`/`..` + NOTE.TXT + ELF fixtures ---
-    {
-        let docs_start = (data_start + (DOCS_CLUSTER - 2)) as usize * SECTOR;
-        let docs = &mut image[docs_start..docs_start + SECTOR];
-        dir_entry(docs, 0, b".          ", 0x10, DOCS_CLUSTER, 0);
-        // FAT32の規約では親がrootの`..`はcluster 0を指す。
-        dir_entry(docs, 1, b"..         ", 0x10, 0, 0);
-        dir_entry(
-            docs,
-            2,
-            b"NOTE    TXT",
-            0x20,
-            NOTE_CLUSTER,
-            NOTE_TXT.len() as u32,
-        );
-        dir_entry(
-            docs,
-            3,
-            b"CHILD   ELF",
-            0x20,
-            CHILD_CLUSTER,
-            CHILD_ELF_LEN as u32,
-        );
-        dir_entry(
-            docs,
-            4,
-            b"FDCHILD ELF",
-            0x20,
-            FDCHILD_CLUSTER,
-            FDCHILD_ELF_LEN as u32,
-        );
-        dir_entry(
-            docs,
-            5,
-            b"PIPECH  ELF",
-            0x20,
-            PIPECH_CLUSTER,
-            PIPECH_ELF_LEN as u32,
-        );
-        let files = placed.iter().filter(|file| file.0 == "DOCS");
-        for (index, (_, name, cluster, bytes)) in (6..).zip(files) {
-            assert!(index < DIR_RECORDS, "DOCS fixture directory is full");
-            dir_entry(docs, index, name, 0x20, *cluster, bytes.len() as u32);
-        }
+    let mut docs = [0u8; SECTOR];
+    dir_entry(&mut docs, 0, b".          ", 0x10, DOCS_CLUSTER, 0);
+    // FAT32の規約では親がrootの`..`はcluster 0を指す。
+    dir_entry(&mut docs, 1, b"..         ", 0x10, 0, 0);
+    dir_entry(
+        &mut docs,
+        2,
+        b"NOTE    TXT",
+        0x20,
+        NOTE_CLUSTER,
+        NOTE_TXT.len() as u32,
+    );
+    dir_entry(
+        &mut docs,
+        3,
+        b"CHILD   ELF",
+        0x20,
+        CHILD_CLUSTER,
+        CHILD_ELF_LEN as u32,
+    );
+    dir_entry(
+        &mut docs,
+        4,
+        b"FDCHILD ELF",
+        0x20,
+        FDCHILD_CLUSTER,
+        FDCHILD_ELF_LEN as u32,
+    );
+    dir_entry(
+        &mut docs,
+        5,
+        b"PIPECH  ELF",
+        0x20,
+        PIPECH_CLUSTER,
+        PIPECH_ELF_LEN as u32,
+    );
+    let docs_files = placed.iter().filter(|file| file.0 == "DOCS");
+    for (index, (_, name, cluster, _, bytes)) in (6..).zip(docs_files) {
+        assert!(index < DIR_RECORDS, "DOCS fixture directory is full");
+        dir_entry(&mut docs, index, name, 0x20, *cluster, bytes.len() as u32);
     }
+    emit(data_start + (DOCS_CLUSTER - 2), &docs)?;
 
     // --- BIN directory: `.`/`..` + 追加file ---
     if let Some(bin_cluster) = bin_cluster {
-        let bin_start = (data_start + (bin_cluster - 2)) as usize * SECTOR;
-        let bin = &mut image[bin_start..bin_start + SECTOR];
-        dir_entry(bin, 0, b".          ", 0x10, bin_cluster, 0);
-        dir_entry(bin, 1, b"..         ", 0x10, 0, 0);
-        let files = placed.iter().filter(|file| file.0 == "BIN");
-        for (index, (_, name, cluster, bytes)) in (2..).zip(files) {
+        let mut bin = [0u8; SECTOR];
+        dir_entry(&mut bin, 0, b".          ", 0x10, bin_cluster, 0);
+        dir_entry(&mut bin, 1, b"..         ", 0x10, 0, 0);
+        let bin_files = placed.iter().filter(|file| file.0 == "BIN");
+        for (index, (_, name, cluster, _, bytes)) in (2..).zip(bin_files) {
             assert!(index < DIR_RECORDS, "BIN fixture directory is full");
-            dir_entry(bin, index, name, 0x20, *cluster, bytes.len() as u32);
+            dir_entry(&mut bin, index, name, 0x20, *cluster, bytes.len() as u32);
         }
+        emit(data_start + (bin_cluster - 2), &bin)?;
     }
 
     // --- file data (cluster 3 = HELLO.TXT, 5 = NOTE.TXT, 6 = LFN file,
     // 7〜9 = ELF fixture、10以降 = 追加file) ---
-    let file_start = (data_start + (FILE_CLUSTER - 2)) as usize * SECTOR;
-    image[file_start..file_start + HELLO_TXT.len()].copy_from_slice(HELLO_TXT);
-    let note_start = (data_start + (NOTE_CLUSTER - 2)) as usize * SECTOR;
-    image[note_start..note_start + NOTE_TXT.len()].copy_from_slice(NOTE_TXT);
-    let lfn_start = (data_start + (LFN_CLUSTER - 2)) as usize * SECTOR;
-    image[lfn_start..lfn_start + LFN_TXT.len()].copy_from_slice(LFN_TXT);
-    let child_start = (data_start + (CHILD_CLUSTER - 2)) as usize * SECTOR;
-    image[child_start..child_start + CHILD_ELF_LEN].copy_from_slice(&child_elf());
-    let fdchild_start = (data_start + (FDCHILD_CLUSTER - 2)) as usize * SECTOR;
-    image[fdchild_start..fdchild_start + FDCHILD_ELF_LEN].copy_from_slice(&fdchild_elf());
-    let pipech_start = (data_start + (PIPECH_CLUSTER - 2)) as usize * SECTOR;
-    image[pipech_start..pipech_start + PIPECH_ELF_LEN].copy_from_slice(&pipech_elf());
-    for (_, _, cluster, bytes) in &placed {
-        let start = (data_start + (cluster - 2)) as usize * SECTOR;
-        image[start..start + bytes.len()].copy_from_slice(bytes);
+    let child = child_elf();
+    let fdchild = fdchild_elf();
+    let pipech = pipech_elf();
+    for (cluster, bytes) in [
+        (FILE_CLUSTER, HELLO_TXT),
+        (NOTE_CLUSTER, NOTE_TXT),
+        (LFN_CLUSTER, LFN_TXT),
+        (CHILD_CLUSTER, child.as_slice()),
+        (FDCHILD_CLUSTER, fdchild.as_slice()),
+        (PIPECH_CLUSTER, pipech.as_slice()),
+    ] {
+        emit(data_start + (cluster - 2), bytes)?;
+    }
+    for &(_, _, cluster, _, bytes) in &placed {
+        if !bytes.is_empty() {
+            emit(data_start + (cluster - 2), bytes)?;
+        }
     }
 
+    Ok(())
+}
+
+#[cfg(test)]
+fn image_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut image = std::vec![0u8; VOLUME_SECTORS as usize * SECTOR];
+    let Ok(()) = emit_image_sectors::<core::convert::Infallible>(files, |lba, bytes| {
+        let start = lba as usize * SECTOR;
+        image[start..start + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    });
     image
 }
 
@@ -625,20 +644,13 @@ impl DiskImage {
 /// `files`を置いたFAT32 imageを、使用sectorだけを書いたsparse fileとして
 /// `path`へ書く。
 fn write_image(path: &Path, files: &[(&str, &[u8])]) -> Result<(), String> {
-    let image = image_bytes(files);
     let mut file = std::fs::File::create(path)
         .map_err(|error| format!("could not create {}: {error}", path.display()))?;
-    // 非0 byteを含む領域だけをseek+writeし、残りはholeのままにする。
-    let mut lba = 0u32;
-    while (lba as usize) < VOLUME_SECTORS as usize {
-        let start = lba as usize * SECTOR;
-        let sector = &image[start..start + SECTOR];
-        if sector.iter().any(|byte| *byte != 0) {
-            write_sector(&mut file, lba, sector)
-                .map_err(|error| format!("could not write sector {lba}: {error}"))?;
-        }
-        lba += 1;
-    }
+    // 非0 byteを含む領域だけを直接seek+writeし、残りはholeのままにする。
+    emit_image_sectors(files, |lba, bytes| {
+        write_at_lba(&mut file, lba, bytes)
+            .map_err(|error| format!("could not write sector {lba}: {error}"))
+    })?;
     // 末尾を宣言して読み出し側がshort readしないようにする。
     file.set_len(u64::from(VOLUME_SECTORS) * SECTOR as u64)
         .map_err(|error| format!("could not size {}: {error}", path.display()))?;

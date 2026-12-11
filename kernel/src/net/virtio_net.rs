@@ -17,7 +17,7 @@ use crate::virtio::{
     STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK, reg,
 };
 
-const DEVICE_ID_NET: u32 = 1;
+pub const DEVICE_ID_NET: u32 = 1;
 const RX_QUEUE: u32 = 0;
 const TX_QUEUE: u32 = 1;
 

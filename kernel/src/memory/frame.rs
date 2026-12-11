@@ -174,17 +174,23 @@ impl<const WORDS: usize> FrameAllocator<WORDS> {
     }
 
     pub fn allocate(&mut self) -> Option<PhysFrame> {
-        for frame_index in 0..self.frame_count {
-            let word_index = frame_index / u64::BITS as usize;
-            let bit_index = frame_index % u64::BITS as usize;
-            let bit = 1_u64 << bit_index;
-            if self.bitmap[word_index] & bit == 0 {
-                self.bitmap[word_index] |= bit;
-                self.allocated += 1;
-                // `frame_index`は`frame_count`未満であり、`new`が検証した物理アドレス範囲から外れない。
-                let start = self.base + frame_index * PAGE_SIZE;
-                return Some(PhysFrame(start));
+        let bits_per_word = u64::BITS as usize;
+        let word_count = self.frame_count.div_ceil(bits_per_word);
+        for word_index in 0..word_count {
+            let word = self.bitmap[word_index];
+            if word == u64::MAX {
+                continue;
             }
+            let bit_index = (!word).trailing_zeros() as usize;
+            let frame_index = word_index * bits_per_word + bit_index;
+            if frame_index >= self.frame_count {
+                return None;
+            }
+            self.bitmap[word_index] = word | (1_u64 << bit_index);
+            self.allocated += 1;
+            // `frame_index`は`frame_count`未満であり、`new`が検証した物理アドレス範囲から外れない。
+            let start = self.base + frame_index * PAGE_SIZE;
+            return Some(PhysFrame(start));
         }
         None
     }
@@ -220,19 +226,47 @@ impl<const WORDS: usize> FrameAllocator<WORDS> {
         if count == 0 {
             return true;
         }
+        let bits_per_word = u64::BITS as usize;
         let mut run_start = 0;
-        for frame_index in 0..self.frame_count {
-            let bit = 1_u64 << (frame_index % u64::BITS as usize);
-            if self.bitmap[frame_index / u64::BITS as usize] & bit != 0 {
+        let mut frame_index = 0;
+        while frame_index < self.frame_count {
+            let word_index = frame_index / bits_per_word;
+            let bit_index = frame_index % bits_per_word;
+            let word = self.bitmap[word_index];
+            // ワード先頭で全bit占有済みなら64フレームまとめてスキップする。
+            if bit_index == 0 && word == u64::MAX {
+                frame_index = (word_index + 1) * bits_per_word;
+                run_start = frame_index;
+                continue;
+            }
+            // ワード先頭で全bit空きなら残り範囲までまとめて連続長へ加算する。
+            if bit_index == 0 && word == 0 {
+                let step = bits_per_word.min(self.frame_count - frame_index);
+                let run_end = frame_index + step;
+                if run_end - run_start >= count {
+                    for (offset, slot) in frames.iter_mut().enumerate() {
+                        let index = run_start + offset;
+                        self.bitmap[index / bits_per_word] |= 1_u64 << (index % bits_per_word);
+                        *slot = Some(PhysFrame(self.base + index * PAGE_SIZE));
+                    }
+                    self.allocated += count;
+                    return true;
+                }
+                frame_index = run_end;
+                continue;
+            }
+            if word & (1_u64 << bit_index) != 0 {
                 run_start = frame_index + 1;
+                frame_index += 1;
                 continue;
             }
             if frame_index + 1 - run_start < count {
+                frame_index += 1;
                 continue;
             }
             for (offset, slot) in frames.iter_mut().enumerate() {
                 let index = run_start + offset;
-                self.bitmap[index / u64::BITS as usize] |= 1_u64 << (index % u64::BITS as usize);
+                self.bitmap[index / bits_per_word] |= 1_u64 << (index % bits_per_word);
                 // 区間全体が空きで`frame_count`未満なので、排他所有が成り立つ。
                 *slot = Some(PhysFrame(self.base + index * PAGE_SIZE));
             }

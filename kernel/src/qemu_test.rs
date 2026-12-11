@@ -52,6 +52,14 @@ pub(crate) fn run_virtio_test(
         // Safety: `base`はFDTが報告したMMIO領域で、`with_device_pages`が
         // S-mode R+Wとしてmap済み。
         let mmio = unsafe { drivers::virtio_mmio::MmioRegs::new(base) };
+        if minios_kernel::virtio::probe_device(
+            &mmio,
+            minios_kernel::storage::virtio_blk::DEVICE_ID_BLOCK,
+        )
+        .is_err()
+        {
+            continue;
+        }
         let Some(frame) = frames.allocate() else {
             fatal_qemu_test(format_args!("virtio: region frame allocation failed"));
         };
@@ -151,6 +159,11 @@ fn probe_net_device(
         // Safety: `base`はFDTが報告したMMIO領域で、`with_device_pages`が
         // S-mode R+Wとしてmap済み。
         let mmio = unsafe { drivers::virtio_mmio::MmioRegs::new(base) };
+        if minios_kernel::virtio::probe_device(&mmio, minios_kernel::net::virtio_net::DEVICE_ID_NET)
+            .is_err()
+        {
+            continue;
+        }
         let Some(queue_frame) = frames.allocate() else {
             fatal_qemu_test(format_args!("net: queue frame allocation failed"));
         };

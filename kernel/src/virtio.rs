@@ -159,9 +159,9 @@ pub enum InitError {
     Timeout,
 }
 
-/// magic値・version・device idの検証とreset→ACK→DRIVERの遷移。
-/// feature negotiationの直前まで共通手順を進める。
-pub fn begin_init<M: Mmio>(mmio: &mut M, expected_device_id: u32) -> Result<(), InitError> {
+/// magic値・version・device idだけを軽量に検証する。frame確保前に
+/// 空slotや別種deviceを弾くために使う。
+pub fn probe_device<M: Mmio>(mmio: &M, expected_device_id: u32) -> Result<(), InitError> {
     if mmio.read32(reg::MAGIC) != MMIO_MAGIC {
         return Err(InitError::BadMagic);
     }
@@ -173,6 +173,13 @@ pub fn begin_init<M: Mmio>(mmio: &mut M, expected_device_id: u32) -> Result<(), 
     if device_id != expected_device_id {
         return Err(InitError::WrongDeviceId(device_id));
     }
+    Ok(())
+}
+
+/// magic値・version・device idの検証とreset→ACK→DRIVERの遷移。
+/// feature negotiationの直前まで共通手順を進める。
+pub fn begin_init<M: Mmio>(mmio: &mut M, expected_device_id: u32) -> Result<(), InitError> {
+    probe_device(mmio, expected_device_id)?;
 
     // reset → ACK → DRIVER
     mmio.write32(reg::STATUS, 0);

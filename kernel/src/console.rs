@@ -185,6 +185,19 @@ pub fn read_byte() -> u8 {
     Backend::for_target().read_byte()
 }
 
+/// 受信FIFOに未読byteがあれば1 byte取り出す。空なら受信割り込みを再開して`None`。
+/// `stdin_pending()` + `read_byte()` の二重PLIC claim / 三重LSR読みを避ける。
+#[cfg(target_arch = "riscv64")]
+pub fn try_read_byte() -> Option<u8> {
+    crate::drivers::plic::handle_external_pending();
+    let mut uart = Backend::for_target();
+    if uart.has_byte() {
+        return Some(uart.read_byte());
+    }
+    uart.rearm_rx_interrupt();
+    None
+}
+
 /// 受信FIFOに未読byteがあるか。stdin待ちprocessを起こす判定に使う。
 /// byteは消費しない (frame streamは`read_byte`が順に引く)。
 #[cfg(target_arch = "riscv64")]

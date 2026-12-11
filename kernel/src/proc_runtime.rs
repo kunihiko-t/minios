@@ -70,6 +70,11 @@ fn probe_net_stack() -> Result<minios_kernel::net::stack::Stack<RuntimeNetDevice
         // Safety: `base`はFDTが報告したMMIO領域で、`with_device_pages`が
         // S-mode R+Wとしてmap済み。
         let mmio = unsafe { drivers::virtio_mmio::MmioRegs::new(base) };
+        if minios_kernel::virtio::probe_device(&mmio, minios_kernel::net::virtio_net::DEVICE_ID_NET)
+            .is_err()
+        {
+            continue;
+        }
         let mut frames = GlobalFrames;
         let Some(queue_frame) = frames.allocate() else {
             continue;
