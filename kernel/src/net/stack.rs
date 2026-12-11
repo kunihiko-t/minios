@@ -302,7 +302,7 @@ impl<L: Link> Stack<L> {
 
     /// UDP datagramをdst_portのsocket queueへ積む。
     fn handle_udp(&mut self, src_ip: [u8; 4], packet: &[u8]) {
-        let Some(datagram) = parse_datagram(packet) else {
+        let Some(datagram) = parse_datagram(src_ip, self.our_ip, packet) else {
             return;
         };
         let Some(socket) = self
@@ -395,8 +395,9 @@ impl<L: Link> Stack<L> {
             .ok_or(StackError::BadSocket)?;
         let dst_mac = self.resolve(dst_ip)?;
         let mut datagram = [0u8; ETH_FRAME_MAX - ETH_HEADER_LEN - 20];
-        let dgram_len = encode_datagram(&mut datagram, src_port, dst_port, data)
-            .ok_or(StackError::PacketTooLarge)?;
+        let dgram_len =
+            encode_datagram(&mut datagram, self.our_ip, dst_ip, src_port, dst_port, data)
+                .ok_or(StackError::PacketTooLarge)?;
         self.send_ipv4(dst_mac, dst_ip, PROTO_UDP, &datagram[..dgram_len])
     }
 
@@ -578,11 +579,19 @@ mod tests {
     fn udp_datagrams_reach_the_socket_matching_the_port() {
         let mut link = FakeLink::new();
         let mut datagram = [0u8; 64];
-        let len = encode_datagram(&mut datagram, 9999, EPHEMERAL_PORT_BASE + 1, b"udp-data")
-            .expect("fits");
+        let len = encode_datagram(
+            &mut datagram,
+            PEER_IP,
+            OUR_IP,
+            9999,
+            EPHEMERAL_PORT_BASE + 1,
+            b"udp-data",
+        )
+        .expect("fits");
         link.rx.push(ipv4_frame(PROTO_UDP, &datagram[..len]));
         // 別socket宛のdatagramは捨てられる。
-        let other = encode_datagram(&mut datagram, 9999, 1, b"drop").expect("fits");
+        let other =
+            encode_datagram(&mut datagram, PEER_IP, OUR_IP, 9999, 1, b"drop").expect("fits");
         link.rx.push(ipv4_frame(PROTO_UDP, &datagram[..other]));
 
         let mut stack = Stack::new(link, OUR_IP);
@@ -610,10 +619,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sent_udp_datagrams_carry_a_checksum_the_peer_accepts() {
+        let mut link = FakeLink::new();
+        link.respond = Some(|_| Some(arp_reply_frame()));
+        let mut stack = Stack::new(link, OUR_IP);
+        let index = stack.socket_open(7).expect("socket");
+        stack
+            .socket_send_to(7, index, PEER_IP, 7777, b"udp-data")
+            .expect("sends");
+
+        let frame = stack.link.tx.last().expect("the datagram is transmitted");
+        let packet = parse_packet(&frame[ETH_HEADER_LEN..]).expect("an IPv4 packet");
+        assert_eq!(packet.protocol, PROTO_UDP);
+        // 0は「checksumなし」の印なので、計算した値が入っていることも確かめる。
+        assert_ne!(
+            u16::from_be_bytes([packet.payload[6], packet.payload[7]]),
+            0
+        );
+        let datagram =
+            parse_datagram(OUR_IP, PEER_IP, packet.payload).expect("the checksum verifies");
+        assert_eq!(datagram.dst_port, 7777);
+        assert_eq!(datagram.data, b"udp-data");
+    }
+
     /// PEERの9999番portから、index 0のsocketのportへ届くUDP frameを組む。
     fn udp_frame_to_first_socket(payload: &[u8]) -> Vec<u8> {
         let mut datagram = [0u8; 64];
-        let len = encode_datagram(&mut datagram, 9999, EPHEMERAL_PORT_BASE, payload).expect("fits");
+        let len = encode_datagram(
+            &mut datagram,
+            PEER_IP,
+            OUR_IP,
+            9999,
+            EPHEMERAL_PORT_BASE,
+            payload,
+        )
+        .expect("fits");
         ipv4_frame(PROTO_UDP, &datagram[..len])
     }
 

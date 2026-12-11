@@ -19,6 +19,7 @@ use minios_kernel::elf::{ElfImage, LoadPlan};
 use minios_kernel::net::arp::{ETH_TYPE_ARP, ETH_TYPE_IPV4};
 use minios_kernel::net::ipv4::{PROTO_ICMP, PROTO_UDP, checksum};
 use minios_kernel::net::stack::{Link, MAX_DATAGRAM_LEN, Stack};
+use minios_kernel::net::udp::encode_datagram;
 use minios_kernel::net::virtio_net::{ETH_FRAME_MAX, NetError};
 use minios_kernel::storage::SectorReader;
 use minios_kernel::storage::fat32::Fat32;
@@ -588,6 +589,16 @@ fn icmp_echo(kind: u8, seq: u16, data: &[u8]) -> Vec<u8> {
     message
 }
 
+/// pseudo headerを含むchecksumを付けたUDP datagram。stackは0でない
+/// checksumを検証してから、socketのqueueへ積む。
+fn udp_datagram_with_checksum(dst_port: u16, data: &[u8]) -> Vec<u8> {
+    let mut datagram = vec![0; 8 + data.len()];
+    let len = encode_datagram(&mut datagram, NET_PEER_IP, NET_OUR_IP, 7777, dst_port, data)
+        .expect("seed datagrams fit in u16");
+    datagram.truncate(len);
+    datagram
+}
+
 /// checksumを省略（0）したUDP datagram。
 fn udp_datagram(dst_port: u16, data: &[u8]) -> Vec<u8> {
     let len = u16::try_from(8 + data.len()).expect("seed datagrams fit in u16");
@@ -601,8 +612,8 @@ fn udp_datagram(dst_port: u16, data: &[u8]) -> Vec<u8> {
 }
 
 /// ARP request/reply、ICMP echo request/reply、二つのsocketへのUDPを順に
-/// 並べたseed。どのframeもstackが受理する形で、変異はそれぞれの分岐の
-/// 内側から始まる。
+/// 並べたseed。UDPの一つ目はchecksumを省略し、二つ目はchecksumを付ける。
+/// どのframeもstackが受理する形で、変異はそれぞれの分岐の内側から始まる。
 fn net_seed() -> Vec<u8> {
     frame_sequence(&[
         arp_frame(1, [0xff; 6], [0; 6]),
@@ -610,7 +621,10 @@ fn net_seed() -> Vec<u8> {
         ipv4_frame(PROTO_ICMP, &icmp_echo(8, 1, b"ping")),
         ipv4_frame(PROTO_ICMP, &icmp_echo(0, 2, b"pong")),
         ipv4_frame(PROTO_UDP, &udp_datagram(NET_SOCKET_PORTS[0], b"first")),
-        ipv4_frame(PROTO_UDP, &udp_datagram(NET_SOCKET_PORTS[1], b"second")),
+        ipv4_frame(
+            PROTO_UDP,
+            &udp_datagram_with_checksum(NET_SOCKET_PORTS[1], b"second"),
+        ),
     ])
 }
 
