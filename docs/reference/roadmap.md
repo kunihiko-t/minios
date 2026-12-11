@@ -134,6 +134,8 @@ user heap、時刻と待機、fdの複製、spawnへの引数渡し、user libra
   `fdt`はPLIC仕様の上限を超えるsource番号を受理する経路を見つけたため、parserはその番号を割り込みなしとして扱うようにしました。
   `fat32-write`は、directory recordのsizeよりcluster chainが短いfileへの数byteの書き込みが、volumeのfree領域を使い切る経路を見つけました。
   `write_range`は、そのようなfileを`CorruptChain`として拒否するようにしました。
+  `fat32-write`には、kernelがFSInfo、FAT、data cluster以外のsectorを書いた場合と、書いたFAT sectorの位置で面の中身が食い違う場合をfindingにする検査も加えました。
+  この検査は、BPBのFSInfo欄が指すsectorを中身を問わず上書きする経路を見つけました。FSInfo欄がbackup boot sectorを指すvolumeではbackupが壊れるため、kernelはFSInfoか0だけのsectorだけを書き換えるようにしました。
   `cargo fuzz`依存は持ち込まず、標準libraryだけのrunnerでseed・corpus・replay・入力あたりtimeout・allocation上限を扱います。
   release gateには含めず、手動実行の手順を`CONTRIBUTING.md`へ書いています。
 
