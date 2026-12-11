@@ -43,6 +43,9 @@ nodeの深さは`MAX_DEPTH`（8）、名前の長さは`MAX_NAME`（64）まで�
 各nodeの評価は`FDT_END_NODE`で行い、名前が`memory`で始まり`device_type`が`memory`の最初のnodeをRAMとします。
 UARTは`compatible`に`ns16550a`か`ns16550`を含む最初のnode、timebaseは`cpus` nodeの`timebase-frequency`です。
 `virtio,mmio`互換のnodeは発見順に`VIRTIO_MMIO_MAX`（8）個まで記録します。
+virtio-mmioとRTCのnodeが持つ`interrupts`の先頭cellは、PLICのsource番号として記録します。
+PLIC仕様が定めるsourceは1から1023（`PLIC_SOURCES_MAX`未満）です。
+これより大きい番号ではpriorityとenableのregister位置がPLICの配列の外を指すため、parserは`interrupts`が無い場合と同じ0（割り込みなし）にします。
 
 `from_dtb`は解析結果をさらに検査します。
 RAMの両端が4096 byte整列であり、長さが`FDT_RESERVED_LEN`と`BUNDLE_MAX_LEN`（6 MiB）の和より大きく、`uart_base`が0でない場合だけ受理します。

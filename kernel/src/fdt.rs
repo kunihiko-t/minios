@@ -34,6 +34,9 @@ const MAX_NAME: usize = 64;
 pub const PLIC_HARTS_MAX: usize = 8;
 /// PLIC仕様が定めるcontext数の上限。これ以上の位置にある組は採らない。
 const PLIC_CONTEXTS_MAX: usize = 15_872;
+/// PLIC仕様が定めるsource番号の上限（この値は含まない）。source 0は
+/// 「割り込みなし」に予約され、使えるのは1から1023である。
+pub const PLIC_SOURCES_MAX: u32 = 1024;
 /// RISC-Vの割り込みcauseでS-mode external割り込みを表す番号。PLICの
 /// `interrupts-extended`は各contextを`<cpu-intcのphandle cause>`で記述する。
 const IRQ_S_EXT: u32 = 9;
@@ -54,7 +57,7 @@ pub struct MachineSpec {
     pub virtio_mmio: [usize; VIRTIO_MMIO_MAX],
     /// `virtio_mmio`の各nodeの`interrupts`先頭cell（PLIC source番号）。
     /// nodeが`interrupts`を持たないslotは0であり、そのdeviceの割り込みは
-    /// 有効化されない。
+    /// 有効化されない。[`PLIC_SOURCES_MAX`]以上の番号も0にする。
     pub virtio_mmio_irq: [u32; VIRTIO_MMIO_MAX],
     /// `virtio_mmio`の有効個数。
     pub virtio_mmio_count: usize,
@@ -71,7 +74,8 @@ pub struct MachineSpec {
     /// `ENODEV`）。
     pub rtc_base: usize,
     /// `rtc_base`のnodeが持つ`interrupts`の先頭cell（PLIC source番号）。
-    /// RTCが無いか`interrupts`を持たない場合は0。
+    /// RTCが無いか`interrupts`を持たない場合は0。[`PLIC_SOURCES_MAX`]以上の
+    /// 番号も0にする。
     pub rtc_irq: u32,
 }
 
@@ -301,6 +305,15 @@ fn plic_s_contexts(
     contexts
 }
 
+/// nodeの`interrupts`先頭cellをPLIC source番号として採る。PLICのsourceは
+/// 1から[`PLIC_SOURCES_MAX`]未満である。範囲外の番号ではpriorityとenableの
+/// register位置がPLICの配列の外を指すため、「割り込みなし」の0として扱う。
+fn plic_source(irq_first: Option<u32>) -> u32 {
+    irq_first
+        .filter(|source| *source < PLIC_SOURCES_MAX)
+        .unwrap_or(0)
+}
+
 fn walk_structure(structure: &[u8], strings: &[u8]) -> Result<MachineSpec, FdtError> {
     let mut cursor = 0usize;
     let mut depth = 0usize;
@@ -376,7 +389,7 @@ fn walk_structure(structure: &[u8], strings: &[u8]) -> Result<MachineSpec, FdtEr
                 }
                 if scan.has_goldfish_rtc && rtc.is_none() {
                     rtc = scan.reg_first.map(|(address, _)| address);
-                    rtc_irq = scan.irq_first.unwrap_or(0);
+                    rtc_irq = plic_source(scan.irq_first);
                 }
                 // cpu-intcは`/cpus/cpu@N`の子nodeであり、親の`reg`がhart idを
                 // 持つ。FDTではpropertyが子nodeより前に並ぶため、親の`reg`は
@@ -401,9 +414,9 @@ fn walk_structure(structure: &[u8], strings: &[u8]) -> Result<MachineSpec, FdtEr
                 {
                     // `interrupts`の先頭cellがdeviceのPLIC source番号。FDTの
                     // node列挙順はaddress順とは限らないため、indexからirqを
-                    // 推測せず宣言値をそのまま採る。
+                    // 推測せず宣言値を採る。
                     virtio_mmio[virtio_mmio_count] = base;
-                    virtio_mmio_irq[virtio_mmio_count] = scan.irq_first.unwrap_or(0);
+                    virtio_mmio_irq[virtio_mmio_count] = plic_source(scan.irq_first);
                     virtio_mmio_count += 1;
                 }
             }
@@ -496,7 +509,7 @@ mod tests {
 
     use std::vec::Vec;
 
-    use super::{FDT_RESERVED_LEN, FdtError, MachineSpec, PLIC_HARTS_MAX};
+    use super::{FDT_RESERVED_LEN, FdtError, MachineSpec, PLIC_HARTS_MAX, PLIC_SOURCES_MAX};
     use minios_abi::boot::BUNDLE_MAX_LEN;
 
     struct Prop {
@@ -560,6 +573,9 @@ mod tests {
         plic_contexts: Option<Vec<u32>>,
         /// `/soc`を`/cpus`より前に置き、PLICがcpu-intcを前方参照する形にする。
         soc_first: bool,
+        /// virtio-mmio nodeとRTC nodeが`interrupts`に書くsource番号。
+        virtio_irq: u32,
+        rtc_irq: u32,
     }
 
     impl Layout {
@@ -573,6 +589,8 @@ mod tests {
                 // contextがこの順で並ぶ。
                 plic_contexts: Some(std::vec![4, 11, 4, 9, 2, 11, 2, 9]),
                 soc_first: false,
+                virtio_irq: 1,
+                rtc_irq: 11,
             }
         }
     }
@@ -626,7 +644,7 @@ mod tests {
             props: std::vec![
                 prop("reg", reg((2, 2), 0x1000_1000, 0x1000)),
                 prop("compatible", b"virtio,mmio\0".to_vec()),
-                prop("interrupts", be32(1)),
+                prop("interrupts", be32(layout.virtio_irq)),
             ],
             children: std::vec![],
         });
@@ -644,7 +662,7 @@ mod tests {
             soc_children.push(Node {
                 name: "rtc@101000",
                 props: std::vec![
-                    prop("interrupts", be32(11)),
+                    prop("interrupts", be32(layout.rtc_irq)),
                     prop("interrupt-parent", be32(5)),
                     prop("reg", reg((2, 2), 0x0010_1000, 0x1000)),
                     prop("compatible", b"google,goldfish-rtc\0".to_vec()),
@@ -914,6 +932,34 @@ mod tests {
         assert_eq!(spec.rtc_base, 0);
         assert_eq!(spec.rtc_irq, 0);
         assert_eq!(spec.uart_base, 0x1000_0000);
+    }
+
+    // Catches handing the PLIC driver a source it would place outside its
+    // registers: a source at or above 1024 has no priority or enable bit
+    // (`cargo xtask fuzz --target fdt` found 9175046), so the device stays
+    // in the spec but without an interrupt, as if `interrupts` were absent.
+    #[test]
+    fn interrupts_outside_the_plic_source_range_mean_no_interrupt() {
+        for source in [PLIC_SOURCES_MAX, 9_175_046, u32::MAX] {
+            let spec = MachineSpec::from_dtb(&layout_dtb(&Layout {
+                virtio_irq: source,
+                rtc_irq: source,
+                ..Layout::qemu()
+            }))
+            .unwrap();
+            assert_eq!(spec.virtio_mmio[..spec.virtio_mmio_count], [0x1000_1000]);
+            assert_eq!(spec.virtio_mmio_irq[..spec.virtio_mmio_count], [0]);
+            assert_eq!((spec.rtc_base, spec.rtc_irq), (0x0010_1000, 0));
+        }
+
+        let highest = MachineSpec::from_dtb(&layout_dtb(&Layout {
+            virtio_irq: PLIC_SOURCES_MAX - 1,
+            rtc_irq: PLIC_SOURCES_MAX - 1,
+            ..Layout::qemu()
+        }))
+        .unwrap();
+        assert_eq!(highest.virtio_mmio_irq[0], PLIC_SOURCES_MAX - 1);
+        assert_eq!(highest.rtc_irq, PLIC_SOURCES_MAX - 1);
     }
 
     #[test]
