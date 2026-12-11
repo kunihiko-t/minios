@@ -14,7 +14,7 @@ NEORV32向けには、RISC-V 32のM-modeで起動してUARTシェルを動かす
 
 ## 五つのコマンドで試す
 
-Rust 1.98.0、RISC-Vターゲット、QEMU 8.2.0以上を用意し、リポジトリのルートで次のコマンドを順に実行します。
+Rust 1.98.0、RISC-Vターゲット、QEMU 8.2.0以上、dosfstools（`fsck.fat`）を用意し、リポジトリのルートで次のコマンドを順に実行します。
 
 ```sh
 cargo xtask setup

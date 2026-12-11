@@ -11,9 +11,14 @@
 //! imageはsparse fileとして書き出す: 総サイズ約34 MiBだが、実際に書くのは
 //! boot sector・FSInfo・FAT 2面・directory・file dataのうち0以外を含むsector
 //! だけである。
+//!
+//! QEMU検査は使い終えたimageを[`fsck`]（dosfstoolsの`fsck.fat -n`）で確かめる。
+//! kernelがvirtio-blk越しに書いたFAT32の構造を、kernelとは別の実装で照合する。
 
+use std::ffi::OsStr;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// QEMU検査で`run_virtio_test`が照合する`HELLO.TXT`の内容。
 pub const HELLO_TXT: &[u8] = b"hello from virtio\n";
@@ -633,6 +638,56 @@ impl DiskImage {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+
+    /// imageを消さずに残し、そのpathを返す。検査が失敗したimageを後から
+    /// 調べられるようにする。
+    pub fn keep(mut self) -> PathBuf {
+        self.keep = true;
+        self.path.clone()
+    }
+}
+
+/// FAT32 imageを確かめるdosfstoolsのprogram。
+pub const FSCK_PROGRAM: &str = "fsck.fat";
+
+/// `fsck.fat`を`PATH`の各directory、`/usr/sbin`、`/sbin`の順に探す。dosfstools
+/// は`fsck.fat`を`sbin`へ置くが、Debianの一般userの`PATH`には`sbin`が無い。
+pub fn find_fsck() -> Option<PathBuf> {
+    find_program(FSCK_PROGRAM, std::env::var_os("PATH").as_deref())
+}
+
+fn find_program(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .chain([PathBuf::from("/usr/sbin"), PathBuf::from("/sbin")])
+        .map(|directory| directory.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// `image`を`fsck.fat -n`で確かめる。`-n`はimageを読むだけで直さない。
+/// `fsck.fat`が問題を報告するか、起動できなければ、その出力か理由を返す。
+pub fn fsck(image: &Path) -> Result<(), String> {
+    let program = find_fsck().ok_or_else(|| crate::tools::missing_fsck_message().to_owned())?;
+    let output = Command::new(&program)
+        .arg("-n")
+        .arg(image)
+        .output()
+        .map_err(|error| format!("could not run {}: {error}", program.display()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let mut report = String::from_utf8_lossy(&output.stdout).into_owned();
+    report.push_str(&String::from_utf8_lossy(&output.stderr));
+    Err(format!(
+        "{} -n {} exited with status {}:\n{}",
+        program.display(),
+        image.display(),
+        output
+            .status
+            .code()
+            .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
+        report.trim_end()
+    ))
 }
 
 /// `files`を置いたimageのうち、0以外のbyteを含むsectorを`(LBA, 内容)`の
@@ -676,7 +731,7 @@ impl Drop for DiskImage {
 mod tests {
     use super::{
         FAT_COUNT, HELLO_TXT, LFN_TXT, NOTE_TXT, RESERVED_SECTORS, SECTOR, SliceReader,
-        fat_sectors, image_bytes,
+        fat_sectors, find_program, image_bytes,
     };
     use minios_kernel::storage::fat32::Fat32;
     use minios_kernel::storage::{SectorReader, SectorWriter};
@@ -838,6 +893,28 @@ mod tests {
         assert_eq!(fsinfo[488..496], [0xff; 8]);
         assert_eq!(fsinfo[508..], [0x00, 0x00, 0x55, 0xaa]);
         assert!(fsinfo[4..484].iter().all(|byte| *byte == 0));
+    }
+
+    // Catches the search skipping PATH order or missing the sbin fallback
+    // that Debian users need for dosfstools.
+    #[test]
+    fn find_program_searches_path_in_order() {
+        let root = std::env::temp_dir().join(format!("minios-find-program-{}", std::process::id()));
+        let (first, second) = (root.join("first"), root.join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("tool"), b"").unwrap();
+        // directoryは同じ名前でもprogramとして扱わない。
+        std::fs::create_dir_all(first.join("tool")).unwrap();
+
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        assert_eq!(find_program("tool", Some(&path)), Some(second.join("tool")));
+        std::fs::write(root.join("tool"), b"").unwrap();
+        let path = std::env::join_paths([&root, &second]).unwrap();
+        assert_eq!(find_program("tool", Some(&path)), Some(root.join("tool")));
+        assert_eq!(find_program("minios-no-such-tool", Some(&path)), None);
+        assert_eq!(find_program("minios-no-such-tool", None), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     // Catches a fat_sectors estimate that leaves data_cluster_count under the

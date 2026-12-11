@@ -63,6 +63,9 @@ impl fmt::Display for ToolError {
                     missing_qemu_message(HostPlatform::current())
                 )
             }
+            Self::CommandUnavailable("fsck.fat") => {
+                write!(formatter, "{}", missing_fsck_message())
+            }
             Self::CommandUnavailable(command) => {
                 write!(formatter, "{command} is not installed")
             }
@@ -114,6 +117,26 @@ fn missing_qemu_message(platform: HostPlatform) -> &'static str {
         }
         HostPlatform::Other => {
             "qemu-system-riscv64 is not installed. Install the QEMU package that provides qemu-system-riscv64."
+        }
+    }
+}
+
+/// `fsck.fat`が見つからないときの案内。QEMU検査は使い終えたdisk imageを
+/// dosfstoolsの`fsck.fat`で確かめる。
+pub fn missing_fsck_message() -> &'static str {
+    missing_fsck_message_for(HostPlatform::current())
+}
+
+fn missing_fsck_message_for(platform: HostPlatform) -> &'static str {
+    match platform {
+        HostPlatform::Macos => {
+            "fsck.fat is not installed. Install it with: brew install dosfstools"
+        }
+        HostPlatform::Linux => {
+            "fsck.fat is not installed. Install it with: sudo apt install dosfstools"
+        }
+        HostPlatform::Other => {
+            "fsck.fat is not installed. Install the dosfstools package that provides fsck.fat."
         }
     }
 }
@@ -199,6 +222,9 @@ pub fn check_setup() -> Result<(), ToolError> {
         "QEMU: {}.{}.{}",
         version.major, version.minor, version.patch
     );
+
+    let fsck = crate::disk::find_fsck().ok_or(ToolError::CommandUnavailable("fsck.fat"))?;
+    println!("fsck.fat: {}", fsck.display());
 
     Ok(())
 }
@@ -290,6 +316,22 @@ mod tests {
         assert_eq!(
             missing_qemu_message(HostPlatform::Linux),
             "qemu-system-riscv64 is not installed. Install it with: sudo apt install qemu-system-misc"
+        );
+    }
+
+    #[test]
+    fn gives_a_homebrew_command_for_missing_fsck_on_macos() {
+        assert_eq!(
+            missing_fsck_message_for(HostPlatform::Macos),
+            "fsck.fat is not installed. Install it with: brew install dosfstools"
+        );
+    }
+
+    #[test]
+    fn gives_an_apt_command_for_missing_fsck_on_linux() {
+        assert_eq!(
+            missing_fsck_message_for(HostPlatform::Linux),
+            "fsck.fat is not installed. Install it with: sudo apt install dosfstools"
         );
     }
 

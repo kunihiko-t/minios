@@ -13,11 +13,15 @@ QEMUのコマンド名と導入するパッケージ名も、macOSとLinuxで異
 
 ## 実装
 
-`cargo xtask setup`は次の三項目を調べます。
+`cargo xtask setup`は次の四項目を調べます。
 
 - `rustc --version`：バージョン番号が接尾辞のない安定版Rust 1.98.0と完全に一致すること
 - `rustup target list --installed`：ベアメタル用のゲストターゲットが導入されていること
 - `qemu-system-riscv64 --version`：QEMU 8.2.0以上であること
+- `fsck.fat`：dosfstoolsの`fsck.fat`が見つかること。QEMU検査は使い終えたdisk imageをこれで確かめます
+
+`fsck.fat`は`PATH`のほか、`/usr/sbin`と`/sbin`からも探します。
+dosfstoolsは`fsck.fat`を`sbin`へ置きますが、Debianの一般ユーザーの`PATH`には`sbin`が入っていないためです。
 
 `rust-toolchain.toml`は、QEMU向けの`riscv64gc-unknown-none-elf`とNEORV32向けの`riscv32im-unknown-none-elf`を導入します。
 `cargo xtask setup`はQEMUで使うRV64ターゲットを診断し、`cargo xtask check`は両方のターゲットを実際にコンパイルします。
@@ -38,10 +42,11 @@ $ cargo xtask setup
 Rust: rustc 1.98.0 (88d9e12ae 2026-08-18)
 Rust target: riscv64gc-unknown-none-elf
 QEMU: 11.1.0
+fsck.fat: /opt/homebrew/sbin/fsck.fat
 ```
 
-コミットハッシュとQEMUのマイナーバージョンは環境によって変わります。
-三項目が表示され、終了ステータスが0なら準備完了です。
+コミットハッシュ、QEMUのマイナーバージョン、`fsck.fat`の場所は環境によって変わります。
+四項目が表示され、終了ステータスが0なら準備完了です。
 
 ## よくある失敗
 
@@ -65,6 +70,12 @@ rustup target add riscv32im-unknown-none-elf --toolchain 1.98.0
 macOSでは`brew install qemu`、UbuntuとDebianでは`sudo apt-get install qemu-system-misc`を使います。
 導入後に`qemu-system-riscv64 --version`を直接実行し、その後で`setup`を再実行します。
 詳しくは[問題の切り分け方](../reference/troubleshooting.md)を参照してください。
+
+### fsck.fatがない
+
+`fsck.fat is not installed`と表示されたら、dosfstoolsを導入します。
+macOSでは`brew install dosfstools`、UbuntuとDebianでは`sudo apt-get install dosfstools`を使います。
+導入後に`setup`を再実行し、`fsck.fat:`の行に見つかった場所が出ることを確かめます。
 
 ## 演習
 

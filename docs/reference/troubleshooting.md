@@ -25,6 +25,20 @@
 - **考えられる原因**：QEMUが未導入、`PATH`が一致していない、またはバージョンが8.2.0未満である。
 - **修正方法**：macOSでは`brew install qemu`、UbuntuとDebianでは`sudo apt-get install qemu-system-misc`を使い、`cargo xtask setup`で検出結果を確認する。
 
+## fsck.fatがない
+
+- **症状**：`fsck.fat is not installed`と表示され、`cargo xtask setup`やdisk imageを使うQEMU検査が止まる。
+- **診断コマンド**：`ls /usr/sbin/fsck.fat /sbin/fsck.fat`、macOSでは`brew list dosfstools`
+- **考えられる原因**：dosfstoolsが未導入である。`xtask`は`PATH`、`/usr/sbin`、`/sbin`の順に探す。
+- **修正方法**：macOSでは`brew install dosfstools`、UbuntuとDebianでは`sudo apt-get install dosfstools`を使い、`cargo xtask setup`で検出結果を確認する。
+
+## QEMU検査の後でfsck.fatが問題を報告する
+
+- **症状**：`fsck.fat reported problems in the disk image the QEMU test used`と表示され、guestの出力は期待どおりなのに検査が失敗する。
+- **診断コマンド**：メッセージが示すimageに対する`fsck.fat -n -v <image>`
+- **考えられる原因**：kernelのFAT32書き込みが、clusterの解放漏れ、FAT面の食い違い、壊れたdirectory entryなどを残した。書き込みの無い検査で出る場合は、`xtask/src/disk.rs`が作るimage自体が壊れている。
+- **修正方法**：報告された項目と、検査が最後に呼んだ書き込み経路を照合する。`cargo test -p minios-kernel storage::fat32 --locked`で同じ操作をhost testとして再現してから直し、確認後に残ったimageを消す。
+
 ## リンカーのセクションが重なる
 
 - **症状**：クロスビルドのリンカーが、領域の重複または再配置のエラーで停止する。
