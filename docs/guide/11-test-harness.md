@@ -28,7 +28,7 @@ cargo xtask build
 cargo xtask run
 cargo xtask sh [--disk <path>] [--smp <1|2>]
 cargo xtask bundle [--name <name>] [--arg <value>]... [--output <path>]
-cargo xtask test [--smp <1|2>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack]
+cargo xtask test [--smp <1|2>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill]
 cargo xtask check
 ```
 
@@ -110,8 +110,9 @@ parserを変更したときに手動で実行するもので、詳しい手順�
 57. QEMU smp-schedテスト
 58. QEMU smp-wakeテスト
 59. QEMU smp-stackテスト
+60. QEMU smp-killテスト
 
-速いホストテストを先に実行してから、起動、トラップ、タイマー、メモリー、VM、ELF、U-mode、kernel stackの溢れ検出、FDT、ヒープ、VirtIO block、payload、payload-args、payload-stdin、file読み取り、file descriptor、file書き込み、file削除、位置指定I/O、file改名、directory作成と削除、process起動、user heap、時刻と待機、fdの複製、spawnへのargv、user shell、スケジューラー、stdin待ちprocessを含むスケジューラー、分割frame受信、UART受信割り込み、VirtIO block完了割り込み、VirtIO netのARP往復、ICMP echo往復、UDP socket往復、socket所有権と自動回収、killによるprocess終了、対話シェル、`-smp 2`でのsecondary hart起動、secondary hartのtimer割り込み受信、secondary hartへのsoftware割り込み配送、secondary hart自身のPLIC contextでの外部割り込み受信、二つのhartからの同時のheap割り当て、二つのhartでの同時のprocess実行、idleのhartのIPIによる起床、もう一方のhartが別のstackで`__run_user`へ入った後のkernel stack溢れの診断という依存関係の順に、ゲストの全経路を確認します。
+速いホストテストを先に実行してから、起動、トラップ、タイマー、メモリー、VM、ELF、U-mode、kernel stackの溢れ検出、FDT、ヒープ、VirtIO block、payload、payload-args、payload-stdin、file読み取り、file descriptor、file書き込み、file削除、位置指定I/O、file改名、directory作成と削除、process起動、user heap、時刻と待機、fdの複製、spawnへのargv、user shell、スケジューラー、stdin待ちprocessを含むスケジューラー、分割frame受信、UART受信割り込み、VirtIO block完了割り込み、VirtIO netのARP往復、ICMP echo往復、UDP socket往復、socket所有権と自動回収、killによるprocess終了、対話シェル、`-smp 2`でのsecondary hart起動、secondary hartのtimer割り込み受信、secondary hartへのsoftware割り込み配送、secondary hart自身のPLIC contextでの外部割り込み受信、二つのhartからの同時のheap割り当て、二つのhartでの同時のprocess実行、idleのhartのIPIによる起床、もう一方のhartが別のstackで`__run_user`へ入った後のkernel stack溢れの診断、別のhartで実行中のprocessへのkillのIPIによる即時の反映という依存関係の順に、ゲストの全経路を確認します。
 
 RV32 release buildのphaseでは、ELFの実ロード範囲からIMEMの使用量・容量・残量も表示します。
 容量と起点はリンカーの`ORIGIN(IMEM)`・`LENGTH(IMEM)`由来のELFシンボルを使い、`.data`のIMEMロード分と配置の隙間を使用量に含めます。BSSのDMEM領域は含めません。
@@ -149,7 +150,7 @@ replyがdeadlineまでに届くことに加え、deviceのused-buffer割り込�
 `kernel-stack`はuser-exitの実行窓を使い、最初のsyscallの中でkernel trap stackを再帰で使い切ります。
 guard pageで止まった診断の後にマーカーが出ることを要求し、syscallから戻ったことを示す`[MINIOS_TEST] user-exit: ok code=42`は禁止します。
 
-`user-exit`、`payload`、`payload-args`、`payload-stdin`、`file`、`file-fd`、`file-write`、`file-unlink`、`file-seek`、`file-rename`、`file-mkdir`、`file-spawn`、`file-waitpid`、`file-stat`、`file-readdir`、`file-exec`、`file-fdinherit`、`file-pipe`、`user-heap`、`user-sleep`、`user-dup`、`spawn-args`、`user-shell`、`sched`、`sched-io`、`irq-uart`、`irq-blk`、`net-udp`、`net-sock`、`proc-fault`、`proc-kill`、`smp-sched`、`smp-wake`、`smp-stack`は**control frameモード**です。
+`user-exit`、`payload`、`payload-args`、`payload-stdin`、`file`、`file-fd`、`file-write`、`file-unlink`、`file-seek`、`file-rename`、`file-mkdir`、`file-spawn`、`file-waitpid`、`file-stat`、`file-readdir`、`file-exec`、`file-fdinherit`、`file-pipe`、`user-heap`、`user-sleep`、`user-dup`、`spawn-args`、`user-shell`、`sched`、`sched-io`、`irq-uart`、`irq-blk`、`net-udp`、`net-sock`、`proc-fault`、`proc-kill`、`smp-sched`、`smp-wake`、`smp-stack`、`smp-kill`は**control frameモード**です。
 MiniContainer control protocolのframeを解析し、Ready、標準出力、標準エラー、Exit、回収診断の順序と内容を検査します。
 harnessはQEMUの出力をbyte列のまま受け取り、frameはそのbyte列から読みます。
 長さが128から255 byteのframeは長さのbyteが0x80以上になり、UTF-8の文字列へ直すと置換文字に変わってframe境界がずれるためです。
@@ -194,6 +195,11 @@ kernelは溢れたhart自身のstack topからguard pageを求めて診断し、
 harnessは、溢れの診断とマーカーがGuestError frameで届くこと、`b1`から`b3`が届くこと、`MiniOS kernel trap`が出ないこと、どのprocessの`ProcExit`も届かないことを要求します。
 stack topを全hartで一つの変数に置く実装では、溢れがもう一方のhartのstackと照合され、`MiniOS kernel trap`として報告されます。
 溢れの診断のframeは133 byteあり、長さのbyteが0x80以上になるframeの例です。
+`smp-kill`も`-smp 2`で起動し、引数の時間だけ眠ってからsyscallを挟まずに計算を続けるvictim三つと、それらを一つずつkillするkillerをpayloadとして並べます。
+victimはそれぞれ100 ms、250 ms、400 ms眠ってから計算を始め、killerはそれぞれの約50 ms後にkillします。killerは`clock`以外のsyscallを挟まずに計算しながら待つため、計算中のvictimはもう一方のhartで実行されています。killerは最後のkillの後も約100 ms計算を続けます。
+kernelは、killの対象が別のhartで実行中なら、そのhartへIPIを送ります。victimのhartがU-modeから次のtickより先にIPIで戻った回数を数え、1回以上なら`[MINIOS_TEST] smp-kill: ok harts=2`で始まるマーカーを出します。数えるのは、戻ったときに`sip`のSTIPが立っていない回です。
+harnessはマーカーに加えて、三つのvictimの`ProcExit`（終了コード75）が全てkillerの`ProcExit`（終了コード0）より先に届くこと、`killer done`が一回出ること、回収診断が`processes=4`を報告することを要求します。
+IPIを送らない実装でも、victimは次のtick（10 ms）でkernelへ戻ってkillを見つけるため、回収の順序は同じです。戻った経路はマーカーで確かめます。
 
 `cargo xtask test --smp 2 net-udp`のように`--smp 2`を付けると、`smp-*`以外のQEMU testも2 hartのQEMU `virt`で起動します。
 `smp-*`は元から2 hartで起動し、`--smp 1`は付けない場合と同じです。
@@ -377,7 +383,8 @@ Cargoの子プロセスが失敗した場合も、実行コマンド、終了ス
 70. QEMU smp-sched test
 71. QEMU smp-wake test
 72. QEMU smp-stack test
-73. QEMU tests on two harts
+73. QEMU smp-kill test
+74. QEMU tests on two harts
 ```
 
 各見出しは`[現在/総数]`、各段階の結果は経過時間を表示します。
@@ -416,12 +423,12 @@ QEMUのバージョンと各段階の秒数は環境によって変わります�
 
 ```console
 $ cargo xtask check
-[1/73] cargo fmt --all -- --check
-phase 1/73 passed (elapsed: ...s)
+[1/74] cargo fmt --all -- --check
+phase 1/74 passed (elapsed: ...s)
 ...
-[73/73] QEMU tests on two harts
-phase 73/73 passed (elapsed: ...s)
-summary: PASSED all 73 phases (elapsed: ...s)
+[74/74] QEMU tests on two harts
+phase 74/74 passed (elapsed: ...s)
+summary: PASSED all 74 phases (elapsed: ...s)
 ```
 
 この実行例の段階数と上の段階一覧は、`xtask`が組み立てた検査計画と一致するか文書検査で確認します。

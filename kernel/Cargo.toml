@@ -49,6 +49,10 @@ qemu-test-smp-wake = []
 # syscall中のtrap stackを使い切り、溢れたhart自身のguard pageとして
 # 診断されることを確かめる。
 qemu-test-smp-stack = []
+# `-smp 2`環境のpayloadで、別のhartが実行中のprocessへのkillが、IPIで
+# 次のtickより先にそのhartをkernelへ戻したことを、payloadの終わりに
+# markerで報告する。
+qemu-test-smp-kill = []
 qemu-test-fdt = []
 qemu-test-heap = []
 qemu-test-virtio = []

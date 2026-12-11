@@ -11,6 +11,8 @@
 //! - idleのhartの起床：選べるprocessがないhartは印を立てて`wfi`で眠る。
 //!   別のhartが仕事を見つけたら、SBI IPIのsupervisor software割り込みで
 //!   起こし、次のtickを待たせない。
+//! - 実行中のprocessのkill：別のhartが実行中のprocessをkillしたら、同じIPIで
+//!   そのhartをU-modeからkernelへ戻らせ、次のtickを待たずに止める。
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -130,6 +132,38 @@ pub(crate) fn wake_idle_hart(has_work: impl FnOnce() -> bool) {
 #[cfg(feature = "qemu-test-smp-wake")]
 pub(crate) fn ipi_wakes() -> usize {
     IPI_WAKES.load(Ordering::Relaxed)
+}
+
+/// BKLを持って呼ぶ。もう一方のhartが実行中のprocessをkillしたとき、そのhartへ
+/// IPIを送る。U-modeで計算を続けていたhartはすぐにtrapし、trap handlerが
+/// killを見つけてdispatch loopへ戻る。送らなければ、syscallを呼ばずに計算を
+/// 続けるprocessは、次のtick（10 ms）まで走り続ける。kernelの中にいたhartでは
+/// IPIがpendingのまま残り、次にU-modeへ入った直後に届いて同じ確認を通る。
+pub(crate) fn kick_other_hart() {
+    let harts = super::hart::all();
+    let other = &harts[1 - super::hart::current().slot()];
+    // SBIがIPIを拒んでも、対象のhartは遅くとも次のtickでkillを見つける。
+    let _ = arch::riscv64::sbi::send_ipi(1 << other.hart_id(), 0);
+}
+
+/// killされたprocessのtrapが、次のtickより先に届いたIPIによるものだった回数。
+/// `smp-kill`検査が観測する。
+#[cfg(feature = "qemu-test-smp-kill")]
+static KILL_KICKS: AtomicUsize = AtomicUsize::new(0);
+
+/// killされたprocessのsoftware割り込みのtrapで、pendingを下ろす前に呼ぶ。
+/// tickもpendingなら、どちらでkernelへ戻ったかを見分けられないため数えない。
+#[cfg(feature = "qemu-test-smp-kill")]
+pub(crate) fn note_kill_kick() {
+    if arch::riscv64::csr::read_sip() & TIMER_INTERRUPT == 0 {
+        KILL_KICKS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// killされたprocessが、次のtickより先にIPIでkernelへ戻った回数。
+#[cfg(feature = "qemu-test-smp-kill")]
+pub(crate) fn kill_kicks() -> usize {
+    KILL_KICKS.load(Ordering::Relaxed)
 }
 
 /// secondary hartの専用stack。HSM entryが`sp`をここへ切り替えるまで

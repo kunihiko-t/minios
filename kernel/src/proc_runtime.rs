@@ -692,8 +692,9 @@ pub(crate) unsafe fn proc_info(
 }
 
 /// `kill`のtable側処理。`target`を`Killed`へmarkして`Ok(())`を返し、
-/// 実際の回収と`waitpid`への終了code通知はrun loopが行う。`ECHILD`は
-/// 対象不在、`EINVAL`は自分自身、process contextがなければ`ENOSYS`。
+/// 実際の回収と`waitpid`への終了code通知はrun loopが行う。対象を別のhartが
+/// 実行中なら、そのhartへIPIを送る。`ECHILD`は対象不在、`EINVAL`は自分自身、
+/// process contextがなければ`ENOSYS`。
 ///
 /// # Safety
 ///
@@ -710,7 +711,13 @@ pub(crate) unsafe fn kill_pid(target: usize) -> Result<(), isize> {
     let Some(table) = (unsafe { table.as_mut() }) else {
         return Err(minios_abi::syscall::ENOSYS);
     };
-    table.mark_killed(caller, target)
+    table.mark_killed(caller, target)?;
+    // 呼び出し側はこのhartで実行中なので、実行中の対象はもう一方のhartにいる。
+    // IPIでそのhartをkernelへ戻らせ、次のtickを待たずに止める。
+    if table.get(target).is_some_and(|process| process.is_on_cpu()) {
+        crate::smp::kick_other_hart();
+    }
+    Ok(())
 }
 
 /// 現在processのimageを`elf`で置き替える (`exec`)。kernel stackとfd

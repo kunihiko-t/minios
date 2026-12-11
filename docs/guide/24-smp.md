@@ -7,6 +7,7 @@ hartごとに異なる実行状態を`tp`が指す`HartLocal`へ分け、二つ�
 kernelの共有状態をbig kernel lock（BKL）一つで直列化し、trap handlerが`Resume`と`ReturnToKernel`でlockを手放す位置を変える理由を確認します。
 実行中のprocessを`on_cpu`で守る規約と、選べるprocessのないhartを`wfi`で眠らせて別のhartがIPIで起こす仕組みを、`smp-sched`と`smp-wake`のQEMU testで確かめます。
 syscall中にkernel stackが溢れたとき、どちらのhartでも溢れたstackとして診断できることを、`smp-stack`のQEMU testで確かめます。
+別のhartで計算中のprocessを`kill`したとき、IPIでそのhartをkernelへ戻らせ、次のtickを待たずに止めることを、`smp-kill`のQEMU testで確かめます。
 
 ## 背景
 
@@ -122,7 +123,7 @@ hart Aのtrap窓で対象を回収すると、hart Bがまだ使っているkern
 そこで`kill`は、[`ProcessTable::mark_killed`](../../kernel/src/process/mod.rs)で対象を`Killed`へmarkするだけで、回収はdispatch loopへ任せます。
 
 - 対象が実行中でなければ、次にloopを回したhartが`killed_pids`で見つけ、`complete_process`で終了code `EXIT_CODE_KILLED`（75）の記録、`ProcExit` frameの送信、`waitpid`で待つprocessの起床、資源の回収を行います。
-- 対象が実行中なら、`killed_pids`は`on_cpu`のprocessを返しません。対象は遅くとも次のtimer割り込みでtrapし、handlerは`current_process_killed`で自分のprocessがkillされたことを知ります。`user_trap_killed`はsyscallもfaultも処理せず、timerの再予約やPLICのclaimなど割り込みの後始末だけを済ませて`ReturnToKernel`で戻り、`on_cpu`を下ろした後のloopが回収します。
+- 対象が実行中なら、`killed_pids`は`on_cpu`のprocessを返しません。`kill`は対象を実行中のhartへIPIを送り（次の節の最後で説明します）、対象はそのsoftware割り込みでtrapします。IPIがなくても、遅くとも次のtimer割り込みでtrapします。handlerは`current_process_killed`で自分のprocessがkillされたことを知ります。`user_trap_killed`はsyscallもfaultも処理せず、IPIのpendingを下ろす、timerを再予約する、PLICのclaimを済ませるといった割り込みの後始末だけを行って`ReturnToKernel`で戻り、`on_cpu`を下ろした後のloopが回収します。
 
 handlerが`current_process`のpointerを解参照できるのは、`on_cpu`のprocessがtableから取り出されず、`Box`の確保先もtableの詰め直しで動かないからです。
 
@@ -158,6 +159,14 @@ tableを見直すのは、loopの先頭です。
 もう一方のhartが仕事を作ったのがその区間より前なら、`pick_next`がその仕事を見つけるので眠りません。
 区間より後なら、印が立っているのでIPIが送られます。
 IPIが`wfi`より先に届いても、`sip.SSIP`がpendingのまま残り、`sie.SSIE`が立っているので、`wfi`はすぐに戻ります。
+
+IPIは、U-modeでprocessを実行中のhartをkernelへ戻すのにも使います。
+[`kernel/src/proc_runtime.rs`](../../kernel/src/proc_runtime.rs)の`kill_pid`は、killした対象が`on_cpu`なら、[`smp.rs`](../../kernel/src/smp.rs)の`kick_other_hart`でもう一方のhartへIPIを送ります。
+`kill`を呼んだprocessはこのhartで実行中なので、実行中の対象は必ずもう一方のhartにいます。
+IPIを受けたhartは計算の途中でtrapし、`user_trap_killed`が`sip.SSIP`を下ろして`ReturnToKernel`で戻ります。
+IPIを送らなければ、syscallを挟まずに計算を続ける対象は次のtickまで走り続け、killから回収まで最大10 msかかります。
+もう一方のhartが`__run_user`の出入りの途中でkernelにいた場合、IPIは`sip.SSIP`のpendingとして残ります。そのhartは今のtrapの処理でkillを見つけるか、次にU-modeへ入った直後にsoftware割り込みでtrapし、同じ確認を通ります。
+SBIがIPIを拒んでも対象は次のtickで止まるため、`kick_other_hart`は`send_ipi`の結果を確かめません。
 
 QEMUとOpenSBIでは、SBIのIPIはM-modeを経由して届きます。
 OpenSBIは送り先のhartのM-mode software割り込み（CLINTの`msip`）を立て、送り先で動くOpenSBIのhandlerが`sip.SSIP`を立ててから戻ります。
@@ -247,6 +256,30 @@ kernelはmarkerを出す前に、もう一方のhartが記録したstack topが0
 harnessは、溢れの診断とmarkerに加えて、`b1`から`b3`が届くことと、`MiniOS kernel trap`も`ProcExit`も届かないことを確かめます。
 stack topを全hartで一つの変数に置く実装では、同じ溢れが`MiniOS kernel trap: scause=0x000000000000000f ...`と報告され、testは失敗します。
 
+`smp-kill` testは、[`guest/src/bin/smp_kill.rs`](../../guest/src/bin/smp_kill.rs)のkiller（pid 0）と、[`guest/src/bin/smp_victim.rs`](../../guest/src/bin/smp_victim.rs)のvictim三つ（pid 1から3）を実行します。
+victimは引数の時間（100 ms、250 ms、400 ms）だけ眠ってから、syscallを挟まずに計算を続けます。
+killerは`clock`以外のsyscallを挟まずに計算しながら待ち、各victimが計算を始めてから約50 ms後にkillします。
+killerが自分のhartで計算を続けるため、計算中のvictimはもう一方のhartで実行されています。
+
+```console
+$ cargo xtask test smp-kill
+...
+MiniOS sched: spawned pid=0 name=killer
+MiniOS sched: spawned pid=1 name=victim1
+MiniOS sched: spawned pid=2 name=victim2
+MiniOS sched: spawned pid=3 name=victim3
+killer done
+[MINIOS_TEST] smp-kill: ok harts=2 kicks=3
+MiniOS payload: ok processes=4 switches=6
+phase 1/1 passed (elapsed: ...)
+summary: PASSED all 1 phases (elapsed: ...)
+```
+
+kernelの`user_trap_killed`は、killされたprocessのsoftware割り込みのtrapのうち、`sip.STIP`が立っていない回を、次のtickより先にIPIで戻った回として数えます。
+`kicks`はその回数で、1回以上ならmarkerが`ok`になります。
+harnessはmarkerに加えて、三つのvictimの終了（終了code 75）が全てkillerの終了（終了code 0）より先に届くことと、`killer done`が一回出ること、`processes=4`を確かめます。
+IPIを送らない実装でも、victimは次のtickでkernelへ戻ってkillを見つけるため、終了の順序は同じです。戻った経路はmarkerで確かめます。
+
 testのpayloadではなく手で操作して確かめるには、`cargo xtask sh --smp 2`で第23章のuser shellを2 hartで起動します。
 pipeline、background job、`kill`を組み合わせて、二つのhartが同時にprocessを実行し、回収する経路を対話的に試せます。
 
@@ -255,6 +288,7 @@ pipeline、background job、`kill`を組み合わせて、二つのhartが同時
 - BKLを持ったまま`wfi`で眠る：もう一方のhartのtrap handlerがlockを取れないため、そのhartで実行中のprocessはsyscallからも割り込みからも戻れず、payloadが止まります。
 - `enter_idle`を、BKLを手放した後に呼ぶ：手放してから印を立てるまでの間にもう一方のhartが仕事を作ると、印がまだないためIPIは送られず、仕事は次のtickまで残ります。窓が狭いため`smp-wake`はほとんどの回で通り、testでは見つけにくい誤りです。
 - `on_cpu`を立てる前にBKLを手放す：もう一方のhartが同じprocessを選び、二つのhartが同じcontextとkernel trap stackを同時に使って壊します。
+- `kick_other_hart`で、IPIの送り先のmaskをslotの番号で作る：OpenSBIはどちらのhartからでもkernelを起動し得るため、slotとhart IDは一致するとは限りません。boot hartがhart 1になった回は、IPIが`kill`を呼んだhart自身へ届き、対象は次のtickまで止まりません。boot hartがhart 0の回は通るため、`smp-kill`を何回か実行して確かめます。
 - 実行中のprocessを`kill`のtrap窓で回収する：対象のhartがまだ使っているkernel trap stackとaddress spaceを解放し、そのhartの次のtrapは解放済みのmemoryへcontextを保存します。
 - 両方のhartで`TICKS`を進める：`clock`が実時間の2倍の速さで進み、`sleep`が指定の半分ほどの時間で戻ります。
 - `sie.SSIE`を立て忘れる：眠っているhartはM-modeの割り込みで起きるため、QEMUでは`smp-wake`が通ります。しかし`wfi`へ入る前にIPIが届いた回は、SSIEのない`wfi`が残った`sip.SSIP`で戻らず、次のtickまで眠ります。SBIの仕様が約束するのはsupervisor software割り込みであり、M-modeを経由しない実装では、IPIで起きる保証そのものがなくなります。
@@ -266,6 +300,11 @@ pipeline、background job、`kill`を組み合わせて、二つのhartが同時
 [`kernel/src/smp.rs`](../../kernel/src/smp.rs)の`wake_idle_hart`で`send_ipi`の呼び出しをcomment outし、`cargo xtask test smp-wake`を実行してください。
 markerは`smp-wake: failed harts=2 ipi_wakes=0`になり、testは失敗します。
 それでもvictimは回収され、`killer done`とmarkerまで出力が進むことを、失敗時の診断に含まれる受信出力で確かめてください。
+確認後は呼び出しを元に戻します。
+
+同じように、[`kernel/src/proc_runtime.rs`](../../kernel/src/proc_runtime.rs)の`kill_pid`で`kick_other_hart`の呼び出しをcomment outし、`cargo xtask test smp-kill`を実行してください。
+markerは`smp-kill: failed harts=2 kicks=0`になり、testは失敗します。
+victimは次のtickでkernelへ戻ってkillを見つけるため、payloadは最後まで進みます。
 確認後は呼び出しを元に戻します。
 
 [`kernel/src/process/tests/table.rs`](../../kernel/src/process/tests/table.rs)の`waiting_work_counts_only_what_no_hart_is_running`は、最後にprocess 0の`on_cpu`を下ろし、`has_waiting_work`が`true`になることを確かめます。

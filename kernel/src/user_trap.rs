@@ -208,8 +208,9 @@ unsafe fn handle_user_trap_locked(context: *mut UserContext) -> RunExit {
             crate::smp::wake_idle_hart(|| true);
             RunExit::Resume
         }
-        // idleの外で届いたIPI。眠っていないhartには用がないため、pendingを
-        // 下ろして同じuser contextへそのまま戻す。
+        // killされていないprocessへ届いたIPI。既に起きていたhartへの
+        // `wake_idle_hart`や、対象の回収後に届いた`kick_other_hart`の残りで、
+        // 用がないためpendingを下ろして同じuser contextへそのまま戻す。
         TrapAction::Software => {
             crate::smp::clear_ipi();
             RunExit::Resume
@@ -242,7 +243,12 @@ fn user_trap_killed(action: TrapAction) -> RunExit {
             }
         }
         TrapAction::External => crate::drivers::plic::handle_external_pending(),
-        TrapAction::Software => crate::smp::clear_ipi(),
+        // killしたhartが送ったIPI（`kick_other_hart`）で、次のtickより先に戻った。
+        TrapAction::Software => {
+            #[cfg(feature = "qemu-test-smp-kill")]
+            crate::smp::note_kill_kick();
+            crate::smp::clear_ipi();
+        }
         TrapAction::SystemCall | TrapAction::Fatal { .. } => {}
     }
     hart::current().set_outcome(USER_RUN_OUTCOME_PREEMPTED);
