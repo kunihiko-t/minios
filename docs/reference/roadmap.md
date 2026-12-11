@@ -128,7 +128,7 @@ user heap、時刻と待機、fdの複製、spawnへの引数渡し、user libra
 - **heap成長pageの返却**（完了）：`dealloc`の直後に`Heap::release_grown_pages`が下端の連続した空きpageを`init_start`まで切り離し、`GlobalAlloc`実装が`FrameAllocator`へ返します。
   初期領域はpoolの管理範囲外のため返さず、`cargo xtask test heap`で返却後の基準復元を検証しています。
 - **FAT32 write pathの整合性**（完了）：FSInfoは読まず実値も維持せず、最初のFAT更新で`free`・`next`を規定の「不明」値へ揃える形に決めました。
-  signatureの無いsectorへは正しいFSInfoをまるごと書き、二面目が失われたimageは一面目で読み進めて次の更新で再同期します。cluster chainとcluster再利用の規約はhost testで固定しています。
+  0だけの未初期化sectorへは正しいFSInfoをまるごと書き、FSInfoでも未初期化でもないsectorには触れません。二面目が失われたimageは一面目で読み進めて次の更新で再同期します。cluster chainとcluster再利用の規約はhost testで固定しています。
 - **host側のfuzz test**（完了）：FAT32 volume parser、ELF headerとload plan、boot payloadのmanifest経路に`cargo xtask fuzz`の決定性harnessを置きました。
   後からnetwork stackの受信frame処理（`net`）、firmwareが渡すDevice Treeのparser（`fdt`）、FAT32の書き込み経路（`fat32-write`）も対象に加えました。
   `fdt`はPLIC仕様の上限を超えるsource番号を受理する経路を見つけたため、parserはその番号を割り込みなしとして扱うようにしました。

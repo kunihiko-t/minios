@@ -471,18 +471,20 @@ impl<R: SectorReader + SectorWriter> Fat32<R> {
     /// 正しいFSInfoへ一度だけ揃える。このdriverはFSInfoを一切読まずfree
     /// clusterをFAT走査で決めるため、実値を維持するcostを払わない。
     /// 古い実測値を残すと他のreaderや`fsck`へ誤情報を配り続けるため、
-    /// 最初のFAT更新でunknownへ揃える。signatureが欠けるsector（専用領域の
-    /// 未初期化を含む）へは正しいFSInfoをまるごと書く。
+    /// 最初のFAT更新でunknownへ揃える。
+    ///
+    /// 書き換えるのは、lead signatureを持つFSInfoと、0だけの未初期化sector
+    /// だけである。未初期化sectorへは正しいFSInfoをまるごと書く。それ以外の
+    /// 中身を持つsectorは、BPBの指す先がFSInfoではない（backup boot sectorや
+    /// boot codeなど）とみなして触れない。lead signatureの無いsectorはどの
+    /// readerもFSInfoとして使わないため、残しても誤情報にはならない。読めない
+    /// sectorも中身を確かめられないため書かない。
     fn mark_fsinfo_unknown(&mut self, scratch: &mut [u8; 512]) -> Result<(), FatError<R::Error>> {
         if self.fsinfo_marked || self.fsinfo_lba == 0 {
             return Ok(());
         }
-        if let Ok(()) = self.reader.read_sector(self.fsinfo_lba, scratch)
-            && read_u32(scratch, 0) == FSINFO_LEAD_SIG
-            && read_u32(scratch, 484) == FSINFO_STRUCT_SIG
-            && read_u32(scratch, 488) == FSINFO_UNKNOWN
-            && read_u32(scratch, 492) == FSINFO_UNKNOWN
-            && read_u32(scratch, 508) == FSINFO_TRAIL_SIG
+        if self.reader.read_sector(self.fsinfo_lba, scratch).is_err()
+            || !fsinfo_needs_marking(scratch)
         {
             self.fsinfo_marked = true;
             return Ok(());
@@ -1155,4 +1157,18 @@ impl<R: SectorReader + SectorWriter> Fat32<R> {
             }
         }
     }
+}
+
+/// FSInfo sectorへ「free/next不明」を書くべきか。lead signatureを持ち、
+/// まだ正しい「不明」の形になっていないFSInfoと、0だけの未初期化sectorが
+/// 対象である。それ以外の中身はFSInfoではないとみなす。
+#[cfg(not(target_arch = "riscv32"))]
+fn fsinfo_needs_marking(sector: &[u8; 512]) -> bool {
+    if read_u32(sector, 0) != FSINFO_LEAD_SIG {
+        return sector.iter().all(|byte| *byte == 0);
+    }
+    !(read_u32(sector, 484) == FSINFO_STRUCT_SIG
+        && read_u32(sector, 488) == FSINFO_UNKNOWN
+        && read_u32(sector, 492) == FSINFO_UNKNOWN
+        && read_u32(sector, 508) == FSINFO_TRAIL_SIG)
 }

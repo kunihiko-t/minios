@@ -350,6 +350,44 @@ fn first_fat_mutation_repairs_an_uninitialized_fsinfo_sector() {
     assert_eq!(read_u32(fsinfo, 508), 0xaa55_0000);
 }
 
+// Catches the mark overwriting whatever the BPB names as FSInfo: a sector
+// with neither the lead signature nor all zeros holds something else (here
+// a backup boot sector), and only a recognizable FSInfo or an
+// uninitialized sector may be rewritten.
+#[test]
+fn first_fat_mutation_leaves_a_foreign_sector_named_as_fsinfo() {
+    let backup_boot = writable_sectors()[0].1;
+    let mut fs = mounted_fsinfo_fixture(backup_boot);
+    fs.create_dir("NEWDIR").unwrap();
+    assert_eq!(sector_of(&fs, 1), &backup_boot);
+}
+
+// Catches an FSInfo whose lead signature survives but whose other fields
+// rotted: it is still recognizably FSInfo, so the mark rewrites it whole.
+#[test]
+fn first_fat_mutation_rewrites_a_damaged_fsinfo() {
+    let mut damaged = fsinfo_sector(true);
+    write_u32(&mut damaged, 484, 0);
+    let mut fs = mounted_fsinfo_fixture(damaged);
+    fs.create_dir("NEWDIR").unwrap();
+    assert_eq!(sector_of(&fs, 1), &fsinfo_sector(true));
+}
+
+// Catches an unreadable FSInfo sector blocking every write: its content
+// cannot be checked, so the mark skips it and FAT updates go ahead.
+#[test]
+fn an_unreadable_fsinfo_sector_does_not_block_writes() {
+    let base = writable_sectors();
+    let mut boot = base[0].1;
+    write_u16(&mut boot, 48, 1);
+    let mut sectors = base;
+    sectors[0] = (0, boot);
+    // lba 1 is absent from the fixture, so reading or writing it fails.
+    let mut fs = Fat32::mount(MemoryReader::with_sectors(sectors)).unwrap();
+    fs.create_dir("NEWDIR").unwrap();
+    assert!(fs.stat("NEWDIR").unwrap().directory);
+}
+
 // Catches the mark reaching volumes without an FSInfo pointer: writes
 // must proceed without touching any extra sector (lba 1 is absent from
 // the fixture, so a stray write would fail with MissingSector).
