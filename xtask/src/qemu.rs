@@ -2181,7 +2181,7 @@ const SPAWN_ARGS_EXPECTED_FRAMES: [&[u8]; 11] = [
     PAYLOAD_DIAGNOSTIC_FRAME,
 ];
 
-/// user shellが受け付ける1行の上限（`guest/src/bin/sh.rs`の`LINE_MAX`）。
+/// user shellが受け付ける1行の上限（`guest/src/bin/sh/syntax.rs`の`LINE_MAX`）。
 const USER_SHELL_LINE_MAX: usize = 256;
 
 /// 改行を除いて上限ちょうどの行。built-inの`cd /`の後を空白で埋めており、

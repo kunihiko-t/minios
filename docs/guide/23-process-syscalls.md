@@ -124,7 +124,8 @@ run loopはkernel `satp`へ戻った後に`take_retired_image`で旧imageを取�
 ### user shellのpipeline
 
 ここまでのsystem callを組み合わせると、kernelを変えずにuser modeのshellを書けます。
-[`guest/src/bin/sh.rs`](../../guest/src/bin/sh.rs)は、FAT32 diskへ置く`SH.ELF`としてstdinを1行ずつ読みます。
+[`guest/src/bin/sh/main.rs`](../../guest/src/bin/sh/main.rs)は、FAT32 diskへ置く`SH.ELF`としてstdinを1行ずつ読みます。
+syscallを呼ばない行の組み立てと字句・構文の解析は[`syntax.rs`](../../guest/src/bin/sh/syntax.rs)へ分けてあり、host上の`cargo test -p minios-guest --lib`が検査します。
 `|`で区切った最大7個のcommandをpipelineとして起動し、最初のcommandには`< file`、最後のcommandには`> file`を付けられます。
 `/`を含まないcommand名`NAME`は`/BIN/NAME.ELF`（大文字）へ、`/`を含む語はそのままpathとして解決します。
 built-inは`exit [code]`、`cd [dir]`、`pwd`、`true`、`false`、`wait [pid...]`、`kill pid...`の7つです。

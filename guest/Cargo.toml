@@ -223,7 +223,7 @@ doctest = false
 
 [[bin]]
 name = "minios-guest-sh"
-path = "src/bin/sh.rs"
+path = "src/bin/sh/main.rs"
 test = false
 bench = false
 doctest = false

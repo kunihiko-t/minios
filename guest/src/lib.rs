@@ -14,6 +14,13 @@ pub mod process;
 pub mod sys;
 pub mod time;
 
+// user shell（`SH.ELF`）のsyscallを呼ばない部分。binが`mod syntax`として
+// 使うfileを、host上の`cargo test -p minios-guest --lib`でも検査する
+// （kernelのlibが`shell`をtest buildだけで読むのと同じ形）。
+#[cfg(test)]
+#[path = "bin/sh/syntax.rs"]
+mod sh_syntax;
+
 use core::{ffi::CStr, iter::FusedIterator};
 
 /// panic時の終了code。全sample guestが失敗時に使う値と同じ。
