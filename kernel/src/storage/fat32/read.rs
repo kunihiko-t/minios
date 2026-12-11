@@ -415,6 +415,10 @@ impl<R: SectorReader> Fat32<R> {
         Ok(found)
     }
 
+    /// `dir_cluster`のdirectoryにあるentryのうち、kernelが名前として扱える
+    /// ものを並び順に`visit`へ渡す。`.`、`..`、削除跡、LFN chunk、volume
+    /// label、OEM文字を含む8.3名のように`parse_dir_entry`が読めないentryは
+    /// 渡さない。`visit`がtrueを返せばそこで止める。
     pub(super) fn walk_dir<F>(
         &mut self,
         dir_cluster: u32,
@@ -424,9 +428,43 @@ impl<R: SectorReader> Fat32<R> {
     where
         F: FnMut(&DirEntry, DirLoc) -> bool,
     {
+        let mut lfn = PendingLfn::new();
+        self.walk_records(dir_cluster, scratch, |record, loc| {
+            if record[11] == 0x0f {
+                // LFN chunk。直後のshort entryへ名を引き継ぐ。
+                lfn.push(record);
+                return false;
+            }
+            if record[0] == 0xe5 {
+                // deleted entryはLFNとshort entryの対応を切る。
+                lfn.reset();
+                return false;
+            }
+            match parse_dir_entry(record) {
+                Some(mut entry) => {
+                    lfn.apply(&mut entry, record);
+                    visit(&entry, loc)
+                }
+                None => false,
+            }
+        })
+    }
+
+    /// `dir_cluster`のdirectoryにある32 byteのrecordを、終端印（先頭byteが0）
+    /// の手前まで並び順に`visit`へ渡す。削除跡、LFN chunk、kernelが名前と
+    /// して扱えないentryも含め、すべてのrecordを渡す。`visit`がtrueを
+    /// 返せばそこで止める。
+    pub(super) fn walk_records<F>(
+        &mut self,
+        dir_cluster: u32,
+        scratch: &mut [u8; 512],
+        mut visit: F,
+    ) -> Result<(), FatError<R::Error>>
+    where
+        F: FnMut(&[u8], DirLoc) -> bool,
+    {
         let mut cluster = dir_cluster;
         let mut clusters_read = 0;
-        let mut lfn = PendingLfn::new();
         loop {
             if !self.is_data_cluster(cluster) || clusters_read >= self.data_cluster_count {
                 return Err(FatError::CorruptChain);
@@ -443,27 +481,13 @@ impl<R: SectorReader> Fat32<R> {
                     if scratch[offset] == 0 {
                         return Ok(());
                     }
-                    let record = &scratch[offset..offset + 32];
-                    if record[11] == 0x0f {
-                        // LFN chunk。直後のshort entryへ名を引き継ぐ。
-                        lfn.push(record);
-                        continue;
-                    }
-                    if record[0] == 0xe5 {
-                        // deleted entryはLFNとshort entryの対応を切る。
-                        lfn.reset();
-                        continue;
-                    }
-                    if let Some(mut entry) = parse_dir_entry(record) {
-                        lfn.apply(&mut entry, record);
-                        let loc = DirLoc {
-                            dir_head: dir_cluster,
-                            cluster,
-                            index: sector_in_cluster as u32 * 16 + offset as u32 / 32,
-                        };
-                        if visit(&entry, loc) {
-                            return Ok(());
-                        }
+                    let loc = DirLoc {
+                        dir_head: dir_cluster,
+                        cluster,
+                        index: sector_in_cluster as u32 * 16 + offset as u32 / 32,
+                    };
+                    if visit(&scratch[offset..offset + 32], loc) {
+                        return Ok(());
                     }
                 }
                 sector_in_cluster += 1;

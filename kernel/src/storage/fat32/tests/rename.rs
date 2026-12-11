@@ -270,6 +270,49 @@ fn rename_rejects_dir_to_file_and_nonempty_dir_targets() {
     assert_eq!(&root[64..75], b"EMPTYD     ");
 }
 
+// Catches rename replacing a target directory whose only entry is one the
+// kernel cannot name (an OEM byte in the short name): the target's chain
+// would be freed, and the hidden entry's cluster 8 left allocated with
+// nothing pointing at it.
+#[test]
+fn rename_keeps_a_target_directory_holding_an_entry_it_cannot_name() {
+    let mut fat = writable_fat();
+    write_fat_entry(&mut fat, 6, 0x0fff_ffff);
+    write_fat_entry(&mut fat, 8, 0x0fff_ffff);
+
+    let mut root = [0; 512];
+    write_directory_entry(&mut root, 0, b"SOURCE     ", 0x10, 5, 0);
+    write_directory_entry(&mut root, 1, b"TARGET     ", 0x10, 6, 0);
+    let mut source = [0; 512];
+    write_directory_entry(&mut source, 0, b".          ", 0x10, 5, 0);
+    write_directory_entry(&mut source, 1, b"..         ", 0x10, 0, 0);
+    let mut target = [0; 512];
+    write_directory_entry(&mut target, 0, b".          ", 0x10, 6, 0);
+    write_directory_entry(&mut target, 1, b"..         ", 0x10, 0, 0);
+    write_directory_entry(&mut target, 2, b"PIPECH  \xdcLF", 0x20, 8, 200);
+    let mut fs = Fat32::mount(MemoryReader::with_sectors([
+        (0, writable_boot_sector()),
+        (32, fat),
+        (33, root),
+        (36, source),
+        (37, target),
+        (38, [0; 512]),
+        (39, [0; 512]),
+    ]))
+    .unwrap();
+
+    assert!(matches!(
+        fs.rename("SOURCE", "TARGET"),
+        Err(FatError::NotEmpty)
+    ));
+    let root = sector_of(&fs, 33);
+    assert_eq!(&root[0..11], b"SOURCE     ");
+    assert_eq!(&root[32..43], b"TARGET     ");
+    let fat = sector_of(&fs, 32);
+    assert_eq!(read_u32(fat, 6 * 4) & 0x0fff_ffff, 0x0fff_ffff);
+    assert_eq!(read_u32(fat, 8 * 4) & 0x0fff_ffff, 0x0fff_ffff);
+}
+
 // Catches dir→empty-dir replacement failing to free the target's
 // chain or deleting the source's entry instead of the target's.
 #[test]

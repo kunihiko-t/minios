@@ -147,3 +147,79 @@ fn remove_dir_rejects_files_missing_paths_and_lfn_dir_runs() {
     assert_eq!(root[64], 0xe5);
     assert_eq!(read_u32(sector_of(&fs, 32), 4 * 4) & 0x0fff_ffff, 0);
 }
+
+/// rootに`KEEPDIR`（cluster 5）を持ち、その中の`.`/`..`の後ろへ`records`を
+/// 並べたfixture。`records`はslot 2から順に置き、cluster 6をchainの終端と
+/// してFATへ記す。
+fn mounted_dir_with_records(records: &[[u8; 32]]) -> Fat32<MemoryReader<5>> {
+    let mut fat = writable_fat();
+    write_fat_entry(&mut fat, 6, 0x0fff_ffff);
+
+    let mut root = [0; 512];
+    write_directory_entry(&mut root, 0, b"KEEPDIR    ", 0x10, 5, 0);
+
+    let mut dir = [0; 512];
+    write_directory_entry(&mut dir, 0, b".          ", 0x10, 5, 0);
+    write_directory_entry(&mut dir, 1, b"..         ", 0x10, 0, 0);
+    for (index, record) in records.iter().enumerate() {
+        dir[(index + 2) * 32..(index + 3) * 32].copy_from_slice(record);
+    }
+
+    Fat32::mount(MemoryReader::with_sectors([
+        (0, writable_boot_sector()),
+        (32, fat),
+        (33, root),
+        (36, dir),
+        (37, [0; 512]),
+    ]))
+    .unwrap()
+}
+
+/// `name`、`attributes`、`first_cluster`、`size`を持つ32 byte record。
+fn record(name: &[u8; 11], attributes: u8, first_cluster: u32, size: u32) -> [u8; 32] {
+    let mut sector = [0; 512];
+    write_directory_entry(&mut sector, 0, name, attributes, first_cluster, size);
+    sector[..32].try_into().unwrap()
+}
+
+// Catches remove_dir judging emptiness by the entries walk_dir yields. A
+// short name with an OEM byte is legal FAT but invisible to the kernel, and
+// a record with the volume-label bit is skipped as a label even when it
+// points at a cluster. Deleting the directory would leave cluster 6
+// allocated with nothing pointing at it (fsck.fat: "Reclaimed 1 unused
+// cluster").
+#[test]
+fn remove_dir_keeps_a_directory_holding_entries_it_cannot_name() {
+    for hidden in [
+        record(b"PIPECH  \xdcLF", 0x20, 6, 200),
+        record(b"CHILD   ELF", 0x28, 6, 204),
+    ] {
+        let mut fs = mounted_dir_with_records(&[hidden]);
+        let mut listed = 0;
+        fs.for_each_entry("KEEPDIR", |_| listed += 1).unwrap();
+        assert_eq!(listed, 0);
+
+        assert!(matches!(fs.remove_dir("KEEPDIR"), Err(FatError::NotEmpty)));
+        assert_eq!(&sector_of(&fs, 33)[0..11], b"KEEPDIR    ");
+        let fat = sector_of(&fs, 32);
+        assert_eq!(read_u32(fat, 5 * 4) & 0x0fff_ffff, 0x0fff_ffff);
+        assert_eq!(read_u32(fat, 6 * 4) & 0x0fff_ffff, 0x0fff_ffff);
+    }
+}
+
+// Catches the raw emptiness check counting records that hold nothing:
+// deleted entries and an LFN chunk whose short entry is gone do not keep a
+// directory alive.
+#[test]
+fn remove_dir_ignores_deleted_and_orphaned_lfn_records() {
+    let mut lfn = [0; 512];
+    write_lfn_records(&mut lfn, 0, "orphan", b"ORPHAN     ");
+    let mut fs = mounted_dir_with_records(&[
+        record(b"\xe5ONE    TXT", 0x20, 0, 0),
+        lfn[..32].try_into().unwrap(),
+    ]);
+
+    assert_eq!(fs.remove_dir("KEEPDIR").unwrap(), (2, 0));
+    assert_eq!(sector_of(&fs, 33)[0], 0xe5);
+    assert_eq!(read_u32(sector_of(&fs, 32), 5 * 4) & 0x0fff_ffff, 0);
+}
