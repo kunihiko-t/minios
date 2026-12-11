@@ -345,6 +345,10 @@ shellで作ったfileやdirectoryは、同じpathを渡した次の起動でも�
 大きさがMiniOSのimageと違うfileは、別のfileを壊さないよう使わずにerrorにします。
 imageの`BIN`にあるtoolは作ったときのものなので、toolを作り直したら新しいpathを使うかimageを消してください。
 
+`cargo xtask sh --smp 2`は同じshellを2 hartのQEMU `virt`で起動します。
+secondary hartもschedulerへ参加するため、pipelineの各commandやbackground jobが別々のhartで同時に走ります（[第24章](24-smp.md)）。
+`--disk`と`--smp`は、どちらの順でも一緒に渡せます。
+
 ## よくある失敗
 
 - `insert`の前にpidを使う：`Process::spawn`が返すprocessのpidは仮の`usize::MAX`で、実際のpidは`ProcessTable::insert`が採番します。

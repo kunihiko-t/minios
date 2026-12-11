@@ -691,7 +691,7 @@ pub fn run(command: Command) -> Result<(), XtaskError> {
             cargo::build_kernel(false)?;
         }
         Command::Run => qemu::run_kernel()?,
-        Command::Sh(disk) => qemu::run_user_shell(disk.as_deref())?,
+        Command::Sh(options) => qemu::run_user_shell(options.disk.as_deref(), options.harts)?,
         Command::Bundle(options) => {
             let request = bundle::BundleRequest {
                 name: options.name,

@@ -247,6 +247,9 @@ kernelはmarkerを出す前に、もう一方のhartが記録したstack topが0
 harnessは、溢れの診断とmarkerに加えて、`b1`から`b3`が届くことと、`MiniOS kernel trap`も`ProcExit`も届かないことを確かめます。
 stack topを全hartで一つの変数に置く実装では、同じ溢れが`MiniOS kernel trap: scause=0x000000000000000f ...`と報告され、testは失敗します。
 
+testのpayloadではなく手で操作して確かめるには、`cargo xtask sh --smp 2`で第23章のuser shellを2 hartで起動します。
+pipeline、background job、`kill`を組み合わせて、二つのhartが同時にprocessを実行し、回収する経路を対話的に試せます。
+
 ## よくある失敗
 
 - BKLを持ったまま`wfi`で眠る：もう一方のhartのtrap handlerがlockを取れないため、そのhartで実行中のprocessはsyscallからも割り込みからも戻れず、payloadが止まります。
