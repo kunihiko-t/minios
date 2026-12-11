@@ -83,7 +83,7 @@
 ## 2 hartの検査だけ失敗する
 
 - **症状**：1 hartの段階は通るが、`QEMU tests on two harts`の段階、`cargo xtask test --smp 2 <test>`、または`smp-*`のtestだけが失敗する。同じtestでも、通る回と失敗する回がある。
-- **診断コマンド**：`cargo xtask test --smp 2 boot`（`boot`は失敗したtest名に置き換え、数回実行する）
+- **診断コマンド**：`cargo xtask test --smp 2 --repeat 10 boot`（`boot`は失敗したtest名に置き換える）
 - **考えられる原因**：OpenSBIは抽選でどちらのhartからkernelを起動するかを決めるため、hart idやPLICのcontextを0番に固定した実装は、hart 1から起動した回だけ失敗する。
   payloadを走らせるtestでは二つのhartが同時にprocessを実行するため、big kernel lockや`on_cpu`の扱いの誤りも表に出る。
 - **修正方法**：失敗時の出力にあるOpenSBIのbannerで`Boot HART ID`を確かめる。

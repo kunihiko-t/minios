@@ -14,7 +14,7 @@ pub mod tools;
 
 use std::{fmt, io::Write, path::Path, time::Instant};
 
-use cli::{Command, TestFilter};
+use cli::{Command, TestFilter, TestRequest};
 
 #[derive(Debug)]
 pub enum XtaskError {
@@ -594,87 +594,7 @@ fn run_phase_plan(phases: &[Phase]) -> Result<(), XtaskError> {
 
 fn phase_plan_for(command: &Command) -> Option<Vec<Phase>> {
     match command {
-        Command::Test(TestFilter::All) => Some(test_phases()),
-        Command::Test(TestFilter::Boot) => Some(vec![Phase::Qemu(qemu::TestKind::Boot)]),
-        Command::Test(TestFilter::Trap) => Some(vec![Phase::Qemu(qemu::TestKind::Trap)]),
-        Command::Test(TestFilter::Timer) => Some(vec![Phase::Qemu(qemu::TestKind::Timer)]),
-        Command::Test(TestFilter::Memory) => Some(vec![Phase::Qemu(qemu::TestKind::Memory)]),
-        Command::Test(TestFilter::Vm) => Some(vec![Phase::Qemu(qemu::TestKind::Vm)]),
-        Command::Test(TestFilter::Elf) => Some(vec![Phase::Qemu(qemu::TestKind::Elf)]),
-        Command::Test(TestFilter::UserEntry) => Some(vec![Phase::Qemu(qemu::TestKind::UserEntry)]),
-        Command::Test(TestFilter::UserTrap) => Some(vec![Phase::Qemu(qemu::TestKind::UserTrap)]),
-        Command::Test(TestFilter::UserSyscall) => {
-            Some(vec![Phase::Qemu(qemu::TestKind::UserSyscall)])
-        }
-        Command::Test(TestFilter::UserExit) => Some(vec![Phase::Qemu(qemu::TestKind::UserExit)]),
-        Command::Test(TestFilter::KernelStack) => {
-            Some(vec![Phase::Qemu(qemu::TestKind::KernelStack)])
-        }
-        Command::Test(TestFilter::Fdt) => Some(vec![Phase::Qemu(qemu::TestKind::Fdt)]),
-        Command::Test(TestFilter::Heap) => Some(vec![Phase::Qemu(qemu::TestKind::Heap)]),
-        Command::Test(TestFilter::Virtio) => Some(vec![Phase::Qemu(qemu::TestKind::Virtio)]),
-        Command::Test(TestFilter::Payload) => Some(vec![Phase::Qemu(qemu::TestKind::Payload)]),
-        Command::Test(TestFilter::PayloadArgs) => {
-            Some(vec![Phase::Qemu(qemu::TestKind::PayloadArgs)])
-        }
-        Command::Test(TestFilter::PayloadStdin) => {
-            Some(vec![Phase::Qemu(qemu::TestKind::PayloadStdin)])
-        }
-        Command::Test(TestFilter::File) => Some(vec![Phase::Qemu(qemu::TestKind::File)]),
-        Command::Test(TestFilter::FileFd) => Some(vec![Phase::Qemu(qemu::TestKind::FileFd)]),
-        Command::Test(TestFilter::FileWrite) => Some(vec![Phase::Qemu(qemu::TestKind::FileWrite)]),
-        Command::Test(TestFilter::FileUnlink) => {
-            Some(vec![Phase::Qemu(qemu::TestKind::FileUnlink)])
-        }
-        Command::Test(TestFilter::FileSeek) => Some(vec![Phase::Qemu(qemu::TestKind::FileSeek)]),
-        Command::Test(TestFilter::FileRename) => {
-            Some(vec![Phase::Qemu(qemu::TestKind::FileRename)])
-        }
-        Command::Test(TestFilter::FileMkdir) => Some(vec![Phase::Qemu(qemu::TestKind::FileMkdir)]),
-        Command::Test(TestFilter::FileSpawn) => Some(vec![Phase::Qemu(qemu::TestKind::FileSpawn)]),
-        Command::Test(TestFilter::FileWaitpid) => {
-            Some(vec![Phase::Qemu(qemu::TestKind::FileWaitpid)])
-        }
-        Command::Test(TestFilter::FileStat) => Some(vec![Phase::Qemu(qemu::TestKind::FileStat)]),
-        Command::Test(TestFilter::FileReaddir) => {
-            Some(vec![Phase::Qemu(qemu::TestKind::FileReaddir)])
-        }
-        Command::Test(TestFilter::FileExec) => Some(vec![Phase::Qemu(qemu::TestKind::FileExec)]),
-        Command::Test(TestFilter::FileFdinherit) => {
-            Some(vec![Phase::Qemu(qemu::TestKind::FileFdinherit)])
-        }
-        Command::Test(TestFilter::FilePipe) => Some(vec![Phase::Qemu(qemu::TestKind::FilePipe)]),
-        Command::Test(TestFilter::UserHeap) => Some(vec![Phase::Qemu(qemu::TestKind::UserHeap)]),
-        Command::Test(TestFilter::UserSleep) => Some(vec![Phase::Qemu(qemu::TestKind::UserSleep)]),
-        Command::Test(TestFilter::UserDup) => Some(vec![Phase::Qemu(qemu::TestKind::UserDup)]),
-        Command::Test(TestFilter::SpawnArgs) => Some(vec![Phase::Qemu(qemu::TestKind::SpawnArgs)]),
-        Command::Test(TestFilter::UserShell) => Some(vec![Phase::Qemu(qemu::TestKind::UserShell)]),
-        Command::Test(TestFilter::Sched) => Some(vec![Phase::Qemu(qemu::TestKind::Sched)]),
-        Command::Test(TestFilter::SchedIo) => Some(vec![Phase::Qemu(qemu::TestKind::SchedIo)]),
-        Command::Test(TestFilter::SchedIoPartial) => {
-            Some(vec![Phase::Qemu(qemu::TestKind::SchedIoPartial)])
-        }
-        Command::Test(TestFilter::IrqUart) => Some(vec![Phase::Qemu(qemu::TestKind::IrqUart)]),
-        Command::Test(TestFilter::IrqBlk) => Some(vec![Phase::Qemu(qemu::TestKind::IrqBlk)]),
-        Command::Test(TestFilter::NetArp) => Some(vec![Phase::Qemu(qemu::TestKind::NetArp)]),
-        Command::Test(TestFilter::NetPing) => Some(vec![Phase::Qemu(qemu::TestKind::NetPing)]),
-        Command::Test(TestFilter::NetUdp) => Some(vec![Phase::Qemu(qemu::TestKind::NetUdp)]),
-        Command::Test(TestFilter::NetSock) => Some(vec![Phase::Qemu(qemu::TestKind::NetSock)]),
-        Command::Test(TestFilter::ProcFault) => Some(vec![Phase::Qemu(qemu::TestKind::ProcFault)]),
-        Command::Test(TestFilter::ProcKill) => Some(vec![Phase::Qemu(qemu::TestKind::ProcKill)]),
-        Command::Test(TestFilter::Shell) => Some(vec![Phase::Qemu(qemu::TestKind::Shell)]),
-        Command::Test(TestFilter::SmpBoot) => Some(vec![Phase::Qemu(qemu::TestKind::SmpBoot)]),
-        Command::Test(TestFilter::SmpTimer) => Some(vec![Phase::Qemu(qemu::TestKind::SmpTimer)]),
-        Command::Test(TestFilter::SmpIpi) => Some(vec![Phase::Qemu(qemu::TestKind::SmpIpi)]),
-        Command::Test(TestFilter::SmpIrq) => Some(vec![Phase::Qemu(qemu::TestKind::SmpIrq)]),
-        Command::Test(TestFilter::SmpHeap) => Some(vec![Phase::Qemu(qemu::TestKind::SmpHeap)]),
-        Command::Test(TestFilter::SmpSched) => Some(vec![Phase::Qemu(qemu::TestKind::SmpSched)]),
-        Command::Test(TestFilter::SmpWake) => Some(vec![Phase::Qemu(qemu::TestKind::SmpWake)]),
-        Command::Test(TestFilter::SmpStack) => Some(vec![Phase::Qemu(qemu::TestKind::SmpStack)]),
-        Command::Test(TestFilter::SmpKill) => Some(vec![Phase::Qemu(qemu::TestKind::SmpKill)]),
-        Command::TestOnTwoHarts(filter) => {
-            phase_plan_for(&Command::Test(*filter)).map(on_two_harts)
-        }
+        Command::Test(request) => Some(test_plan(request)),
         Command::Check => Some(check_phases()),
         Command::Setup
         | Command::Build
@@ -683,6 +603,86 @@ fn phase_plan_for(command: &Command) -> Option<Vec<Phase>> {
         | Command::Bundle(_)
         | Command::Fuzz(_) => None,
     }
+}
+
+/// `cargo xtask test`の計画。test名の段階を選び、2 hartなら`smp-*`以外の
+/// QEMU testを2 hartの段階へ置き換えてから、全体を`repeat`回並べる。
+fn test_plan(request: &TestRequest) -> Vec<Phase> {
+    let phases = match test_kind(request.filter) {
+        Some(kind) => vec![Phase::Qemu(kind)],
+        None => test_phases(),
+    };
+    let phases = if request.harts == 2 {
+        on_two_harts(phases)
+    } else {
+        phases
+    };
+    phases.repeat(request.repeat)
+}
+
+/// test名が選ぶQEMU test。`all`は一つに決まらないため`None`である。
+fn test_kind(filter: TestFilter) -> Option<qemu::TestKind> {
+    use qemu::TestKind as Kind;
+    Some(match filter {
+        TestFilter::All => return None,
+        TestFilter::Boot => Kind::Boot,
+        TestFilter::Trap => Kind::Trap,
+        TestFilter::Timer => Kind::Timer,
+        TestFilter::Memory => Kind::Memory,
+        TestFilter::Vm => Kind::Vm,
+        TestFilter::Elf => Kind::Elf,
+        TestFilter::UserEntry => Kind::UserEntry,
+        TestFilter::UserTrap => Kind::UserTrap,
+        TestFilter::UserSyscall => Kind::UserSyscall,
+        TestFilter::UserExit => Kind::UserExit,
+        TestFilter::KernelStack => Kind::KernelStack,
+        TestFilter::Fdt => Kind::Fdt,
+        TestFilter::Heap => Kind::Heap,
+        TestFilter::Virtio => Kind::Virtio,
+        TestFilter::Payload => Kind::Payload,
+        TestFilter::PayloadArgs => Kind::PayloadArgs,
+        TestFilter::PayloadStdin => Kind::PayloadStdin,
+        TestFilter::File => Kind::File,
+        TestFilter::FileFd => Kind::FileFd,
+        TestFilter::FileWrite => Kind::FileWrite,
+        TestFilter::FileUnlink => Kind::FileUnlink,
+        TestFilter::FileSeek => Kind::FileSeek,
+        TestFilter::FileRename => Kind::FileRename,
+        TestFilter::FileMkdir => Kind::FileMkdir,
+        TestFilter::FileSpawn => Kind::FileSpawn,
+        TestFilter::FileWaitpid => Kind::FileWaitpid,
+        TestFilter::FileStat => Kind::FileStat,
+        TestFilter::FileReaddir => Kind::FileReaddir,
+        TestFilter::FileExec => Kind::FileExec,
+        TestFilter::FileFdinherit => Kind::FileFdinherit,
+        TestFilter::FilePipe => Kind::FilePipe,
+        TestFilter::UserHeap => Kind::UserHeap,
+        TestFilter::UserSleep => Kind::UserSleep,
+        TestFilter::UserDup => Kind::UserDup,
+        TestFilter::SpawnArgs => Kind::SpawnArgs,
+        TestFilter::UserShell => Kind::UserShell,
+        TestFilter::Sched => Kind::Sched,
+        TestFilter::SchedIo => Kind::SchedIo,
+        TestFilter::SchedIoPartial => Kind::SchedIoPartial,
+        TestFilter::IrqUart => Kind::IrqUart,
+        TestFilter::IrqBlk => Kind::IrqBlk,
+        TestFilter::NetArp => Kind::NetArp,
+        TestFilter::NetPing => Kind::NetPing,
+        TestFilter::NetUdp => Kind::NetUdp,
+        TestFilter::NetSock => Kind::NetSock,
+        TestFilter::ProcFault => Kind::ProcFault,
+        TestFilter::ProcKill => Kind::ProcKill,
+        TestFilter::Shell => Kind::Shell,
+        TestFilter::SmpBoot => Kind::SmpBoot,
+        TestFilter::SmpTimer => Kind::SmpTimer,
+        TestFilter::SmpIpi => Kind::SmpIpi,
+        TestFilter::SmpIrq => Kind::SmpIrq,
+        TestFilter::SmpHeap => Kind::SmpHeap,
+        TestFilter::SmpSched => Kind::SmpSched,
+        TestFilter::SmpWake => Kind::SmpWake,
+        TestFilter::SmpStack => Kind::SmpStack,
+        TestFilter::SmpKill => Kind::SmpKill,
+    })
 }
 
 pub fn run(command: Command) -> Result<(), XtaskError> {
@@ -747,7 +747,7 @@ pub fn run(command: Command) -> Result<(), XtaskError> {
                 report.seed
             );
         }
-        Command::Test(_) | Command::TestOnTwoHarts(_) | Command::Check => {
+        Command::Test(_) | Command::Check => {
             unreachable!("phase commands returned above")
         }
     }
@@ -839,7 +839,7 @@ mod tests {
     #[test]
     fn public_test_all_command_connects_to_the_complete_test_plan() {
         assert_eq!(
-            phase_plan_for(&Command::Test(TestFilter::All)),
+            phase_plan_for(&Command::Test(TestRequest::new(TestFilter::All))),
             Some(test_phases())
         );
     }
@@ -1045,9 +1045,61 @@ mod tests {
         );
     }
 
+    /// `filter`を`harts`個のhartで1回実行する要求。
+    fn on_harts(filter: TestFilter, harts: usize) -> TestRequest {
+        TestRequest {
+            harts,
+            ..TestRequest::new(filter)
+        }
+    }
+
+    #[test]
+    fn every_test_name_selects_its_own_qemu_test_in_plan_order() {
+        let selected: Vec<qemu::TestKind> = cli::TEST_NAMES
+            .iter()
+            .filter(|(name, _)| *name != "all")
+            .map(|&(name, filter)| {
+                test_kind(filter).unwrap_or_else(|| panic!("{name} must select one QEMU test"))
+            })
+            .collect();
+        let planned: Vec<qemu::TestKind> = test_phases()
+            .into_iter()
+            .filter_map(|phase| match phase {
+                Phase::Qemu(kind) => Some(kind),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(selected, planned);
+        assert_eq!(test_kind(TestFilter::All), None);
+    }
+
+    #[test]
+    fn repeat_runs_the_whole_plan_again_in_order() {
+        let request = |filter, harts, repeat| {
+            Command::Test(TestRequest {
+                filter,
+                harts,
+                repeat,
+            })
+        };
+        assert_eq!(
+            phase_plan_for(&request(TestFilter::SmpKill, 1, 3)),
+            Some(vec![Phase::Qemu(qemu::TestKind::SmpKill); 3])
+        );
+        assert_eq!(
+            phase_plan_for(&request(TestFilter::NetUdp, 2, 2)),
+            Some(vec![Phase::QemuOnTwoHarts(qemu::TestKind::NetUdp); 2])
+        );
+        let single = test_phases();
+        let twice = phase_plan_for(&request(TestFilter::All, 1, 2)).expect("a phase command");
+        assert_eq!(twice.len(), single.len() * 2);
+        assert_eq!(twice[..single.len()], single[..]);
+        assert_eq!(twice[single.len()..], single[..]);
+    }
+
     #[test]
     fn smp_two_runs_the_same_plan_with_qemu_tests_on_two_harts() {
-        let plan = phase_plan_for(&Command::TestOnTwoHarts(TestFilter::All))
+        let plan = phase_plan_for(&Command::Test(on_harts(TestFilter::All, 2)))
             .expect("test --smp 2 must be a phase command");
         let single = test_phases();
         assert_eq!(plan.len(), single.len());
@@ -1061,11 +1113,11 @@ mod tests {
             }
         }
         assert_eq!(
-            phase_plan_for(&Command::TestOnTwoHarts(TestFilter::NetUdp)),
+            phase_plan_for(&Command::Test(on_harts(TestFilter::NetUdp, 2))),
             Some(vec![Phase::QemuOnTwoHarts(qemu::TestKind::NetUdp)])
         );
         assert_eq!(
-            phase_plan_for(&Command::TestOnTwoHarts(TestFilter::SmpIpi)),
+            phase_plan_for(&Command::Test(on_harts(TestFilter::SmpIpi, 2))),
             Some(vec![Phase::Qemu(qemu::TestKind::SmpIpi)])
         );
         assert_eq!(
@@ -1129,59 +1181,59 @@ mod tests {
     #[test]
     fn public_vm_and_elf_filters_connect_to_named_qemu_phases() {
         assert_eq!(
-            phase_plan_for(&Command::Test(TestFilter::Vm)),
+            phase_plan_for(&Command::Test(TestRequest::new(TestFilter::Vm))),
             Some(vec![Phase::Qemu(qemu::TestKind::Vm)])
         );
         assert_eq!(
-            phase_plan_for(&Command::Test(TestFilter::Elf)),
+            phase_plan_for(&Command::Test(TestRequest::new(TestFilter::Elf))),
             Some(vec![Phase::Qemu(qemu::TestKind::Elf)])
         );
         assert_eq!(
-            phase_plan_for(&Command::Test(TestFilter::UserEntry)),
+            phase_plan_for(&Command::Test(TestRequest::new(TestFilter::UserEntry))),
             Some(vec![Phase::Qemu(qemu::TestKind::UserEntry)])
         );
         assert_eq!(
-            phase_plan_for(&Command::Test(TestFilter::UserTrap)),
+            phase_plan_for(&Command::Test(TestRequest::new(TestFilter::UserTrap))),
             Some(vec![Phase::Qemu(qemu::TestKind::UserTrap)])
         );
         assert_eq!(
-            phase_plan_for(&Command::Test(TestFilter::UserSyscall)),
+            phase_plan_for(&Command::Test(TestRequest::new(TestFilter::UserSyscall))),
             Some(vec![Phase::Qemu(qemu::TestKind::UserSyscall)])
         );
         assert_eq!(
-            phase_plan_for(&Command::Test(TestFilter::UserExit)),
+            phase_plan_for(&Command::Test(TestRequest::new(TestFilter::UserExit))),
             Some(vec![Phase::Qemu(qemu::TestKind::UserExit)])
         );
         assert_eq!(
-            phase_plan_for(&Command::Test(TestFilter::KernelStack)),
+            phase_plan_for(&Command::Test(TestRequest::new(TestFilter::KernelStack))),
             Some(vec![Phase::Qemu(qemu::TestKind::KernelStack)])
         );
         assert_eq!(
-            phase_plan_for(&Command::Test(TestFilter::Payload)),
+            phase_plan_for(&Command::Test(TestRequest::new(TestFilter::Payload))),
             Some(vec![Phase::Qemu(qemu::TestKind::Payload)])
         );
         assert_eq!(
-            phase_plan_for(&Command::Test(TestFilter::PayloadArgs)),
+            phase_plan_for(&Command::Test(TestRequest::new(TestFilter::PayloadArgs))),
             Some(vec![Phase::Qemu(qemu::TestKind::PayloadArgs)])
         );
         assert_eq!(
-            phase_plan_for(&Command::Test(TestFilter::PayloadStdin)),
+            phase_plan_for(&Command::Test(TestRequest::new(TestFilter::PayloadStdin))),
             Some(vec![Phase::Qemu(qemu::TestKind::PayloadStdin)])
         );
         assert_eq!(
-            phase_plan_for(&Command::Test(TestFilter::Sched)),
+            phase_plan_for(&Command::Test(TestRequest::new(TestFilter::Sched))),
             Some(vec![Phase::Qemu(qemu::TestKind::Sched)])
         );
         assert_eq!(
-            phase_plan_for(&Command::Test(TestFilter::SchedIo)),
+            phase_plan_for(&Command::Test(TestRequest::new(TestFilter::SchedIo))),
             Some(vec![Phase::Qemu(qemu::TestKind::SchedIo)])
         );
         assert_eq!(
-            phase_plan_for(&Command::Test(TestFilter::SchedIoPartial)),
+            phase_plan_for(&Command::Test(TestRequest::new(TestFilter::SchedIoPartial))),
             Some(vec![Phase::Qemu(qemu::TestKind::SchedIoPartial)])
         );
         assert_eq!(
-            phase_plan_for(&Command::Test(TestFilter::IrqUart)),
+            phase_plan_for(&Command::Test(TestRequest::new(TestFilter::IrqUart))),
             Some(vec![Phase::Qemu(qemu::TestKind::IrqUart)])
         );
         assert_eq!(Phase::Qemu(qemu::TestKind::Vm).command(), "QEMU VM test");
