@@ -180,6 +180,20 @@ bench = false
 doctest = false
 
 [[bin]]
+name = "minios-guest-smp-kill"
+path = "src/bin/smp_kill.rs"
+test = false
+bench = false
+doctest = false
+
+[[bin]]
+name = "minios-guest-smp-victim"
+path = "src/bin/smp_victim.rs"
+test = false
+bench = false
+doctest = false
+
+[[bin]]
 name = "minios-guest-sched-r"
 path = "src/bin/sched_r.rs"
 test = false

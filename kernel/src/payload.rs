@@ -299,7 +299,23 @@ pub(crate) fn run_boot_payload(
             crate::println!("[MINIOS_TEST] smp-wake: failed harts={harts} ipi_wakes={wakes}");
         }
     }
-    #[cfg(not(any(feature = "qemu-test-smp-sched", feature = "qemu-test-smp-wake")))]
+    #[cfg(feature = "qemu-test-smp-kill")]
+    {
+        // 別のhartで計算を続けていたprocessへのkillが、次のtickを待たずに
+        // IPIで届いたことの観測marker。IPIを送らない実装では、killされた
+        // processはtickでしかkernelへ戻らず、0のままになる。
+        let kicks = crate::smp::kill_kicks();
+        if harts == 2 && kicks > 0 {
+            crate::println!("[MINIOS_TEST] smp-kill: ok harts={harts} kicks={kicks}");
+        } else {
+            crate::println!("[MINIOS_TEST] smp-kill: failed harts={harts} kicks={kicks}");
+        }
+    }
+    #[cfg(not(any(
+        feature = "qemu-test-smp-sched",
+        feature = "qemu-test-smp-wake",
+        feature = "qemu-test-smp-kill"
+    )))]
     let _ = harts;
     let after = frames.stats();
     if after != before {

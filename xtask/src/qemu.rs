@@ -211,6 +211,7 @@ pub enum TestKind {
     SmpSched,
     SmpWake,
     SmpStack,
+    SmpKill,
 }
 
 impl TestKind {
@@ -236,6 +237,7 @@ impl TestKind {
                 | Self::SmpSched
                 | Self::SmpWake
                 | Self::SmpStack
+                | Self::SmpKill
         )
     }
 
@@ -321,6 +323,7 @@ impl TestKind {
             Self::SmpSched => "qemu-test-smp-sched",
             Self::SmpWake => "qemu-test-smp-wake",
             Self::SmpStack => "qemu-test-smp-stack",
+            Self::SmpKill => "qemu-test-smp-kill",
             Self::Shell => unreachable!("the shell test boots the normal kernel"),
         }
     }
@@ -418,6 +421,7 @@ impl TestKind {
             Self::SmpSched => unreachable!("smp-schedはcontrol frameとmarkerを検証する"),
             Self::SmpWake => unreachable!("smp-wakeはcontrol frameとmarkerを検証する"),
             Self::SmpStack => unreachable!("smp-stackはcontrol frameとmarkerを検証する"),
+            Self::SmpKill => unreachable!("smp-killはcontrol frameとmarkerを検証する"),
         }
     }
 
@@ -1348,6 +1352,15 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         return verify_smp_stack_result(&command_line, completed.status.code(), &completed.output);
+    }
+
+    if kind == TestKind::SmpKill {
+        let kernel = cargo::build_kernel_for_test(kind.feature()).map_err(QemuError::Build)?;
+        let bundle = PayloadBundle::create_smp_kill()?;
+        let (command, command_line) = qemu_command_with_payload(&kernel, 2, bundle.path());
+        let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
+        bundle.remove();
+        return verify_smp_kill_result(&command_line, completed.status.code(), &completed.output);
     }
 
     if kind.requires_two_harts() {
@@ -3426,6 +3439,67 @@ fn verify_smp_wake_result(
     Ok(output_text(output))
 }
 
+/// smp-kill検査のvictimが計算を始める時刻（millisecond）。victimの引数として
+/// bundleへ書く。killer（`guest/src/bin/smp_kill.rs`の`VICTIMS`）は同じ時刻から
+/// 約50 ms後に一つずつkillする。
+const SMP_KILL_VICTIM_START_MS: [u64; 3] = [100, 250, 400];
+
+/// smp-kill検査: killerが、もう一方のhartでsyscallを挟まずに計算を続ける
+/// victim三つを一つずつkillしたとき、kernelがそのhartへIPIを送り、victimが
+/// 次のtickを待たずにkernelへ戻ったことを確かめる。IPIがなくてもvictimは
+/// 次のtickで止まり、回収の結果は同じになるため、IPIで戻ったことは、kernelが
+/// 次のtickより先のIPIによるtrapを数えたmarkerで確かめる。加えて、victimの
+/// `ProcExit`（code 75 = `EXIT_CODE_KILLED`）が全てkillerの`ProcExit`より先に
+/// 届くこと、"killer done"が一回出ること、`processes=4`の報告を要求する。
+const SMP_KILL_MARKER: &str = "[MINIOS_TEST] smp-kill: ok harts=2";
+
+fn verify_smp_kill_result(
+    command: &str,
+    status: Option<i32>,
+    output: &[u8],
+) -> Result<String, QemuError> {
+    if status != Some(0) {
+        return Err(QemuError::Failed {
+            command: command.to_owned(),
+            status,
+            output: output_text(output),
+        });
+    }
+    let invalid = || QemuError::PayloadFrames {
+        command: command.to_owned(),
+        output: output_text(output),
+    };
+    let frames = collect_payload_frames(output).ok_or_else(invalid)?;
+    let mut stdout = Vec::new();
+    let mut exits = Vec::new();
+    let mut last_diagnostic = String::new();
+    for (kind, payload) in &frames {
+        match kind {
+            FrameKind::Stdout => stdout.extend_from_slice(payload),
+            FrameKind::ProcExit => {
+                let decoded = ProcExitPayload::decode(payload).map_err(|_| invalid())?;
+                exits.push((decoded.pid, decoded.code));
+            }
+            FrameKind::Diagnostic => {
+                last_diagnostic = String::from_utf8_lossy(payload).into_owned();
+            }
+            _ => {}
+        }
+    }
+    let summary_ok = last_diagnostic
+        .strip_prefix("\r\nMiniOS payload: ok processes=4 switches=")
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .is_some();
+    if exits != [(1, 75), (2, 75), (3, 75), (0, 0)]
+        || stdout != b"killer done\n"
+        || !summary_ok
+        || !has_text(output, SMP_KILL_MARKER)
+    {
+        return Err(invalid());
+    }
+    Ok(output_text(output))
+}
+
 /// smp-stack検査: sched-b（pid 0）が`exit`のsyscallでtrap stackを使い切る前に、
 /// kernelはもう一方のhartが`yield`を繰り返すpartner（pid 1）を`__run_user`で
 /// 2回dispatchするまで待つ。kernel stack topを全hartで一つの変数に置くと、
@@ -3864,6 +3938,37 @@ impl PayloadBundle {
             .map(|bundle| bundle.bytes().to_vec())
             .map_err(|error| QemuError::Bundle {
                 stage: "smp-stack bundle layout",
+                error: error.to_string(),
+            })?;
+        Self::create_with(bytes)
+    }
+
+    /// smp-kill検査用: killer（pid 0）と、`SMP_KILL_VICTIM_START_MS`の時間だけ
+    /// 眠ってから計算を続けるvictim三つ（pid 1から3）を並べる。
+    fn create_smp_kill() -> Result<Self, QemuError> {
+        let killer = built_bin_elf_bytes(crate::guest::GUEST_SMP_KILL)?;
+        let victim = built_bin_elf_bytes(crate::guest::GUEST_SMP_VICTIM)?;
+        let args = SMP_KILL_VICTIM_START_MS.map(|millis| [millis.to_string()]);
+        let names = ["victim1", "victim2", "victim3"];
+        let mut images = vec![crate::bundle::BundleImage {
+            name: "killer",
+            args: &[],
+            elf: &killer,
+        }];
+        images.extend(
+            names
+                .iter()
+                .zip(&args)
+                .map(|(name, args)| crate::bundle::BundleImage {
+                    name,
+                    args,
+                    elf: &victim,
+                }),
+        );
+        let bytes = crate::bundle::build_multi_bundle(&images)
+            .map(|bundle| bundle.bytes().to_vec())
+            .map_err(|error| QemuError::Bundle {
+                stage: "smp-kill bundle layout",
                 error: error.to_string(),
             })?;
         Self::create_with(bytes)
@@ -6035,6 +6140,90 @@ mod tests {
         }
         assert!(matches!(
             verify_smp_wake_result(TEST_COMMAND, Some(1), &run(woken, &reaped_early, 1)),
+            Err(QemuError::Failed { .. })
+        ));
+    }
+
+    // Catches an smp-kill run whose busy victims were stopped only by the next
+    // tick instead of the killer's IPI, which reaped a victim after the killer,
+    // which lost an exit or the killer's output, or whose kernel did not report
+    // all four processes.
+    #[test]
+    fn smp_kill_verification_requires_the_kill_kicks_and_early_reaps() {
+        let proc_exit = |pid: u32, code: u32| {
+            control_frame(FrameKind::ProcExit, &ProcExitPayload { pid, code }.encode())
+        };
+        // `exits`は届いた順に並べる。"killer done"はkillerの終了の直前に出る。
+        let run = |marker: &str, exits: &[(u32, u32)], done: usize, summary: &str| {
+            let mut output = b"OpenSBI\n".to_vec();
+            output.extend_from_slice(PAYLOAD_READY_FRAME);
+            output.extend(control_frame(
+                FrameKind::Diagnostic,
+                b"MiniOS sched: spawned pid=0 name=killer\n",
+            ));
+            for pid in 1..=3 {
+                output.extend(control_frame(
+                    FrameKind::Diagnostic,
+                    format!("MiniOS sched: spawned pid={pid} name=victim{pid}\n").as_bytes(),
+                ));
+            }
+            for &(pid, code) in exits {
+                if pid == 0 {
+                    for _ in 0..done {
+                        output.extend(control_frame(FrameKind::Stdout, b"killer done\n"));
+                    }
+                }
+                output.extend(proc_exit(pid, code));
+            }
+            output.extend(control_frame(
+                FrameKind::Diagnostic,
+                format!("{marker}\r\n").as_bytes(),
+            ));
+            output.extend(control_frame(FrameKind::Diagnostic, summary.as_bytes()));
+            output
+        };
+        let kicked = "[MINIOS_TEST] smp-kill: ok harts=2 kicks=3";
+        let reaped_early = [(1, 75), (2, 75), (3, 75), (0, 0)];
+        let summary = "\r\nMiniOS payload: ok processes=4 switches=6\n";
+        assert_eq!(
+            verify_smp_kill_result(
+                TEST_COMMAND,
+                Some(0),
+                &run(kicked, &reaped_early, 1, summary)
+            )
+            .map(|_| ()),
+            Ok(())
+        );
+
+        let ticked = "[MINIOS_TEST] smp-kill: failed harts=2 kicks=0";
+        for output in [
+            // IPIで戻ったvictimがいない。
+            run(ticked, &reaped_early, 1, summary),
+            // 最後のvictimがkillerの終了後に回収された。
+            run(kicked, &[(1, 75), (2, 75), (0, 0), (3, 75)], 1, summary),
+            run(kicked, &[(1, 75), (2, 75), (0, 0)], 1, summary),
+            // victimがkillされずに終わった。
+            run(kicked, &[(1, 75), (2, 1), (3, 75), (0, 0)], 1, summary),
+            run(kicked, &reaped_early, 0, summary),
+            run(kicked, &reaped_early, 2, summary),
+            run(
+                kicked,
+                &reaped_early,
+                1,
+                "\r\nMiniOS payload: ok processes=3 switches=6\n",
+            ),
+        ] {
+            assert!(matches!(
+                verify_smp_kill_result(TEST_COMMAND, Some(0), &output),
+                Err(QemuError::PayloadFrames { .. })
+            ));
+        }
+        assert!(matches!(
+            verify_smp_kill_result(
+                TEST_COMMAND,
+                Some(1),
+                &run(kicked, &reaped_early, 1, summary)
+            ),
             Err(QemuError::Failed { .. })
         ));
     }
