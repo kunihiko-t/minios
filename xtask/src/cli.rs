@@ -229,8 +229,8 @@ pub fn help() -> &'static str {
   cargo xtask bundle --image <guest-bin> [--image <guest-bin>]... [--output <path>]\n\
   cargo xtask test [--smp <1|2>] [--repeat <n>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill]\n\
   cargo xtask check\n\
-  cargo xtask fuzz --target <fat32|elf|boot-payload|net> [--seed <n>] [--iters <n>] [--max-bytes <n>] [--input-timeout <secs>] [--time-limit <secs>] [--alloc-cap <n>] [--corpus <dir>] [--output <dir>]\n\
-  cargo xtask fuzz --target <fat32|elf|boot-payload|net> --input <file>"
+  cargo xtask fuzz --target <fat32|elf|boot-payload|net|fdt> [--seed <n>] [--iters <n>] [--max-bytes <n>] [--input-timeout <secs>] [--time-limit <secs>] [--alloc-cap <n>] [--corpus <dir>] [--output <dir>]\n\
+  cargo xtask fuzz --target <fat32|elf|boot-payload|net|fdt> --input <file>"
 }
 
 pub fn parse(args: &[String]) -> Result<Command, CliError> {
@@ -470,9 +470,10 @@ fn parse_fuzz_options(options: &[String]) -> Result<FuzzOptions, CliError> {
         index += 2;
     }
     if parsed.target.is_none() {
-        return Err(CliError::InvalidFuzzOptions(
-            "fuzz requires --target <fat32|elf|boot-payload|net>".to_owned(),
-        ));
+        return Err(CliError::InvalidFuzzOptions(format!(
+            "fuzz requires --target <{}>",
+            crate::fuzz::FuzzTarget::cli_names()
+        )));
     }
     Ok(parsed)
 }
@@ -786,6 +787,34 @@ mod tests {
         assert!(
             help.contains(&format!("[{}]", names.join("|"))),
             "the help must list every test name in table order"
+        );
+        let targets = crate::fuzz::FuzzTarget::cli_names();
+        for usage in [
+            format!("cargo xtask fuzz --target <{targets}> [--seed <n>]"),
+            format!("cargo xtask fuzz --target <{targets}> --input <file>"),
+        ] {
+            assert!(help.contains(&usage), "missing help entry: {usage}");
+        }
+        assert_eq!(
+            parse(&owned(&["fuzz"])),
+            Err(CliError::InvalidFuzzOptions(format!(
+                "fuzz requires --target <{targets}>"
+            )))
+        );
+    }
+
+    /// 第1章は`cargo xtask`を引数なしで実行した出力を載せ、開発commandの
+    /// 入口として読ませる。helpだけを変えて章が古くならないよう、全文が
+    /// そのまま含まれることを確かめる。
+    #[test]
+    fn the_introduction_chapter_shows_the_current_help() {
+        let path = crate::workspace_root().join("docs/guide/01-introduction.md");
+        let chapter = std::fs::read_to_string(&path).expect("must read chapter 1");
+        assert!(
+            chapter.contains(help()),
+            "{} must show the output of `cargo xtask` verbatim:\n{}",
+            path.display(),
+            help()
         );
     }
 

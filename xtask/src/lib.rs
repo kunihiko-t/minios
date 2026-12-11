@@ -716,8 +716,8 @@ pub fn run(command: Command) -> Result<(), XtaskError> {
         }
         Command::Fuzz(options) => {
             let Some(target) = options.target.as_deref().and_then(fuzz::FuzzTarget::parse) else {
-                return Err(XtaskError::Fuzz(fuzz::FuzzError::InvalidConfig(
-                    "unknown fuzz target (expected fat32|elf|boot-payload|net)",
+                return Err(XtaskError::Fuzz(fuzz::FuzzError::UnknownTarget(
+                    options.target.unwrap_or_default(),
                 )));
             };
             let workspace = workspace_root();

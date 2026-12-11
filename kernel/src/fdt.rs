@@ -33,7 +33,7 @@ const MAX_NAME: usize = 64;
 /// 動かないため、`interrupts-extended`のうち該当hartを指す組は読み飛ばす。
 pub const PLIC_HARTS_MAX: usize = 8;
 /// PLIC仕様が定めるcontext数の上限。これ以上の位置にある組は採らない。
-const PLIC_CONTEXTS_MAX: usize = 15_872;
+pub const PLIC_CONTEXTS_MAX: usize = 15_872;
 /// PLIC仕様が定めるsource番号の上限（この値は含まない）。source 0は
 /// 「割り込みなし」に予約され、使えるのは1から1023である。
 pub const PLIC_SOURCES_MAX: u32 = 1024;
