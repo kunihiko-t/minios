@@ -1118,7 +1118,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
         let (command, command_line) = qemu_command_with_payload(&kernel, harts, single.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         single.remove();
-        let frames = collect_payload_frames(completed.output.as_bytes());
+        let frames = collect_payload_frames(&completed.output);
         // OpenSBIのSystemFailure shutdownでもQEMUは0を返すため、GuestErrorで判定する。
         let single_ok = completed.status.code() == Some(0)
             && frames.as_ref().is_some_and(|frames| {
@@ -1135,7 +1135,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
         if !single_ok {
             return Err(QemuError::PayloadFrames {
                 command: command_line,
-                output: completed.output,
+                output: output_text(&completed.output),
             });
         }
         let survivor = built_bin_elf_bytes(crate::guest::GUEST_SCHED_B)?;
@@ -1347,7 +1347,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
         let (command, command_line) = qemu_command_with_payload(&kernel, 2, bundle.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        return verify_smp_stack_result(&command_line, completed.status.code(), &completed.raw);
+        return verify_smp_stack_result(&command_line, completed.status.code(), &completed.output);
     }
 
     if kind.requires_two_harts() {
@@ -1422,7 +1422,10 @@ fn run_shell_command(
                 command: command_line.clone(),
                 error,
             })?;
-            Ok(CompletedProcess::new(status, raw))
+            Ok(CompletedProcess {
+                status,
+                output: raw,
+            })
         }
         Err(failure) => {
             finish_shell_failure(child, readers, command_line, deadline, failure.into())
@@ -1684,18 +1687,9 @@ fn finish_shell_failure(
 /// そうしたframeを読む検査は`raw`から読む。
 struct CompletedProcess {
     status: ExitStatus,
-    output: String,
-    raw: Vec<u8>,
-}
-
-impl CompletedProcess {
-    fn new(status: ExitStatus, raw: Vec<u8>) -> Self {
-        Self {
-            status,
-            output: String::from_utf8_lossy(&raw).into_owned(),
-            raw,
-        }
-    }
+    /// stdoutとstderrを届いた順に並べた生のbyte列。control frameのheaderには
+    /// 0x80以上のbyteが入るため、文字列へ変換せずにverifierへ渡す。
+    output: Vec<u8>,
 }
 
 fn run_command_with_capture(
@@ -1738,7 +1732,10 @@ fn collect_process_output(
                 command: command_line.clone(),
                 error,
             })?;
-            Ok(CompletedProcess::new(status, raw))
+            Ok(CompletedProcess {
+                status,
+                output: raw,
+            })
         }
         Err(WaitFailure::TimedOut) => {
             let cleanup = terminate_and_reap(&mut child);
@@ -1771,7 +1768,7 @@ fn collect_process_output(
 /// 失敗の診断へ添える出力。readerの回収に失敗したときはその理由を返す。
 fn joined_text(joined: Result<Vec<u8>, String>) -> String {
     joined
-        .map(|raw| String::from_utf8_lossy(&raw).into_owned())
+        .map(|raw| output_text(&raw))
         .unwrap_or_else(|error| error)
 }
 
@@ -1815,14 +1812,11 @@ impl LiveOutputReaders {
 
     fn contains(&self, expected: &str) -> bool {
         let output = self.output.lock().expect("live output mutex poisoned");
-        output
-            .windows(expected.len())
-            .any(|window| window == expected.as_bytes())
+        has_text(&output, expected)
     }
 
     fn join(self) -> Result<String, String> {
-        self.join_raw()
-            .map(|raw| String::from_utf8_lossy(&raw).into_owned())
+        self.join_raw().map(|raw| output_text(&raw))
     }
 
     /// 読み終えたstdoutとstderrを、届いた順に並べた生のbyte列。
@@ -2437,64 +2431,64 @@ const FILE_PIPE_EXPECTED_FRAMES: [&[u8]; 7] = [
 fn verify_payload_stdin_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &PAYLOAD_STDIN_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &PAYLOAD_STDIN_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 fn verify_file_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &FILE_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &FILE_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 fn verify_net_udp_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &NET_UDP_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &NET_UDP_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// net-sock検証: net-hog (pid 0) がsocket tableを満杯にして終了し、
@@ -2507,19 +2501,19 @@ fn verify_net_udp_result(
 fn verify_net_sock_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    let Some(frames) = collect_payload_frames(output.as_bytes()) else {
+    let Some(frames) = collect_payload_frames(output) else {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     };
 
@@ -2534,7 +2528,7 @@ fn verify_net_sock_result(
                 let Ok(decoded) = ProcExitPayload::decode(payload) else {
                     return Err(QemuError::PayloadFrames {
                         command: command.to_owned(),
-                        output: output.to_owned(),
+                        output: output_text(output),
                     });
                 };
                 proc_exits.push((decoded.pid, decoded.code));
@@ -2557,136 +2551,136 @@ fn verify_net_sock_result(
     if !spawned_ok || !markers_ok || !exits_ok || !done_ok {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 fn verify_file_fd_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &FILE_FD_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &FILE_FD_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 fn verify_file_write_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &FILE_WRITE_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &FILE_WRITE_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 fn verify_file_unlink_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &FILE_UNLINK_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &FILE_UNLINK_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 fn verify_file_seek_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &FILE_SEEK_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &FILE_SEEK_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 fn verify_file_rename_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &FILE_RENAME_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &FILE_RENAME_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 fn verify_file_mkdir_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &FILE_MKDIR_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &FILE_MKDIR_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// file-spawn検証: manifestのpid 0がspawn syscallで`DOCS/CHILD.ELF`を
@@ -2696,19 +2690,19 @@ fn verify_file_mkdir_result(
 fn verify_file_spawn_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    let Some(frames) = collect_payload_frames(output.as_bytes()) else {
+    let Some(frames) = collect_payload_frames(output) else {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     };
 
@@ -2723,7 +2717,7 @@ fn verify_file_spawn_result(
                 let Ok(code) = <[u8; 4]>::try_from(*payload) else {
                     return Err(QemuError::PayloadFrames {
                         command: command.to_owned(),
-                        output: output.to_owned(),
+                        output: output_text(output),
                     });
                 };
                 exits.push(u32::from_le_bytes(code));
@@ -2747,10 +2741,10 @@ fn verify_file_spawn_result(
     if !stdout_ok || exits != [42, 42] || spawned != 1 || last_diagnostic.is_empty() {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// file-waitpid検証: parentがwaitpidでblockし、childの`spawn-child`と
@@ -2759,22 +2753,22 @@ fn verify_file_spawn_result(
 fn verify_file_waitpid_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &FILE_WAITPID_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &FILE_WAITPID_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// user-heap検証: guestがsbrkとheap割り当ての契約を全て確認し、
@@ -2783,22 +2777,22 @@ fn verify_file_waitpid_result(
 fn verify_user_heap_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &USER_HEAP_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &USER_HEAP_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// 単一processの経路をexact照合する。user-sleepはguestが`sleep`で
@@ -2806,23 +2800,23 @@ fn verify_user_heap_result(
 fn verify_exact_frames(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
     expected: &[&[u8]],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), expected) {
+    if !has_exact_payload_frames(output, expected) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// file-stat検証: guestがstat/fstatの契約を全て確認し、`stat verified`と
@@ -2830,22 +2824,22 @@ fn verify_exact_frames(
 fn verify_file_stat_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &FILE_STAT_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &FILE_STAT_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// file-readdir検証: guestがreaddirの契約を全て確認し、`readdir
@@ -2853,22 +2847,22 @@ fn verify_file_stat_result(
 fn verify_file_readdir_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &FILE_READDIR_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &FILE_READDIR_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// file-exec検証: guestがexecのerrno経路を確かめてからCHILD.ELFへ
@@ -2877,22 +2871,22 @@ fn verify_file_readdir_result(
 fn verify_file_exec_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &FILE_EXEC_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &FILE_EXEC_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// file-fdinherit検証: parentがopenしてoffset 4へ進めたfdを継承した
@@ -2902,22 +2896,22 @@ fn verify_file_exec_result(
 fn verify_file_fdinherit_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &FILE_FDINHERIT_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &FILE_FDINHERIT_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// file-pipe検証: parentが`pipe`で作った両端を継承したchildがfd 3から
@@ -2927,22 +2921,22 @@ fn verify_file_fdinherit_result(
 fn verify_file_pipe_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &FILE_PIPE_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &FILE_PIPE_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// pipe待ちだけが残るpayloadがdeadlock診断を出して止まることを検証する。
@@ -2951,28 +2945,42 @@ fn verify_file_pipe_result(
 fn verify_deadlock_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     const MARKER: &str = "MiniOS payload: deadlock:";
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !output.contains(MARKER) {
+    if !has_text(output, MARKER) {
         return Err(QemuError::MissingMarker {
             command: command.to_owned(),
             expected: MARKER,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// Ready以降のcontrol frameを`(kind, payload)`列として集める。Readyがない、
 /// frame列が途中で切れる、またはdecode不能な場合は`None`を返す。
+/// 診断と表示に使う、QEMUの出力の文字列。UTF-8として読めないbyteは置き換えるため、
+/// control frameはこの文字列からではなく元のbyte列から読む。
+fn output_text(output: &[u8]) -> String {
+    String::from_utf8_lossy(output).into_owned()
+}
+
+/// QEMUの出力のbyte列に`text`がそのまま含まれるか。
+fn has_text(output: &[u8], text: &str) -> bool {
+    text.is_empty()
+        || output
+            .windows(text.len())
+            .any(|window| window == text.as_bytes())
+}
+
 fn collect_payload_frames(output: &[u8]) -> Option<Vec<(FrameKind, &[u8])>> {
     let start = output
         .windows(PAYLOAD_READY_FRAME.len())
@@ -2993,20 +3001,20 @@ fn collect_payload_frames(output: &[u8]) -> Option<Vec<(FrameKind, &[u8])>> {
 fn verify_proc_fault_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
     let invalid = || QemuError::PayloadFrames {
         command: command.to_owned(),
-        output: output.to_owned(),
+        output: output_text(output),
     };
-    let frames = collect_payload_frames(output.as_bytes()).ok_or_else(invalid)?;
+    let frames = collect_payload_frames(output).ok_or_else(invalid)?;
     let mut exits = Vec::new();
     let mut stdout = Vec::new();
     let mut faults = [false; 2];
@@ -3050,27 +3058,27 @@ fn verify_proc_fault_result(
     {
         return Err(invalid());
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// kill二件の終了通知、waitpidの回収、errno契約と全frame回収を検証する。
 fn verify_proc_kill_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
     let invalid = || QemuError::PayloadFrames {
         command: command.to_owned(),
-        output: output.to_owned(),
+        output: output_text(output),
     };
-    let frames = collect_payload_frames(output.as_bytes()).ok_or_else(invalid)?;
+    let frames = collect_payload_frames(output).ok_or_else(invalid)?;
     let mut exits = Vec::new();
     let mut stdout = Vec::new();
     let mut recovered = false;
@@ -3110,7 +3118,7 @@ fn verify_proc_kill_result(
     {
         return Err(invalid());
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// sched検証: 2 processのstdout markerが交差すること、両方のProcExit frameが
@@ -3138,19 +3146,19 @@ fn verify_sched_result(
     command: &str,
     harts: usize,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    let Some(frames) = collect_payload_frames(output.as_bytes()) else {
+    let Some(frames) = collect_payload_frames(output) else {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     };
 
@@ -3164,7 +3172,7 @@ fn verify_sched_result(
                 let Ok(decoded) = ProcExitPayload::decode(payload) else {
                     return Err(QemuError::PayloadFrames {
                         command: command.to_owned(),
-                        output: output.to_owned(),
+                        output: output_text(output),
                     });
                 };
                 proc_exits.push((decoded.pid, decoded.code));
@@ -3204,10 +3212,10 @@ fn verify_sched_result(
     if !accepted {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// sched-io検証: stdin待ちreaderの`r1`と`r2`の間に、yieldするprocessと
@@ -3221,19 +3229,19 @@ fn verify_sched_result(
 fn verify_sched_io_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    let Some(frames) = collect_payload_frames(output.as_bytes()) else {
+    let Some(frames) = collect_payload_frames(output) else {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     };
 
@@ -3247,7 +3255,7 @@ fn verify_sched_io_result(
                 let Ok(decoded) = ProcExitPayload::decode(payload) else {
                     return Err(QemuError::PayloadFrames {
                         command: command.to_owned(),
-                        output: output.to_owned(),
+                        output: output_text(output),
                     });
                 };
                 proc_exits.push((decoded.pid, decoded.code));
@@ -3288,10 +3296,10 @@ fn verify_sched_io_result(
     if !ordered || !exits_ok || !switches_ok {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// smp-sched検査: 同じCPU-bound guestを二つ並べ、二つのhartが同時に
@@ -3306,20 +3314,20 @@ const SMP_SCHED_MARKER: &str = "[MINIOS_TEST] smp-sched: ok harts=2 parallel=2";
 fn verify_smp_sched_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
     let invalid = || QemuError::PayloadFrames {
         command: command.to_owned(),
-        output: output.to_owned(),
+        output: output_text(output),
     };
-    let frames = collect_payload_frames(output.as_bytes()).ok_or_else(invalid)?;
+    let frames = collect_payload_frames(output).ok_or_else(invalid)?;
     let mut stdout = Vec::new();
     let mut exits = Vec::new();
     let mut last_diagnostic = String::new();
@@ -3346,10 +3354,11 @@ fn verify_smp_sched_result(
         .strip_prefix("\r\nMiniOS payload: ok processes=2 switches=")
         .and_then(|text| text.trim().parse::<usize>().ok())
         .is_some();
-    if exits != [(0, 0), (1, 0)] || done != 2 || !summary_ok || !output.contains(SMP_SCHED_MARKER) {
+    if exits != [(0, 0), (1, 0)] || done != 2 || !summary_ok || !has_text(output, SMP_SCHED_MARKER)
+    {
         return Err(invalid());
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// smp-wake検査: killerがstdin待ちのvictim三つを一つずつkillしたとき、idleで
@@ -3365,20 +3374,20 @@ const SMP_WAKE_MARKER: &str = "[MINIOS_TEST] smp-wake: ok harts=2";
 fn verify_smp_wake_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
     let invalid = || QemuError::PayloadFrames {
         command: command.to_owned(),
-        output: output.to_owned(),
+        output: output_text(output),
     };
-    let frames = collect_payload_frames(output.as_bytes()).ok_or_else(invalid)?;
+    let frames = collect_payload_frames(output).ok_or_else(invalid)?;
     let mut stdout = Vec::new();
     let mut exits = Vec::new();
     let mut last_diagnostic = String::new();
@@ -3410,11 +3419,11 @@ fn verify_smp_wake_result(
         || !killer_last
         || done != 1
         || !summary_ok
-        || !output.contains(SMP_WAKE_MARKER)
+        || !has_text(output, SMP_WAKE_MARKER)
     {
         return Err(invalid());
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// smp-stack検査: sched-b（pid 0）が`exit`のsyscallでtrap stackを使い切る前に、
@@ -3431,21 +3440,20 @@ const SMP_STACK_MARKER: &str = "[MINIOS_TEST] smp-stack: overflow detected";
 fn verify_smp_stack_result(
     command: &str,
     status: Option<i32>,
-    raw: &[u8],
+    output: &[u8],
 ) -> Result<String, QemuError> {
-    let output = String::from_utf8_lossy(raw).into_owned();
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output,
+            output: output_text(output),
         });
     }
     let invalid = || QemuError::PayloadFrames {
         command: command.to_owned(),
-        output: output.clone(),
+        output: output_text(output),
     };
-    let frames = collect_payload_frames(raw).ok_or_else(invalid)?;
+    let frames = collect_payload_frames(output).ok_or_else(invalid)?;
     let mut stdout = Vec::new();
     let mut guest_errors = String::new();
     let mut exits = 0;
@@ -3465,7 +3473,7 @@ fn verify_smp_stack_result(
     {
         return Err(invalid());
     }
-    Ok(output)
+    Ok(output_text(output))
 }
 
 /// irq-uart検査: sched-ioと同じblocked readerのframe列に加えて、stdin待ちの
@@ -3477,16 +3485,16 @@ const IRQ_UART_MARKER: &str = "[MINIOS_TEST] irq-uart: ok";
 fn verify_irq_uart_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
-    let output = verify_sched_io_result(command, status, output)?;
-    if !output.contains(IRQ_UART_MARKER) {
+    let text = verify_sched_io_result(command, status, output)?;
+    if !has_text(output, IRQ_UART_MARKER) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: text,
         });
     }
-    Ok(output)
+    Ok(text)
 }
 
 /// irq-blk検査: fileと同じguestを走らせ、file読み取りの完了内容に加えて
@@ -3500,20 +3508,20 @@ const IRQ_BLK_MARKER: &str = "[MINIOS_TEST] irq-blk: ok";
 fn verify_irq_blk_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
     let invalid = || QemuError::PayloadFrames {
         command: command.to_owned(),
-        output: output.to_owned(),
+        output: output_text(output),
     };
-    let frames = collect_payload_frames(output.as_bytes()).ok_or_else(invalid)?;
+    let frames = collect_payload_frames(output).ok_or_else(invalid)?;
     let mut stdout = Vec::new();
     let mut exit_code = None;
     let mut last_diagnostic = String::new();
@@ -3535,54 +3543,53 @@ fn verify_irq_blk_result(
     let ok = stdout == b"note inside docs\n"
         && exit_code == Some(42)
         && last_diagnostic == "\r\nMiniOS payload: ok code=42\n"
-        && output.contains(IRQ_BLK_MARKER);
+        && has_text(output, IRQ_BLK_MARKER);
     if !ok {
         return Err(invalid());
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 fn verify_payload_args_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    if !has_exact_payload_frames(output.as_bytes(), &PAYLOAD_ARGS_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &PAYLOAD_ARGS_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 fn verify_payload_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    let output_bytes = output.as_bytes();
-    if !has_exact_payload_frames(output_bytes, &PAYLOAD_EXPECTED_FRAMES) {
+    if !has_exact_payload_frames(output, &PAYLOAD_EXPECTED_FRAMES) {
         return Err(QemuError::PayloadFrames {
             command: command.to_owned(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
 /// Ready前のfirmware出力を許可し、Readyから出力末尾までをpayload control frameとして
@@ -4449,21 +4456,21 @@ fn verify_test_result(
     command: &str,
     kind: TestKind,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    let normalized = output.replace("\r\n", "\n");
+    let normalized = String::from_utf8_lossy(output).replace("\r\n", "\n");
     if !normalized.lines().any(|line| line == kind.marker()) {
         return Err(QemuError::MissingMarker {
             command: command.to_owned(),
             expected: kind.marker(),
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
     if let Some(forbidden) = kind.forbidden_marker()
@@ -4472,7 +4479,7 @@ fn verify_test_result(
         return Err(QemuError::ForbiddenMarker {
             command: command.to_owned(),
             forbidden,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
     if kind == TestKind::UserTrap
@@ -4483,17 +4490,17 @@ fn verify_test_result(
         return Err(QemuError::MissingMarker {
             command: command.to_owned(),
             expected: USER_TRAP_FAULT_DIAGNOSTIC,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
     if kind == TestKind::UserExit {
         verify_user_exit_control_frames(command, output)?;
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
-fn verify_user_exit_control_frames(command: &str, output: &str) -> Result<(), QemuError> {
-    let mut remaining = output.as_bytes();
+fn verify_user_exit_control_frames(command: &str, output: &[u8]) -> Result<(), QemuError> {
+    let mut remaining = output;
     for (expected, frame) in [
         ("Stdout(MK5) frame", USER_EXIT_STDOUT_FRAME),
         ("Stderr(MK5) frame", USER_EXIT_STDERR_FRAME),
@@ -4506,7 +4513,7 @@ fn verify_user_exit_control_frames(command: &str, output: &str) -> Result<(), Qe
             return Err(QemuError::MissingControlFrame {
                 command: command.to_owned(),
                 expected,
-                output: output.to_owned(),
+                output: output_text(output),
             });
         };
         remaining = &remaining[position + frame.len()..];
@@ -4517,16 +4524,16 @@ fn verify_user_exit_control_frames(command: &str, output: &str) -> Result<(), Qe
 fn verify_shell_result(
     command: &str,
     status: Option<i32>,
-    output: &str,
+    output: &[u8],
 ) -> Result<String, QemuError> {
     if status != Some(0) {
         return Err(QemuError::Failed {
             command: command.to_owned(),
             status,
-            output: output.to_owned(),
+            output: output_text(output),
         });
     }
-    let normalized = output.replace("\r\n", "\n");
+    let normalized = String::from_utf8_lossy(output).replace("\r\n", "\n");
     let lines: Vec<_> = normalized.lines().collect();
     let Some(first_prompt) = lines.iter().position(|line| line.starts_with(SHELL_PROMPT)) else {
         return Err(shell_transcript_error(command, "minios> help", output));
@@ -4682,14 +4689,14 @@ fn verify_shell_result(
             output,
         ));
     }
-    Ok(output.to_owned())
+    Ok(output_text(output))
 }
 
-fn shell_transcript_error(command: &str, expected: &'static str, output: &str) -> QemuError {
+fn shell_transcript_error(command: &str, expected: &'static str, output: &[u8]) -> QemuError {
     QemuError::MissingShellOutput {
         command: command.to_owned(),
         expected,
-        output: output.to_owned(),
+        output: output_text(output),
     }
 }
 
@@ -4799,27 +4806,26 @@ mod tests {
                 b"\r\nMiniOS payload: ok processes=4 switches=5\n",
             ),
         ];
-        let output = |frames: &[Vec<u8>]| String::from_utf8(frames.concat()).unwrap();
-        let valid = output(&frames);
+        let valid = frames.concat();
         verify_proc_fault_result(TEST_COMMAND, Some(0), &valid).unwrap();
         assert!(verify_proc_fault_result(TEST_COMMAND, Some(1), &valid).is_err());
         for omitted in 0..frames.len() {
             let mut incomplete = frames.clone();
             incomplete.remove(omitted);
             assert!(
-                verify_proc_fault_result(TEST_COMMAND, Some(0), &output(&incomplete)).is_err(),
+                verify_proc_fault_result(TEST_COMMAND, Some(0), &incomplete.concat()).is_err(),
                 "frame {omitted}欠落を検出する"
             );
         }
         let mut premature = frames.clone();
         premature.swap(2, 6);
-        assert!(verify_proc_fault_result(TEST_COMMAND, Some(0), &output(&premature)).is_err());
+        assert!(verify_proc_fault_result(TEST_COMMAND, Some(0), &premature.concat()).is_err());
         let mut fatal = frames.clone();
         fatal.push(control_frame(FrameKind::GuestError, b"payload failed"));
-        assert!(verify_proc_fault_result(TEST_COMMAND, Some(0), &output(&fatal)).is_err());
+        assert!(verify_proc_fault_result(TEST_COMMAND, Some(0), &fatal.concat()).is_err());
         let mut wrong_code = frames;
         wrong_code[2] = exit(1, 42);
-        assert!(verify_proc_fault_result(TEST_COMMAND, Some(0), &output(&wrong_code)).is_err());
+        assert!(verify_proc_fault_result(TEST_COMMAND, Some(0), &wrong_code.concat()).is_err());
     }
 
     #[test]
@@ -4890,13 +4896,21 @@ mod tests {
             "stval=0x0000000010000000\r\n",
         );
 
-        assert!(verify_test_result(TEST_COMMAND, TestKind::UserTrap, Some(0), rejected).is_err());
+        assert!(
+            verify_test_result(
+                TEST_COMMAND,
+                TestKind::UserTrap,
+                Some(0),
+                rejected.as_bytes()
+            )
+            .is_err()
+        );
         assert_eq!(
             verify_test_result(
                 TEST_COMMAND,
                 TestKind::UserTrap,
                 Some(0),
-                supervisor_page_rejected
+                supervisor_page_rejected.as_bytes()
             ),
             Ok(supervisor_page_rejected.to_owned())
         );
@@ -4905,7 +4919,7 @@ mod tests {
                 TEST_COMMAND,
                 TestKind::UserTrap,
                 Some(0),
-                "[MINIOS_TEST] user-trap: rejected\r\n[MINIOS_TEST] user-trap: ok\r\n"
+                "[MINIOS_TEST] user-trap: rejected\r\n[MINIOS_TEST] user-trap: ok\r\n".as_bytes()
             ),
             Err(QemuError::ForbiddenMarker {
                 command: TEST_COMMAND.to_owned(),
@@ -4919,7 +4933,7 @@ mod tests {
                 TEST_COMMAND,
                 TestKind::UserTrap,
                 Some(0),
-                "[MINIOS_TEST] user-trap: rejected suffix\r\n"
+                "[MINIOS_TEST] user-trap: rejected suffix\r\n".as_bytes()
             ),
             Err(QemuError::MissingMarker {
                 command: TEST_COMMAND.to_owned(),
@@ -4928,7 +4942,12 @@ mod tests {
             })
         );
         assert_eq!(
-            verify_test_result(TEST_COMMAND, TestKind::UserTrap, Some(1), rejected),
+            verify_test_result(
+                TEST_COMMAND,
+                TestKind::UserTrap,
+                Some(1),
+                rejected.as_bytes()
+            ),
             Err(QemuError::Failed {
                 command: TEST_COMMAND.to_owned(),
                 status: Some(1),
@@ -4945,7 +4964,8 @@ mod tests {
             "OpenSBI\nMCF1\u{4}\0\0\0\u{4}\0\0\0*\0\0\0\r\n[MINIOS_TEST] user-exit: ok code=42\r\n";
 
         assert!(
-            verify_test_result(TEST_COMMAND, TestKind::UserExit, Some(0), output).is_err(),
+            verify_test_result(TEST_COMMAND, TestKind::UserExit, Some(0), output.as_bytes())
+                .is_err(),
             "the marker alone must not hide missing stdout/stderr frames"
         );
 
@@ -4957,7 +4977,12 @@ mod tests {
             "\r\n[MINIOS_TEST] user-exit: ok code=42\r\n"
         );
         assert_eq!(
-            verify_test_result(TEST_COMMAND, TestKind::UserExit, Some(0), complete),
+            verify_test_result(
+                TEST_COMMAND,
+                TestKind::UserExit,
+                Some(0),
+                complete.as_bytes()
+            ),
             Ok(complete.to_owned())
         );
     }
@@ -5040,7 +5065,7 @@ mod tests {
         let output = "MiniOS booting...\n";
 
         assert_eq!(
-            verify_test_result(TEST_COMMAND, TestKind::Boot, Some(0), output),
+            verify_test_result(TEST_COMMAND, TestKind::Boot, Some(0), output.as_bytes()),
             Err(QemuError::MissingMarker {
                 command: TEST_COMMAND.to_owned(),
                 expected: BOOT_MARKER,
@@ -5057,7 +5082,7 @@ mod tests {
             "[MINIOS_TEST] boot: ok suffix\n",
         ] {
             assert_eq!(
-                verify_test_result(TEST_COMMAND, TestKind::Boot, Some(0), output),
+                verify_test_result(TEST_COMMAND, TestKind::Boot, Some(0), output.as_bytes()),
                 Err(QemuError::MissingMarker {
                     command: TEST_COMMAND.to_owned(),
                     expected: BOOT_MARKER,
@@ -5072,7 +5097,7 @@ mod tests {
                 TEST_COMMAND,
                 TestKind::Boot,
                 Some(0),
-                "firmware\r\n[MINIOS_TEST] boot: ok\r\n"
+                "firmware\r\n[MINIOS_TEST] boot: ok\r\n".as_bytes()
             ),
             Ok("firmware\r\n[MINIOS_TEST] boot: ok\r\n".to_owned())
         );
@@ -5083,7 +5108,7 @@ mod tests {
         let output = "[MINIOS_TEST] boot: ok\n";
 
         assert_eq!(
-            verify_test_result(TEST_COMMAND, TestKind::Trap, Some(0), output),
+            verify_test_result(TEST_COMMAND, TestKind::Trap, Some(0), output.as_bytes()),
             Err(QemuError::MissingMarker {
                 command: TEST_COMMAND.to_owned(),
                 expected: TRAP_MARKER,
@@ -5097,7 +5122,7 @@ mod tests {
         let output = "[MINIOS_TEST] boot: ok\n";
 
         assert_eq!(
-            verify_test_result(TEST_COMMAND, TestKind::Timer, Some(0), output),
+            verify_test_result(TEST_COMMAND, TestKind::Timer, Some(0), output.as_bytes()),
             Err(QemuError::MissingMarker {
                 command: TEST_COMMAND.to_owned(),
                 expected: TIMER_MARKER,
@@ -5111,7 +5136,7 @@ mod tests {
         let output = "[MINIOS_TEST] timer: ok\n";
 
         assert_eq!(
-            verify_test_result(TEST_COMMAND, TestKind::Memory, Some(0), output),
+            verify_test_result(TEST_COMMAND, TestKind::Memory, Some(0), output.as_bytes()),
             Err(QemuError::MissingMarker {
                 command: TEST_COMMAND.to_owned(),
                 expected: MEMORY_MARKER,
@@ -5144,7 +5169,7 @@ mod tests {
         ] {
             let output = complete.replace(missing, "");
             assert_eq!(
-                verify_shell_result(TEST_COMMAND, Some(0), &output),
+                verify_shell_result(TEST_COMMAND, Some(0), output.as_bytes()),
                 Err(QemuError::MissingShellOutput {
                     command: TEST_COMMAND.to_owned(),
                     expected: missing,
@@ -5159,7 +5184,7 @@ mod tests {
         let output = complete_shell_output().replace("uptime: 10 ms", "uptime: nope ms");
 
         assert_eq!(
-            verify_shell_result(TEST_COMMAND, Some(0), &output),
+            verify_shell_result(TEST_COMMAND, Some(0), output.as_bytes()),
             Err(QemuError::MissingShellOutput {
                 command: TEST_COMMAND.to_owned(),
                 expected: "uptime: <number> ms",
@@ -5173,7 +5198,7 @@ mod tests {
         let output = complete_shell_output().replace("hart id: 0\n", "");
 
         assert_eq!(
-            verify_shell_result(TEST_COMMAND, Some(0), &output),
+            verify_shell_result(TEST_COMMAND, Some(0), output.as_bytes()),
             Err(QemuError::MissingShellOutput {
                 command: TEST_COMMAND.to_owned(),
                 expected: "hart id: 0",
@@ -5187,7 +5212,7 @@ mod tests {
         let output = complete_shell_output().replace("ticks: 1", "ticks: several");
 
         assert_eq!(
-            verify_shell_result(TEST_COMMAND, Some(0), &output),
+            verify_shell_result(TEST_COMMAND, Some(0), output.as_bytes()),
             Err(QemuError::MissingShellOutput {
                 command: TEST_COMMAND.to_owned(),
                 expected: "ticks: <number>",
@@ -5204,7 +5229,7 @@ mod tests {
         );
 
         assert_eq!(
-            verify_shell_result(TEST_COMMAND, Some(0), &output),
+            verify_shell_result(TEST_COMMAND, Some(0), output.as_bytes()),
             Err(QemuError::MissingShellOutput {
                 command: TEST_COMMAND.to_owned(),
                 expected: "memory: total=<number> allocated=<number> free=<number> pages",
@@ -5225,7 +5250,7 @@ mod tests {
         ] {
             let output = complete_shell_output().replace(expected, "missing prompt and echo");
             assert_eq!(
-                verify_shell_result(TEST_COMMAND, Some(0), &output),
+                verify_shell_result(TEST_COMMAND, Some(0), output.as_bytes()),
                 Err(QemuError::MissingShellOutput {
                     command: TEST_COMMAND.to_owned(),
                     expected,
@@ -5240,7 +5265,7 @@ mod tests {
         let output = complete_shell_output().replacen("minios> help", "minios> helper", 1);
 
         assert_eq!(
-            verify_shell_result(TEST_COMMAND, Some(0), &output),
+            verify_shell_result(TEST_COMMAND, Some(0), output.as_bytes()),
             Err(QemuError::MissingShellOutput {
                 command: TEST_COMMAND.to_owned(),
                 expected: "minios> help",
@@ -5257,7 +5282,7 @@ mod tests {
         );
 
         assert_eq!(
-            verify_shell_result(TEST_COMMAND, Some(0), &output),
+            verify_shell_result(TEST_COMMAND, Some(0), output.as_bytes()),
             Err(QemuError::MissingShellOutput {
                 command: TEST_COMMAND.to_owned(),
                 expected: "help      Show available commands",
@@ -5274,7 +5299,7 @@ mod tests {
         );
 
         assert_eq!(
-            verify_shell_result(TEST_COMMAND, Some(0), &output),
+            verify_shell_result(TEST_COMMAND, Some(0), output.as_bytes()),
             Err(QemuError::MissingShellOutput {
                 command: TEST_COMMAND.to_owned(),
                 expected: "minios> uptime",
@@ -5293,11 +5318,11 @@ mod tests {
             "{banner}{}",
             complete_shell_output().replace("hart id: 0\n", "hart id: 1\n")
         );
-        assert!(verify_shell_result(TEST_COMMAND, Some(0), &booted_on_one).is_ok());
+        assert!(verify_shell_result(TEST_COMMAND, Some(0), booted_on_one.as_bytes()).is_ok());
 
         let stale = format!("{banner}{}", complete_shell_output());
         assert_eq!(
-            verify_shell_result(TEST_COMMAND, Some(0), &stale),
+            verify_shell_result(TEST_COMMAND, Some(0), stale.as_bytes()),
             Err(QemuError::MissingShellOutput {
                 command: TEST_COMMAND.to_owned(),
                 expected: "hart id: 1",
@@ -5305,7 +5330,7 @@ mod tests {
             })
         );
         let booted_on_zero = format!("Boot HART ID              : 0\n{}", complete_shell_output());
-        assert!(verify_shell_result(TEST_COMMAND, Some(0), &booted_on_zero).is_ok());
+        assert!(verify_shell_result(TEST_COMMAND, Some(0), booted_on_zero.as_bytes()).is_ok());
     }
 
     #[test]
@@ -5316,7 +5341,7 @@ mod tests {
         );
 
         assert_eq!(
-            verify_shell_result(TEST_COMMAND, Some(0), &output),
+            verify_shell_result(TEST_COMMAND, Some(0), output.as_bytes()),
             Err(QemuError::MissingShellOutput {
                 command: TEST_COMMAND.to_owned(),
                 expected: "hart id: 0",
@@ -5333,7 +5358,7 @@ mod tests {
         );
 
         assert_eq!(
-            verify_shell_result(TEST_COMMAND, Some(0), &output),
+            verify_shell_result(TEST_COMMAND, Some(0), output.as_bytes()),
             Err(QemuError::MissingShellOutput {
                 command: TEST_COMMAND.to_owned(),
                 expected: "minios> memory",
@@ -5347,7 +5372,7 @@ mod tests {
         let output = complete_shell_output().replace('\n', "\r\n") + "\r\n\r\n";
 
         assert_eq!(
-            verify_shell_result(TEST_COMMAND, Some(0), &output),
+            verify_shell_result(TEST_COMMAND, Some(0), output.as_bytes()),
             Ok(output)
         );
     }
@@ -5547,17 +5572,15 @@ mod tests {
     // emits anything besides the exact Ready/argv/Exit/cleanup sequence.
     #[test]
     fn payload_args_verification_requires_each_argument_frame_in_order() {
-        let mut output = "OpenSBI\n[ok] traps\n".to_owned();
+        let mut output = b"OpenSBI\n[ok] traps\n".to_vec();
         for frame in PAYLOAD_ARGS_EXPECTED_FRAMES {
-            output.push_str(&String::from_utf8_lossy(frame));
+            output.extend_from_slice(frame);
         }
         assert!(verify_payload_args_result(TEST_COMMAND, Some(0), &output).is_ok());
 
-        let mut reordered = "boot\n".to_owned();
+        let mut reordered = b"boot\n".to_vec();
         for index in [0usize, 2, 1, 3, 4, 5] {
-            reordered.push_str(&String::from_utf8_lossy(
-                PAYLOAD_ARGS_EXPECTED_FRAMES[index],
-            ));
+            reordered.extend_from_slice(PAYLOAD_ARGS_EXPECTED_FRAMES[index]);
         }
         assert!(matches!(
             verify_payload_args_result(TEST_COMMAND, Some(0), &reordered),
@@ -5587,10 +5610,7 @@ mod tests {
     // reorders them.
     #[test]
     fn payload_verification_requires_the_exact_frame_sequence() {
-        let mut output = "OpenSBI\n[ok] traps\n".to_owned();
-        for frame in PAYLOAD_EXPECTED_FRAMES {
-            output.push_str(&String::from_utf8_lossy(frame));
-        }
+        let output = complete_payload_output();
         assert_eq!(
             verify_payload_result(TEST_COMMAND, Some(0), &output).map(|_| ()),
             Ok(())
@@ -5598,9 +5618,7 @@ mod tests {
 
         let truncated = {
             let expected = PAYLOAD_EXPECTED_FRAMES.concat();
-            let mut output = String::from("boot\n");
-            output.push_str(&String::from_utf8_lossy(&expected[..expected.len() - 4]));
-            output
+            [b"boot\n".as_slice(), &expected[..expected.len() - 4]].concat()
         };
         assert!(matches!(
             verify_payload_result(TEST_COMMAND, Some(0), &truncated),
@@ -5617,7 +5635,7 @@ mod tests {
     #[test]
     fn payload_verification_rejects_plain_uart_after_ready() {
         let mut output = complete_payload_output();
-        output.push('!');
+        output.push(b'!');
 
         assert!(matches!(
             verify_payload_result(TEST_COMMAND, Some(0), &output),
@@ -5630,7 +5648,7 @@ mod tests {
     #[test]
     fn payload_verification_rejects_unknown_frame_after_ready() {
         let mut output = complete_payload_output();
-        output.push_str("MCF1\x7f\0\0\0\0\0\0\0");
+        output.extend_from_slice(b"MCF1\x7f\0\0\0\0\0\0\0");
 
         assert!(matches!(
             verify_payload_result(TEST_COMMAND, Some(0), &output),
@@ -5642,7 +5660,7 @@ mod tests {
     #[test]
     fn payload_verification_rejects_out_of_order_frame_after_ready() {
         let mut output = complete_payload_output();
-        output.push_str(std::str::from_utf8(PAYLOAD_READY_FRAME).unwrap());
+        output.extend_from_slice(PAYLOAD_READY_FRAME);
 
         assert!(matches!(
             verify_payload_result(TEST_COMMAND, Some(0), &output),
@@ -5655,7 +5673,7 @@ mod tests {
     #[test]
     fn payload_verification_rejects_truncated_frame_after_ready() {
         let mut output = complete_payload_output();
-        output.push_str("MCF1\x02");
+        output.extend_from_slice(b"MCF1\x02");
 
         assert!(matches!(
             verify_payload_result(TEST_COMMAND, Some(0), &output),
@@ -5680,7 +5698,39 @@ mod tests {
 
         assert_eq!(completed.status.code(), Some(0));
         assert!(completed.output.len() >= 262_144);
-        assert!(completed.output.contains(BOOT_MARKER));
+        assert!(has_text(&completed.output, BOOT_MARKER));
+    }
+
+    // Catches the capture turning bytes that are not UTF-8, such as a control
+    // frame's length byte 0x85, into replacement characters before a verifier
+    // reads the frames.
+    #[test]
+    fn capture_keeps_bytes_that_are_not_utf8() {
+        let mut command = Command::new("sh");
+        command.args(["-c", r"printf 'A\205\377\310B'"]);
+
+        let completed = run_command_with_capture(
+            command,
+            "'sh' '-c' 'non-UTF-8 fixture'".to_owned(),
+            Duration::from_secs(2),
+        )
+        .expect("fixture process must complete");
+
+        assert_eq!(completed.status.code(), Some(0));
+        assert_eq!(completed.output, b"A\x85\xff\xc8B");
+    }
+
+    // Catches a payload verifier reading frames from a lossy string again: a
+    // frame whose payload is 128 bytes or longer has a length byte of 0x80 or
+    // above, which is not UTF-8 on its own.
+    #[test]
+    fn exact_frame_verification_reads_frames_of_128_bytes_or_more() {
+        let stdout = control_frame(FrameKind::Stdout, &[b'x'; 200]);
+        let expected: [&[u8]; 3] = [PAYLOAD_READY_FRAME, &stdout, PAYLOAD_EXIT_FRAME];
+        let output = [b"OpenSBI\n".as_slice(), &expected.concat()].concat();
+
+        assert!(String::from_utf8(output.clone()).is_err());
+        assert!(verify_exact_frames(TEST_COMMAND, Some(0), &output, &expected).is_ok());
     }
 
     #[test]
@@ -5791,27 +5841,27 @@ mod tests {
     // other (no preemption evidence), or that never reported a timer switch.
     #[test]
     fn sched_verification_requires_interleaved_output_and_switches() {
-        let frame = |kind: u8, payload: &[u8]| -> String {
-            let mut bytes = b"MCF1".to_vec();
-            bytes.push(kind);
-            bytes.extend_from_slice(&[0, 0, 0]);
-            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(payload);
-            String::from_utf8_lossy(&bytes).into_owned()
+        let proc_exit = |pid: u32, code: u32| {
+            control_frame(FrameKind::ProcExit, &ProcExitPayload { pid, code }.encode())
         };
-        let proc_exit = |pid: u32, code: u32| frame(8, &ProcExitPayload { pid, code }.encode());
 
-        let mut interleaved = String::from("OpenSBI\n");
-        interleaved.push_str(&String::from_utf8_lossy(PAYLOAD_READY_FRAME));
-        interleaved.push_str(&frame(6, b"MiniOS sched: spawned pid=0 name=spin\n"));
-        interleaved.push_str(&frame(6, b"MiniOS sched: spawned pid=1 name=quick\n"));
-        interleaved.push_str(&frame(2, b"a1\n"));
-        interleaved.push_str(&frame(2, b"b1\nb2\nb3\n"));
-        interleaved.push_str(&proc_exit(1, 7));
-        interleaved.push_str(&frame(2, b"a2\na3\n"));
-        interleaved.push_str(&proc_exit(0, 0));
-        interleaved.push_str(&frame(
-            6,
+        let mut interleaved = b"OpenSBI\n".to_vec();
+        interleaved.extend_from_slice(PAYLOAD_READY_FRAME);
+        interleaved.extend(control_frame(
+            FrameKind::Diagnostic,
+            b"MiniOS sched: spawned pid=0 name=spin\n",
+        ));
+        interleaved.extend(control_frame(
+            FrameKind::Diagnostic,
+            b"MiniOS sched: spawned pid=1 name=quick\n",
+        ));
+        interleaved.extend(control_frame(FrameKind::Stdout, b"a1\n"));
+        interleaved.extend(control_frame(FrameKind::Stdout, b"b1\nb2\nb3\n"));
+        interleaved.extend(proc_exit(1, 7));
+        interleaved.extend(control_frame(FrameKind::Stdout, b"a2\na3\n"));
+        interleaved.extend(proc_exit(0, 0));
+        interleaved.extend(control_frame(
+            FrameKind::Diagnostic,
             b"\r\nMiniOS payload: ok processes=2 switches=3\n",
         ));
         assert_eq!(
@@ -5820,14 +5870,14 @@ mod tests {
         );
 
         // 逐次実行: process Aが完走してからB — プリエンプションは起きていない。
-        let mut sequential = String::from("OpenSBI\n");
-        sequential.push_str(&String::from_utf8_lossy(PAYLOAD_READY_FRAME));
-        sequential.push_str(&frame(2, b"a1\na2\na3\n"));
-        sequential.push_str(&frame(2, b"b1\nb2\nb3\n"));
-        sequential.push_str(&proc_exit(0, 0));
-        sequential.push_str(&proc_exit(1, 7));
-        sequential.push_str(&frame(
-            6,
+        let mut sequential = b"OpenSBI\n".to_vec();
+        sequential.extend_from_slice(PAYLOAD_READY_FRAME);
+        sequential.extend(control_frame(FrameKind::Stdout, b"a1\na2\na3\n"));
+        sequential.extend(control_frame(FrameKind::Stdout, b"b1\nb2\nb3\n"));
+        sequential.extend(proc_exit(0, 0));
+        sequential.extend(proc_exit(1, 7));
+        sequential.extend(control_frame(
+            FrameKind::Diagnostic,
             b"\r\nMiniOS payload: ok processes=2 switches=0\n",
         ));
         assert!(matches!(
@@ -5836,8 +5886,7 @@ mod tests {
         ));
 
         // 交差していてもswitches=0ならtimer切り替えの証拠にならない。
-        let mut no_switches = interleaved.clone();
-        no_switches = no_switches.replace("switches=3", "switches=0");
+        let no_switches = replaced(&interleaved, b"switches=3", b"switches=0");
         assert!(matches!(
             verify_sched_result(TEST_COMMAND, 1, Some(0), &no_switches),
             Err(QemuError::PayloadFrames { .. })
@@ -5851,8 +5900,8 @@ mod tests {
             );
         }
         // それでもprocess内のmarker順序と両方の終了は要求する。
-        let reordered = sequential.replace("a1\na2\na3\n", "a2\na1\na3\n");
-        let lost_exit = sequential.replace(&proc_exit(1, 7), "");
+        let reordered = replaced(&sequential, b"a1\na2\na3\n", b"a2\na1\na3\n");
+        let lost_exit = replaced(&sequential, &proc_exit(1, 7), b"");
         for run in [&reordered, &lost_exit] {
             assert!(matches!(
                 verify_sched_result(TEST_COMMAND, 2, Some(0), run),
@@ -5865,29 +5914,32 @@ mod tests {
     // once, lost an exit, failed, or did not finish both spins.
     #[test]
     fn smp_sched_verification_requires_the_parallel_marker_and_both_exits() {
-        let frame = |kind: u8, payload: &[u8]| -> String {
-            let mut bytes = b"MCF1".to_vec();
-            bytes.push(kind);
-            bytes.extend_from_slice(&[0, 0, 0]);
-            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(payload);
-            String::from_utf8_lossy(&bytes).into_owned()
+        let proc_exit = |pid: u32, code: u32| {
+            control_frame(FrameKind::ProcExit, &ProcExitPayload { pid, code }.encode())
         };
-        let proc_exit = |pid: u32, code: u32| frame(8, &ProcExitPayload { pid, code }.encode());
         let run = |marker: &str, exits: &[(u32, u32)], done: usize| {
-            let mut output = String::from("OpenSBI\n");
-            output.push_str(&String::from_utf8_lossy(PAYLOAD_READY_FRAME));
-            output.push_str(&frame(6, b"MiniOS sched: spawned pid=0 name=spin0\n"));
-            output.push_str(&frame(6, b"MiniOS sched: spawned pid=1 name=spin1\n"));
+            let mut output = b"OpenSBI\n".to_vec();
+            output.extend_from_slice(PAYLOAD_READY_FRAME);
+            output.extend(control_frame(
+                FrameKind::Diagnostic,
+                b"MiniOS sched: spawned pid=0 name=spin0\n",
+            ));
+            output.extend(control_frame(
+                FrameKind::Diagnostic,
+                b"MiniOS sched: spawned pid=1 name=spin1\n",
+            ));
             for _ in 0..done {
-                output.push_str(&frame(2, b"spin done\n"));
+                output.extend(control_frame(FrameKind::Stdout, b"spin done\n"));
             }
             for &(pid, code) in exits {
-                output.push_str(&proc_exit(pid, code));
+                output.extend(proc_exit(pid, code));
             }
-            output.push_str(&frame(6, format!("{marker}\r\n").as_bytes()));
-            output.push_str(&frame(
-                6,
+            output.extend(control_frame(
+                FrameKind::Diagnostic,
+                format!("{marker}\r\n").as_bytes(),
+            ));
+            output.extend(control_frame(
+                FrameKind::Diagnostic,
                 b"\r\nMiniOS payload: ok processes=2 switches=0\n",
             ));
             output
@@ -5922,38 +5974,38 @@ mod tests {
     // exit, or which did not finish the killer.
     #[test]
     fn smp_wake_verification_requires_the_ipi_marker_and_early_reaps() {
-        let frame = |kind: u8, payload: &[u8]| -> String {
-            let mut bytes = b"MCF1".to_vec();
-            bytes.push(kind);
-            bytes.extend_from_slice(&[0, 0, 0]);
-            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(payload);
-            String::from_utf8_lossy(&bytes).into_owned()
+        let proc_exit = |pid: u32, code: u32| {
+            control_frame(FrameKind::ProcExit, &ProcExitPayload { pid, code }.encode())
         };
-        let proc_exit = |pid: u32, code: u32| frame(8, &ProcExitPayload { pid, code }.encode());
         // `exits`は届いた順に並べる。"killer done"はkillerの終了の直前に出る。
         let run = |marker: &str, exits: &[(u32, u32)], done: usize| {
-            let mut output = String::from("OpenSBI\n");
-            output.push_str(&String::from_utf8_lossy(PAYLOAD_READY_FRAME));
-            output.push_str(&frame(6, b"MiniOS sched: spawned pid=0 name=killer\n"));
+            let mut output = b"OpenSBI\n".to_vec();
+            output.extend_from_slice(PAYLOAD_READY_FRAME);
+            output.extend(control_frame(
+                FrameKind::Diagnostic,
+                b"MiniOS sched: spawned pid=0 name=killer\n",
+            ));
             for pid in 1..=3 {
-                output.push_str(&frame(
-                    6,
+                output.extend(control_frame(
+                    FrameKind::Diagnostic,
                     format!("MiniOS sched: spawned pid={pid} name=victim{pid}\n").as_bytes(),
                 ));
-                output.push_str(&frame(2, b"r1\n"));
+                output.extend(control_frame(FrameKind::Stdout, b"r1\n"));
             }
             for &(pid, code) in exits {
                 if pid == 0 {
                     for _ in 0..done {
-                        output.push_str(&frame(2, b"killer done\n"));
+                        output.extend(control_frame(FrameKind::Stdout, b"killer done\n"));
                     }
                 }
-                output.push_str(&proc_exit(pid, code));
+                output.extend(proc_exit(pid, code));
             }
-            output.push_str(&frame(6, format!("{marker}\r\n").as_bytes()));
-            output.push_str(&frame(
-                6,
+            output.extend(control_frame(
+                FrameKind::Diagnostic,
+                format!("{marker}\r\n").as_bytes(),
+            ));
+            output.extend(control_frame(
+                FrameKind::Diagnostic,
                 b"\r\nMiniOS payload: ok processes=4 switches=3\n",
             ));
             output
@@ -5992,14 +6044,6 @@ mod tests {
     // let a process finish `exit`, or whose kernel never reached the marker.
     #[test]
     fn smp_stack_verification_requires_the_overflow_on_the_trigger_stack() {
-        let frame = |kind: u8, payload: &[u8]| -> Vec<u8> {
-            let mut bytes = b"MCF1".to_vec();
-            bytes.push(kind);
-            bytes.extend_from_slice(&[0, 0, 0]);
-            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(payload);
-            bytes
-        };
         // 実機の診断と同じ133 byte。長さのbyteが0x85になり、UTF-8へ直すと壊れる。
         const OVERFLOW: &str = "\r\nMiniOS kernel stack overflow: sepc=0x00000000802281ea stval=0x0000000080308ef8 sp=0x0000000080308ee0 stack_top=0x0000000080319000\r\n";
         const TRAP: &str = "\r\nMiniOS kernel trap: scause=0x000000000000000f sepc=0x00000000802281ea stval=0x0000000080308ef8 sp=0x0000000080308ee0\r\n";
@@ -6007,16 +6051,25 @@ mod tests {
         let run = |stdout: &[&str], errors: &[&str], exits: &[u32]| {
             let mut output = b"OpenSBI\n".to_vec();
             output.extend_from_slice(PAYLOAD_READY_FRAME);
-            output.extend(frame(6, b"MiniOS sched: spawned pid=0 name=trigger\n"));
-            output.extend(frame(6, b"MiniOS sched: spawned pid=1 name=partner\n"));
+            output.extend(control_frame(
+                FrameKind::Diagnostic,
+                b"MiniOS sched: spawned pid=0 name=trigger\n",
+            ));
+            output.extend(control_frame(
+                FrameKind::Diagnostic,
+                b"MiniOS sched: spawned pid=1 name=partner\n",
+            ));
             for text in stdout {
-                output.extend(frame(2, text.as_bytes()));
+                output.extend(control_frame(FrameKind::Stdout, text.as_bytes()));
             }
             for &pid in exits {
-                output.extend(frame(8, &ProcExitPayload { pid, code: 7 }.encode()));
+                output.extend(control_frame(
+                    FrameKind::ProcExit,
+                    &ProcExitPayload { pid, code: 7 }.encode(),
+                ));
             }
             for text in errors {
-                output.extend(frame(5, text.as_bytes()));
+                output.extend(control_frame(FrameKind::GuestError, text.as_bytes()));
             }
             output
         };
@@ -6055,29 +6108,23 @@ mod tests {
     // makes impossible), a missing ProcExit, or a missing processes=3 report.
     #[test]
     fn sched_io_verification_requires_blocked_window_and_all_exits() {
-        let frame = |kind: u8, payload: &[u8]| -> String {
-            let mut bytes = b"MCF1".to_vec();
-            bytes.push(kind);
-            bytes.extend_from_slice(&[0, 0, 0]);
-            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(payload);
-            String::from_utf8_lossy(&bytes).into_owned()
+        let proc_exit = |pid: u32, code: u32| {
+            control_frame(FrameKind::ProcExit, &ProcExitPayload { pid, code }.encode())
         };
-        let proc_exit = |pid: u32, code: u32| frame(8, &ProcExitPayload { pid, code }.encode());
 
         // readerがblock中にquickとspinが進み、stdin到着後にr2が出る列。
-        let mut blocked = String::from("OpenSBI\n");
-        blocked.push_str(&String::from_utf8_lossy(PAYLOAD_READY_FRAME));
-        blocked.push_str(&frame(2, b"r1\n"));
-        blocked.push_str(&frame(2, b"b1\nb2\nb3\n"));
-        blocked.push_str(&proc_exit(2, 7));
-        blocked.push_str(&frame(2, b"a1\n"));
-        blocked.push_str(&frame(2, b"r2\n"));
-        blocked.push_str(&proc_exit(0, 5));
-        blocked.push_str(&frame(2, b"a2\na3\n"));
-        blocked.push_str(&proc_exit(1, 0));
-        blocked.push_str(&frame(
-            6,
+        let mut blocked = b"OpenSBI\n".to_vec();
+        blocked.extend_from_slice(PAYLOAD_READY_FRAME);
+        blocked.extend(control_frame(FrameKind::Stdout, b"r1\n"));
+        blocked.extend(control_frame(FrameKind::Stdout, b"b1\nb2\nb3\n"));
+        blocked.extend(proc_exit(2, 7));
+        blocked.extend(control_frame(FrameKind::Stdout, b"a1\n"));
+        blocked.extend(control_frame(FrameKind::Stdout, b"r2\n"));
+        blocked.extend(proc_exit(0, 5));
+        blocked.extend(control_frame(FrameKind::Stdout, b"a2\na3\n"));
+        blocked.extend(proc_exit(1, 0));
+        blocked.extend(control_frame(
+            FrameKind::Diagnostic,
             b"\r\nMiniOS payload: ok processes=3 switches=5\n",
         ));
         assert_eq!(
@@ -6086,16 +6133,16 @@ mod tests {
         );
 
         // r2がb3より前にある＝readerがblockせず走り切った列は弾く。
-        let mut not_blocked = String::from("OpenSBI\n");
-        not_blocked.push_str(&String::from_utf8_lossy(PAYLOAD_READY_FRAME));
-        not_blocked.push_str(&frame(2, b"r1\nr2\n"));
-        not_blocked.push_str(&frame(2, b"b1\nb2\nb3\n"));
-        not_blocked.push_str(&proc_exit(2, 7));
-        not_blocked.push_str(&frame(2, b"a1\na2\na3\n"));
-        not_blocked.push_str(&proc_exit(1, 0));
-        not_blocked.push_str(&proc_exit(0, 5));
-        not_blocked.push_str(&frame(
-            6,
+        let mut not_blocked = b"OpenSBI\n".to_vec();
+        not_blocked.extend_from_slice(PAYLOAD_READY_FRAME);
+        not_blocked.extend(control_frame(FrameKind::Stdout, b"r1\nr2\n"));
+        not_blocked.extend(control_frame(FrameKind::Stdout, b"b1\nb2\nb3\n"));
+        not_blocked.extend(proc_exit(2, 7));
+        not_blocked.extend(control_frame(FrameKind::Stdout, b"a1\na2\na3\n"));
+        not_blocked.extend(proc_exit(1, 0));
+        not_blocked.extend(proc_exit(0, 5));
+        not_blocked.extend(control_frame(
+            FrameKind::Diagnostic,
             b"\r\nMiniOS payload: ok processes=3 switches=3\n",
         ));
         assert!(matches!(
@@ -6104,20 +6151,31 @@ mod tests {
         ));
 
         // ProcExitが欠けた列は弾く。
-        let mut missing_exit = blocked.clone();
-        let exit_pos = missing_exit.find(&proc_exit(1, 0)).expect("exit frame");
-        missing_exit.replace_range(exit_pos..exit_pos + proc_exit(1, 0).len(), "");
+        let missing_exit = replaced(&blocked, &proc_exit(1, 0), b"");
         assert!(matches!(
             verify_sched_io_result(TEST_COMMAND, Some(0), &missing_exit),
             Err(QemuError::PayloadFrames { .. })
         ));
     }
 
-    fn complete_payload_output() -> String {
-        let mut output = "OpenSBI\n[ok] traps\n".to_owned();
+    fn complete_payload_output() -> Vec<u8> {
+        let mut output = b"OpenSBI\n[ok] traps\n".to_vec();
         for frame in PAYLOAD_EXPECTED_FRAMES {
-            output.push_str(&String::from_utf8_lossy(frame));
+            output.extend_from_slice(frame);
         }
+        output
+    }
+
+    /// `haystack`にある`from`を全て`to`へ置き換えたbyte列。
+    fn replaced(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+        let mut output = Vec::with_capacity(haystack.len());
+        let mut rest = haystack;
+        while let Some(position) = rest.windows(from.len()).position(|window| window == from) {
+            output.extend_from_slice(&rest[..position]);
+            output.extend_from_slice(to);
+            rest = &rest[position + from.len()..];
+        }
+        output.extend_from_slice(rest);
         output
     }
 
