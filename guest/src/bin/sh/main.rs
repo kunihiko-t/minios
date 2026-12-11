@@ -390,6 +390,10 @@ fn execute(line: &[u8], status: i32, jobs: &mut Jobs, background: bool) -> i32 {
     run(&pipeline, jobs, background)
 }
 
+fn report_line_too_long() {
+    eprintln!("sh: line too long (max {LINE_MAX} bytes)");
+}
+
 minios_guest::entry!(main);
 
 fn main(args: Args) -> i32 {
@@ -414,18 +418,20 @@ fn main(args: Args) -> i32 {
         }
         let read = io::read(STDIN, &mut chunk).unwrap();
         if read == 0 {
-            // 改行のない最終行も1行として実行する。
-            if let Some(Ok(input)) = line.finish() {
-                execute_line(input, status, &mut jobs);
+            // 改行のない最終行も1行として実行し、上限を超えていれば知らせる。
+            match line.finish() {
+                Some(Ok(input)) => {
+                    execute_line(input, status, &mut jobs);
+                }
+                Some(Err(LineTooLong)) => report_line_too_long(),
+                None => {}
             }
             return 0;
         }
         for &byte in &chunk[..read] {
             match line.push(byte) {
                 Some(Ok(input)) => status = execute_line(input, status, &mut jobs),
-                Some(Err(LineTooLong)) => {
-                    eprintln!("sh: line too long (max {LINE_MAX} bytes)");
-                }
+                Some(Err(LineTooLong)) => report_line_too_long(),
                 None => {}
             }
         }
