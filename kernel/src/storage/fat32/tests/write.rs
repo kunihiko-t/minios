@@ -118,6 +118,40 @@ fn write_range_extends_across_clusters_and_rejects_sparse_offsets() {
     assert_eq!(desc.size, 702);
 }
 
+// Catches write_range treating the gap between a short cluster chain and a
+// larger recorded size as room to grow: writing a byte inside the claimed
+// size would allocate and zero-fill clusters up to that size, which on a
+// real volume can use up all free space.
+#[test]
+fn write_range_rejects_a_size_beyond_the_cluster_chain_without_allocating() {
+    // HELLO.TXTは1 clusterのchainしか持たず、NOCHAIN.TXTはclusterを持たない。
+    // どちらもsizeは5000 byte（spc=1で10 cluster分）と記録されている。
+    let mut root = [0; 512];
+    write_directory_entry(&mut root, 0, b"HELLO   TXT", 0x20, 4, 5000);
+    write_directory_entry(&mut root, 1, b"NOCHAIN TXT", 0x20, 0, 5000);
+    let mut sectors = writable_sectors();
+    sectors[2] = (33, root);
+    let mut fs = Fat32::mount(MemoryReader::with_sectors(sectors)).unwrap();
+
+    for name in ["HELLO.TXT", "NOCHAIN.TXT"] {
+        let mut desc = fs.open_file(name).unwrap();
+        assert!(
+            matches!(
+                fs.write_range(&mut desc, 2500, b"x"),
+                Err(FatError::CorruptChain)
+            ),
+            "{name}"
+        );
+        assert_eq!(
+            (desc.size, desc.first_cluster),
+            (5000, if name == "HELLO.TXT" { 4 } else { 0 })
+        );
+    }
+    // 拒否の前には何も書かない。FATは元のままで、free clusterも確保していない。
+    assert_eq!(sector_of(&fs, 32), &writable_fat());
+    assert_eq!(sector_of(&fs, 33), &root);
+}
+
 // Catches find_free_dir_slot failing to extend a full directory's
 // cluster chain.
 #[test]
