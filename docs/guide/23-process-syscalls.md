@@ -174,7 +174,7 @@ shellは退避したconsole、pipeの両端、redirect先のfdへclose-on-exec�
 全員を起動してから、shellは起動順にpidを`waitpid`し、最後のcommandの終了codeを覚えます。
 前段が後段より先に終わるとは限りませんが、終了したprocessの記録は台帳に残るため、順に待てば全員を回収できます。
 pipelineの段数はshellを含めて`MAX_PROCS`（8）に収まる7個までで、8個以上の行は何も起動せずに構文errorとして拒否します。
-1行は改行を除いて`LINE_MAX`の256 byteまでです。超えた行は改行まで読み捨て、何も起動せずに標準エラーへ1行出します。
+1行は改行を除いて`LINE_MAX`の256 byteまでです。超えた行は改行（改行のない最終行ならEOF）まで読み捨て、何も起動せずに標準エラーへ1行出します。
 `spawn`の失敗は、不在pathの`ENOENT`を`not found`、table満杯やframe不足の`ENOMEM`をprocess枠かmemoryの不足として標準エラーへ1行出し、次の行へ進みます。
 2段目以降で失敗した場合、前段のpipeのread端を持つのはshellだけなので、shellはそのfdを閉じてから待ちます。
 前段の書き手はbufferが満杯になっても止まらず、次の`write`で`EPIPE`を受け取ります。
