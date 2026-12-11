@@ -19,10 +19,16 @@ pub struct Ipv4Packet<'a> {
     pub payload: &'a [u8],
 }
 
-/// 16 byteずつのone's complement checksum。IPv4 headerとICMP messageの
+/// 16 bitずつのone's complement checksum。IPv4 headerとICMP messageの
 /// 両方で使う。`data`のlenは偶数でなくてよい（末尾は0 pad扱い）。
 pub fn checksum(data: &[u8]) -> u16 {
-    let mut sum = 0u32;
+    fold_checksum(sum_words(0, data))
+}
+
+/// `data`を16 bitのbig endianの語に区切って`sum`へ足す。奇数長の末尾は
+/// 0で埋めた1語として足すため、奇数長を渡せるのは最後の呼び出しだけである。
+/// 桁あふれの折り返しは`fold_checksum`がまとめて行う。
+pub fn sum_words(mut sum: u32, data: &[u8]) -> u32 {
     let (pairs, remainder) = data.as_chunks::<2>();
     for chunk in pairs {
         sum += u16::from_be_bytes(*chunk) as u32;
@@ -30,6 +36,11 @@ pub fn checksum(data: &[u8]) -> u16 {
     if let [last] = remainder {
         sum += (*last as u32) << 8;
     }
+    sum
+}
+
+/// `sum_words`で足した和を16 bitへ折り返し、補数を取ってchecksumにする。
+pub fn fold_checksum(mut sum: u32) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }

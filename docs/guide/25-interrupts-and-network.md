@@ -167,12 +167,15 @@ QEMU上では`VirtioNet`が`Link`を実装し、host testは送信frameへscript
 - ARP（`0x0806`）：自分宛のreplyならcacheへ記録し、自分のIP addressを問うrequestならreplyを返す。cacheは1組だけで、QEMUの仮想networkでは相手がgatewayだけなので足ります。
 - IPv4（`0x0800`）：`parse_packet`がversion、header長、全長、header checksum（RFC 1071の1の補数和）を検査し、fragmentは再構成せずに捨てる。宛先が自分のpacketだけを、ICMPとUDPへ振り分けます。
 - ICMP：echo requestにはreplyを返す。宛先MACにはrequestの送信元MACをそのまま使うため、ARPを引きません。echo replyは`ping`が待つ記録へ残します。
-- UDP：宛先portが一致するsocketのqueueへ積む。queueはsocketごとに4件のringで、到着順に取り出し、満杯なら届いたdatagramを捨てます。
+- UDP：checksumを検証し、宛先portが一致するsocketのqueueへ積む。queueはsocketごとに4件のringで、到着順に取り出し、満杯なら届いたdatagramを捨てます。
 
 送信側では、`resolve`がARPで宛先MACを求めます。
 cacheに無ければbroadcastのARP requestを2回送り、replyが来るまで`poll`を最大100,000回繰り返します。
 `send_ipv4`はTTL 64、fragmentなしのIPv4 headerにchecksumを入れ、ethernet headerを付けて送ります。
-UDPのchecksumは0にします。IPv4のUDPでは、0は「checksumを計算していない」という意味で許されています。
+UDPのchecksumは、送信元と宛先のIPv4 address、protocol番号17、UDP長を並べたpseudo headerと、datagram全体の1の補数和から計算します（RFC 768）。
+UDPのheaderには無いaddressまで覆うため、別の宛先へ誤って届いたdatagramも検出できます。
+計算した値が0なら0xffffを書きます。0は「checksumを計算していない」という印に予約されているためです。
+受信したdatagramは、checksumが0でなければ同じ計算で検証し、合わないものを黙って捨てます（RFC 1122）。
 
 socketは最大4個で、local portは`49152 + index`です。
 socketを開いたprocessのpidを所有者として記録し、`send_to`と`recv_from`は所有者からの呼び出しだけを通します。
@@ -308,6 +311,7 @@ markerの`irq-uart: ok`は、kernelがUARTの受信割り込みを1回以上clai
 - level-triggerの原因を止めずにcompleteする：UARTのIERを落とさない、またはvirtioの`InterruptACK`を書かないと、仕様どおりのPLICではcompleteの直後に同じ割り込みが入り続け、kernelが先へ進みません。QEMUのPLICではclaimの回数が増えるだけで止まらないため、QEMUのtestが通っても安心できません。
 - context番号を`2 * hart + 1`と決め打ちする：QEMU `virt`の配線では正しくても、Device Treeが別の並びを記述するmachineでは別のcontextを開いてしまいます。boot hartがhart 1の回で、contextを1のまま使う誤りも同じ形です。
 - PLICのthresholdを開かない：OpenSBIはS-mode contextのthresholdを7で渡すため、優先度1のsourceは全て閾値以下で配送されません。
+- UDPのchecksumをdatagramだけで計算する：pseudo headerを含めないと値が合いません。slirpは0でないchecksumを検証するため、送ったdatagramを黙って捨て、`net-udp`はechoを待ったまま時間切れになります。
 - `virtio_net_hdr`を10 byteとして扱う：deviceは12 byteのheaderを書くため、ethernet frameが2 byteずれ、EtherTypeもaddressも読めなくなります。
 - 受信bufferをavail ringへ戻し忘れる：postした8個を使い切った時点で、deviceはframeを書く場所を失い、受信が止まります。
 - `drain_rx`のclosureの中で応答を送ろうとする：deviceを二重に借用することになり、Rustではcompileが通りません。stagingへ写してから処理します。
