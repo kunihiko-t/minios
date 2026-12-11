@@ -34,7 +34,7 @@
 
 ## QEMU検査の後でfsck.fatが問題を報告する
 
-- **症状**：`fsck.fat reported problems in the disk image the QEMU test used`と表示され、guestの出力は期待どおりなのに検査が失敗する。
+- **症状**：`fsck.fat reported problems in the disk image the QEMU test used`と表示され、guestの出力は期待どおりなのに検査が失敗する。報告に`reported problems it does not correct automatically`とあれば、`fsck.fat`の終了codeは0だが、LFNのchecksumの不一致のような、自動では直さない問題が見つかっている。
 - **診断コマンド**：メッセージが示すimageに対する`fsck.fat -n -v <image>`
 - **考えられる原因**：kernelのFAT32書き込みが、clusterの解放漏れ、FAT面の食い違い、壊れたdirectory entryなどを残した。書き込みの無い検査で出る場合は、`xtask/src/disk.rs`が作るimage自体が壊れている。
 - **修正方法**：報告された項目と、検査が最後に呼んだ書き込み経路を照合する。`cargo test -p minios-kernel storage::fat32 --locked`で同じ操作をhost testとして再現してから直し、確認後に残ったimageを消す。

@@ -28,11 +28,12 @@
 //!
 //! 操作の前にdosfstoolsの`fsck.fat -n`が受け入れたvolumeは、操作の後にもう一度
 //! `fsck.fat`で調べ、問題が報告されればfindingになる。kernelとは別の実装で、
-//! clusterの漏れやdirectory entryの破損を見つけるためである。ただし、終端印
-//! （先頭byteが0のrecord）より後ろに生きたrecordを持つdirectoryがあるvolumeは
-//! 比べない。FATの仕様とkernelは終端印より後ろを空きとして読むが、`fsck.fat`は
-//! そこにあるentryも生きたentryとして読むためである。大きすぎるvolume
-//! （[`FSCK_MAX_SECTORS`]超）も比べない。
+//! clusterの漏れやdirectory entryの破損を見つけるためである。終了codeが0でも、
+//! 自動では直さない問題（LFNのchecksumの不一致など）の報告は問題として扱う。
+//! ただし、終端印（先頭byteが0のrecord）より後ろに生きたrecordを持つdirectoryが
+//! あるvolumeは比べない。FATの仕様とkernelは終端印より後ろを空きとして読むが、
+//! `fsck.fat`はそこにあるentryも生きたentryとして読むためである。大きすぎる
+//! volume（[`FSCK_MAX_SECTORS`]超）も比べない。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -895,6 +896,23 @@ mod tests {
             }
             assert!(fsck_volume(&volume, &layout).is_err());
         }
+    }
+
+    /// `fsck.fat -n`は、LFNのchecksumが8.3名と合わなくても終了code 0で
+    /// 終わり、直さないと報告するだけである。その報告も問題として扱う。
+    #[test]
+    fn fsck_reports_a_long_name_whose_checksum_does_not_match() {
+        let mut volume = SparseVolume::from_records(&builtin_seed());
+        let layout = Layout::of_mount(&mut volume).expect("the seed mounts");
+        let mut root = volume.sector(1110);
+        for record in root.as_chunks_mut::<32>().0 {
+            if record[11] == 0x0f {
+                record[13] ^= 0xff;
+            }
+        }
+        volume.sectors.insert(1110, root);
+        let report = fsck_volume(&volume, &layout).expect_err("the checksum is wrong");
+        assert!(report.contains("Not auto-correcting"), "{report}");
     }
 
     /// kernelが名前として扱えないentry（OEM文字を含む8.3名、volume labelの
