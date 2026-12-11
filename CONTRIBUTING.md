@@ -41,6 +41,10 @@ FAT32 volumeは最小でも約32 MiBあるため、使っているsectorだけ�
 書き込んだsectorはmemory上に残すため、小さな操作が大量のsectorを書く増幅は、allocation上限の超過としてfindingになります。
 操作列の後で、kernelが書いたsectorがmountしたboot sectorのBPBから求めた領域に収まるかも確かめます。
 書いてよいのはFSInfo（BPBが予約領域内を指し、元の中身がFSInfoか0だけのsector）、全面のFAT、data clusterだけで、それ以外への書き込みと、書いたFAT sectorの位置で面の中身が食い違う状態はpanicとしてfindingになります。
+さらに、操作の前にdosfstoolsの`fsck.fat -n`が受け入れたvolumeは、操作の後にもう一度`fsck.fat`で調べ、問題が報告されればpanicとしてfindingになります。
+ただし、終端印（先頭byteが0のrecord）より後ろに生きたrecordを持つdirectoryがあるvolumeは比べません。
+FATの仕様とkernelは終端印より後ろを空きとして読みますが、`fsck.fat`はそこにあるentryも生きたentryとして読むためです。
+そのため`fat32-write`の実行には`fsck.fat`が要ります（`cargo xtask setup`で確認できます）。
 同じseedは同じ入力列を生成します。
 panic、入力あたりtimeout（`--input-timeout`、既定5秒）、allocation上限（`--alloc-cap`、既定16 MiB）の超過だけをfindingとして報告し、parserが返す通常のerrorはfindingに含めません。
 

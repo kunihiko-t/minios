@@ -584,16 +584,35 @@ impl DiskImage {
     /// `create`に加えて`files`の各`(path, bytes)`を置く。pathは
     /// `DOCS/NAME.EXT`か`BIN/NAME.EXT`（8.3名）である。
     pub fn create_with_files(files: &[(&str, &[u8])]) -> Result<Self, String> {
-        let path = std::env::temp_dir().join(format!(
-            "minios-disk-{}-{}.img",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock must be after Unix epoch")
-                .as_nanos()
-        ));
+        let path = temp_image_path();
         write_image(&path, files)?;
         Ok(Self { path, keep: false })
+    }
+
+    /// `sectors`の各`(LBA, 内容)`を置いた`total_sectors`個のsectorのimageを、
+    /// 0以外を含むsectorだけを書いたsparse fileとしてtemp dirへ作る。
+    /// fat32-write fuzzが、操作の前後のvolumeを`fsck.fat`へ渡すために使う。
+    pub fn from_sectors<'a>(
+        total_sectors: u64,
+        sectors: impl IntoIterator<Item = (u64, &'a [u8; SECTOR])>,
+    ) -> Result<Self, String> {
+        let image = Self {
+            path: temp_image_path(),
+            keep: false,
+        };
+        let mut file = std::fs::File::create(&image.path)
+            .map_err(|error| format!("could not create {}: {error}", image.path.display()))?;
+        for (lba, sector) in sectors {
+            if lba >= total_sectors || sector.iter().all(|byte| *byte == 0) {
+                continue;
+            }
+            file.seek(SeekFrom::Start(lba * SECTOR as u64))
+                .and_then(|_| file.write_all(sector))
+                .map_err(|error| format!("could not write sector {lba}: {error}"))?;
+        }
+        file.set_len(total_sectors * SECTOR as u64)
+            .map_err(|error| format!("could not size {}: {error}", image.path.display()))?;
+        Ok(image)
     }
 
     /// `path`のimageを使う。無ければ`files`を置いた新しいimageを作る。
@@ -647,6 +666,21 @@ impl DiskImage {
     }
 }
 
+/// temp dirに置くimageのpath。processのIDと時刻に加え、process内の通し番号を
+/// 含める。時計の分解能が粗いhostでも、続けて作るimageの名前が重ならない。
+fn temp_image_path() -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "minios-disk-{}-{}-{}.img",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock must be after Unix epoch")
+            .as_nanos(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+}
+
 /// FAT32 imageを確かめるdosfstoolsのprogram。
 pub const FSCK_PROGRAM: &str = "fsck.fat";
 
@@ -668,7 +702,12 @@ fn find_program(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
 /// `fsck.fat`が問題を報告するか、起動できなければ、その出力か理由を返す。
 pub fn fsck(image: &Path) -> Result<(), String> {
     let program = find_fsck().ok_or_else(|| crate::tools::missing_fsck_message().to_owned())?;
-    let output = Command::new(&program)
+    fsck_with(&program, image)
+}
+
+/// [`fsck`]と同じだが、`fsck.fat`を探さずに`program`を使う。
+pub fn fsck_with(program: &Path, image: &Path) -> Result<(), String> {
+    let output = Command::new(program)
         .arg("-n")
         .arg(image)
         .output()
