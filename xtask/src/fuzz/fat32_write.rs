@@ -34,6 +34,16 @@
 //! あるvolumeは比べない。FATの仕様とkernelは終端印より後ろを空きとして読むが、
 //! `fsck.fat`はそこにあるentryも生きたentryとして読むためである。大きすぎる
 //! volume（[`FSCK_MAX_SECTORS`]超）も比べない。
+//!
+//! `fsck.fat`が操作の前に受け入れたvolumeでは、操作の途中も確かめる。harnessが
+//! 作ったfileとdirectoryは最後にすべて消すため、操作の後の`fsck.fat`は、
+//! 作られたentryの中身（sizeとcluster chainの長さ、`.`と`..`、LFN）を見られない。
+//! そこでentryを作ってrenameし終えた時点のvolumeも`fsck.fat`で調べる。同じ時点で、
+//! harnessのentryへの操作がすべて成功したことと、書いた中身をkernelがそのとおりに
+//! 読み直せることも求める。正しいvolumeでは失敗する理由が無いためである。
+//! harnessが使う名前（[`HARNESS_NAMES`]）が元からあるvolumeでは、この二つを
+//! 求めない。元からあるfileも、上書きと追記の後にkernelへ読み直させ、元の中身へ
+//! 同じ書き込みをした結果と比べる。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -57,6 +67,21 @@ const FUZZDIR_FILES: usize = 20;
 const PAYLOAD_LEN: usize = 1300;
 /// 既存のfileへ書く長さ。sectorの境界をまたぐ。
 const PATCH_LEN: usize = 700;
+/// harnessが作るentryのうち、rootへ置く名前。どれかが元からあるvolumeでは、
+/// harnessのentryへの操作が失敗しても、書いた中身を読み直せなくても、
+/// findingにしない。
+const HARNESS_NAMES: [&str; 6] = [
+    "NEW.TXT",
+    "A long file name.txt",
+    "FUZZDIR",
+    "RENAMED",
+    "Another long name.txt",
+    "Moved Sub Dir",
+];
+/// 元からあるfileのうち、書き込みの前後で中身を比べる大きさの上限(bytes)。
+/// 比べるにはfileを丸ごとmemoryへ読む。変異したBPBは1 clusterを64 KiBにも
+/// できるため、少ないFAT entryでも大きなfileになり得る。
+const VERIFY_MAX_FILE: u32 = 64 * 1024;
 /// 操作の前後を`fsck.fat`で比べるvolumeの大きさの上限（sector数、512 MiB）。
 /// BPBを変異させた入力は大きなvolumeを宣言でき、`fsck.fat`はFATを丸ごと読む。
 /// 組み込みseedは70,000 sector、corpusのpartitionは278,528 sectorである。
@@ -322,14 +347,21 @@ pub(super) fn builtin_seed() -> Vec<u8> {
 /// fuzz入力から復元したvolumeへ操作列を流す。操作が返すerrorは無視する。
 /// kernelがFSInfo、FAT、data cluster以外のsectorを書くか、書いたFAT sectorの
 /// 位置で面の中身が食い違えばpanicする。操作の前に`fsck.fat`が受け入れた
-/// volumeを、操作の後の`fsck.fat`が拒んでもpanicする。
+/// volumeを、harnessのentryがそろった途中か操作の後の`fsck.fat`が拒んでも、
+/// 書いた中身をkernelが読み直せなくてもpanicする。
 pub(super) fn execute(bytes: &[u8]) {
     let mut volume = SparseVolume::from_records(bytes);
     let Some(layout) = Layout::of_mount(&mut volume) else {
         return;
     };
-    let check_after = layout.fsck_comparable(&volume) && fsck_volume(&volume, &layout).is_ok();
-    let _ = run_script(&mut volume);
+    let verify = layout.fsck_comparable(&volume) && fsck_volume(&volume, &layout).is_ok();
+    let _ = run_script(&mut volume, verify, |volume| {
+        if verify && let Err(report) = fsck_volume(volume, &layout) {
+            panic!(
+                "fsck.fat accepted the volume before the operations but not while the harness's entries exist:\n{report}"
+            );
+        }
+    });
     if let Some(lba) = layout.first_stray_write(&volume.written) {
         panic!(
             "the kernel wrote sector {lba}, outside the FSInfo, FAT and data regions: {layout:?}"
@@ -338,7 +370,7 @@ pub(super) fn execute(bytes: &[u8]) {
     if let Some(lba) = layout.first_unmirrored_fat_write(&volume) {
         panic!("the kernel wrote FAT sector {lba}, but the FAT copies differ there: {layout:?}");
     }
-    if check_after && let Err(report) = fsck_volume(&volume, &layout) {
+    if verify && let Err(report) = fsck_volume(&volume, &layout) {
         panic!("fsck.fat accepted the volume before the operations but not after them:\n{report}");
     }
 }
@@ -392,15 +424,44 @@ impl Steps {
 /// volumeでは失敗するのが正しいため、結果を見ない。harnessが作るentryへの
 /// 操作は、正しいvolumeなら成功するはずである。testはseedでこの一覧が空に
 /// なることを確かめ、変異がその先の経路まで届く起点になっていることを保証する。
-fn run_script(volume: &mut SparseVolume) -> Option<Vec<&'static str>> {
-    let mut fs = Fat32::mount(volume).ok()?.with_clock(fixed_clock);
-    let payload: Vec<u8> = (0..PAYLOAD_LEN).map(|index| (index % 251) as u8).collect();
+///
+/// `verify`は、操作の前に`fsck.fat`がvolumeを受け入れたことを示す。立っていれば
+/// 元からあるfileを書き込みの後に読み直して比べる。harnessのentryを作って
+/// renameし終えた時点では、harnessの名前が元のvolumeに無ければ、そこまでの
+/// 操作の成功と、harnessのfileの読み直しも求める。食い違えばpanicする。
+/// `midpoint`は、その時点のvolumeを受け取る。harnessのentryは最後に消える
+/// ため、entryがそろったvolumeを調べられるのはここだけである。
+fn run_script(
+    volume: &mut SparseVolume,
+    verify: bool,
+    midpoint: impl FnOnce(&SparseVolume),
+) -> Option<Vec<&'static str>> {
+    let payload = script_payload();
     let mut steps = Steps::default();
-
-    let (files, dirs) = discover(&mut fs);
-    exercise_existing(&mut fs, &files, &dirs, &payload);
-    create_own_entries(&mut fs, &mut steps, &payload);
-    rename_own_entries(&mut fs, &mut steps);
+    let (files, dirs) = {
+        let mut fs = Fat32::mount(&mut *volume).ok()?.with_clock(fixed_clock);
+        let fresh = HARNESS_NAMES
+            .iter()
+            .all(|name| matches!(fs.stat(name), Err(FatError::NotFound)));
+        let (files, dirs) = discover(&mut fs);
+        exercise_existing(&mut fs, &files, &dirs, &payload, verify);
+        create_own_entries(&mut fs, &mut steps, &payload);
+        rename_own_entries(&mut fs, &mut steps);
+        if verify && fresh {
+            if !steps.0.is_empty() {
+                panic!(
+                    "the kernel failed these steps on a volume fsck.fat accepted: {:?}",
+                    steps.0
+                );
+            }
+            if let Some(path) = first_misread_own_file(&mut fs, &payload) {
+                panic!("the kernel read back {path} differently from what the harness wrote");
+            }
+        }
+        (files, dirs)
+    };
+    midpoint(volume);
+    let mut fs = Fat32::mount(&mut *volume).ok()?.with_clock(fixed_clock);
     rename_existing_and_back(&mut fs, &files, &dirs);
     remove_all(&mut fs, &mut steps, &files, &dirs);
     let _ = fs.for_each_entry("", |_| {});
@@ -437,20 +498,44 @@ fn discover(fs: &mut Volume<'_>) -> (Vec<String>, Vec<String>) {
 
 /// 既存のfileを読み、途中を上書きし、末尾へ追記する。directoryは属性とentryを
 /// 読み、最初のdirectoryには8.3名とLFN名のfileを作って消す。
-fn exercise_existing(fs: &mut Volume<'_>, files: &[String], dirs: &[String], payload: &[u8]) {
+///
+/// `verify`が立っていれば、[`VERIFY_MAX_FILE`]以下のfileは書き込みの後に
+/// 読み直し、元の中身へ同じ上書きと追記をした結果と違えばpanicする。
+fn exercise_existing(
+    fs: &mut Volume<'_>,
+    files: &[String],
+    dirs: &[String],
+    payload: &[u8],
+    verify: bool,
+) {
+    let patch = &payload[..PATCH_LEN];
     let mut buffer = [0u8; 1024];
     for path in files {
         let _ = fs.stat(path);
-        let _ = fs.read_file(path, |_| {});
+        let original = if verify {
+            read_whole(fs, path, VERIFY_MAX_FILE)
+        } else {
+            let _ = fs.read_file(path, |_| {});
+            None
+        };
         let Ok(mut file) = fs.open_file(path) else {
             continue;
         };
         let _ = fs.modified_of(&file);
-        let middle = u64::from(file.size() / 2);
-        let _ = fs.read_range(&file, middle, &mut buffer);
-        let _ = fs.write_range(&mut file, middle, &payload[..PATCH_LEN]);
+        let middle = file.size() / 2;
+        let _ = fs.read_range(&file, u64::from(middle), &mut buffer);
+        let patched = fs.write_range(&mut file, u64::from(middle), patch);
         let end = u64::from(file.size());
-        let _ = fs.write_range(&mut file, end, &payload[..PATCH_LEN]);
+        let appended = fs.write_range(&mut file, end, patch);
+        if let Some(original) = original
+            && matches!(patched, Ok(PATCH_LEN))
+            && matches!(appended, Ok(PATCH_LEN))
+        {
+            let expected = patch_and_append(original, middle as usize, patch);
+            if read_whole(fs, path, expected.len() as u32).as_ref() != Some(&expected) {
+                panic!("the kernel read back {path} differently from what the harness wrote");
+            }
+        }
     }
     for path in dirs {
         let _ = fs.stat(path);
@@ -465,6 +550,68 @@ fn exercise_existing(fs: &mut Volume<'_>, files: &[String], dirs: &[String], pay
             let _ = fs.unlink_file(&path);
         }
     }
+}
+
+/// `path`のfileを先頭から最後まで読み、`max` byte以下なら中身を返す。読めない
+/// か、`max`を超えれば`None`を返す。大きなfileも最後まで読むが、memoryへは
+/// `max` byteまでしか溜めない。
+fn read_whole(fs: &mut Volume<'_>, path: &str, max: u32) -> Option<Vec<u8>> {
+    let mut content = Vec::new();
+    let mut fits = true;
+    fs.read_file(path, |chunk| {
+        fits &= content.len() + chunk.len() <= max as usize;
+        if fits {
+            content.extend_from_slice(chunk);
+        }
+    })
+    .ok()?;
+    fits.then_some(content)
+}
+
+/// `content`の`middle` byte目からを`patch`で上書きし、末尾へ`patch`を足した
+/// 中身。上書きが末尾を越えれば、その分だけ伸びる。
+fn patch_and_append(mut content: Vec<u8>, middle: usize, patch: &[u8]) -> Vec<u8> {
+    let end = middle + patch.len();
+    if content.len() < end {
+        content.resize(end, 0);
+    }
+    content[middle..end].copy_from_slice(patch);
+    content.extend_from_slice(patch);
+    content
+}
+
+/// harnessが書くdata。sectorの大きさ（512）で割り切れない長さと、251周期の
+/// 値で、sectorやclusterのずれを中身の違いとして表す。
+fn script_payload() -> Vec<u8> {
+    (0..PAYLOAD_LEN).map(|index| (index % 251) as u8).collect()
+}
+
+/// harnessのentryを作ってrenameし終えた時点で残るfileと、その中身。
+fn own_file_contents(payload: &[u8]) -> Vec<(String, Vec<u8>)> {
+    // `NEW.TXT`はpayloadを書いた後、2番目のsectorを先頭の512 byteで上書きした。
+    let mut moved = payload.to_vec();
+    moved[512..1024].copy_from_slice(&payload[..512]);
+    let mut files = vec![
+        ("RENAMED/MOVED.TXT".to_owned(), moved),
+        ("Another long name.txt".to_owned(), b"long".to_vec()),
+        // `F0.TXT`はrenameで`F1.TXT`を置き換えた。
+        ("RENAMED/F1.TXT".to_owned(), vec![0]),
+    ];
+    files.extend(
+        (2..FUZZDIR_FILES).map(|index| (format!("RENAMED/F{index}.TXT"), vec![index as u8])),
+    );
+    files
+}
+
+/// harnessのfileのうち、書いた中身をkernelがそのとおりに読み直せない最初の
+/// path。
+fn first_misread_own_file(fs: &mut Volume<'_>, payload: &[u8]) -> Option<String> {
+    own_file_contents(payload)
+        .into_iter()
+        .find(|(path, expected)| {
+            read_whole(fs, path, expected.len() as u32).as_ref() != Some(expected)
+        })
+        .map(|(path, _)| path)
 }
 
 /// harness自身のfileとdirectoryを作って書く。
@@ -723,7 +870,7 @@ mod tests {
         for (seed, partition_start) in [(builtin_seed(), 0), (corpus_seed(), 2048)] {
             let mut volume = SparseVolume::from_records(&seed);
             let layout = Layout::of_mount(&mut volume).expect("the seed mounts");
-            let failed = run_script(&mut volume).expect("the seed mounts");
+            let failed = run_script(&mut volume, false, |_| {}).expect("the seed mounts");
             assert!(failed.is_empty(), "failed steps: {failed:?}");
             assert_eq!(
                 fat_entries(&mut volume, partition_start, 0),
@@ -831,7 +978,7 @@ mod tests {
 
         let layout = Layout::of_mount(&mut volume).expect("the volume mounts");
         assert_eq!(layout.fsinfo, None);
-        let failed = run_script(&mut volume).expect("the volume mounts");
+        let failed = run_script(&mut volume, false, |_| {}).expect("the volume mounts");
         assert!(failed.is_empty(), "failed steps: {failed:?}");
         assert_eq!(volume.sector(6), backup);
         assert_eq!(layout.first_stray_write(&volume.written), None);
@@ -844,7 +991,7 @@ mod tests {
     #[test]
     fn the_script_releases_every_cluster_on_the_builtin_seed() {
         let mut volume = SparseVolume::from_records(&builtin_seed());
-        run_script(&mut volume).expect("the seed mounts");
+        run_script(&mut volume, false, |_| {}).expect("the seed mounts");
 
         let mut root = Vec::new();
         Fat32::mount(&mut volume)
@@ -865,18 +1012,131 @@ mod tests {
             .collect();
         assert_eq!(allocated, chain);
     }
-    /// 二つのseedは操作の前にも後にも`fsck.fat`を通る。通らなければ、
-    /// 操作の前後を比べる検査はseedの近くで働かない。
+    /// 二つのseedは、操作の前にも、harnessのentryがそろった途中にも、後にも
+    /// `fsck.fat`を通り、kernelは書いた中身をそのとおりに読み直す。通らなければ、
+    /// 照合する検査はseedの近くで働かない。
     #[test]
-    fn fsck_accepts_the_seeds_before_and_after_the_script() {
+    fn the_seeds_pass_every_check_before_during_and_after_the_script() {
         for seed in [builtin_seed(), corpus_seed()] {
             let mut volume = SparseVolume::from_records(&seed);
             let layout = Layout::of_mount(&mut volume).expect("the seed mounts");
             assert!(layout.fsck_comparable(&volume));
             fsck_volume(&volume, &layout).expect("fsck.fat accepts the seed");
-            run_script(&mut volume).expect("the seed mounts");
+            let mut midpoints = 0;
+            let failed = run_script(&mut volume, true, |volume| {
+                fsck_volume(volume, &layout)
+                    .expect("fsck.fat accepts the seed while the harness's entries exist");
+                midpoints += 1;
+            })
+            .expect("the seed mounts");
+            assert!(failed.is_empty(), "failed steps: {failed:?}");
+            assert_eq!(midpoints, 1);
             fsck_volume(&volume, &layout).expect("fsck.fat accepts the seed after the script");
+            execute(&seed);
         }
+    }
+
+    /// 途中の検査が受け取るvolumeには、harnessのentryがそろい、書いた中身が
+    /// 読み直せる。中身を一byte変えれば、読み直しの比較で見つかる。
+    #[test]
+    fn the_midpoint_holds_the_harness_entries_and_their_contents() {
+        let mut volume = SparseVolume::from_records(&builtin_seed());
+        let mut midpoints = 0;
+        run_script(&mut volume, false, |volume| {
+            let mut copy = SparseVolume {
+                sectors: volume.sectors.clone(),
+                ..SparseVolume::default()
+            };
+            let mut fs = Fat32::mount(&mut copy).expect("the volume mounts");
+            let payload = script_payload();
+            assert_eq!(first_misread_own_file(&mut fs, &payload), None);
+            assert!(
+                fs.stat("Moved Sub Dir")
+                    .expect("the moved directory")
+                    .directory
+            );
+            let mut moved = fs.open_file("RENAMED/MOVED.TXT").expect("the moved file");
+            fs.write_range(&mut moved, 1000, b"x").unwrap();
+            assert_eq!(
+                first_misread_own_file(&mut fs, &payload).as_deref(),
+                Some("RENAMED/MOVED.TXT")
+            );
+            midpoints += 1;
+        })
+        .expect("the seed mounts");
+        assert_eq!(midpoints, 1);
+    }
+
+    /// 元のvolumeにharnessの名前があれば、harnessのentryへの操作が失敗しても
+    /// 検査は求めない。`DOCS`を`FUZZDIR`へ変えると`create FUZZDIR`が失敗する。
+    #[test]
+    fn a_volume_holding_a_harness_name_does_not_require_the_steps() {
+        let mut volume = SparseVolume::from_records(&builtin_seed());
+        let mut root = volume.sector(1110);
+        let docs = root
+            .as_chunks_mut::<32>()
+            .0
+            .iter_mut()
+            .find(|record| &record[..11] == b"DOCS       ")
+            .expect("the root holds DOCS");
+        docs[..11].copy_from_slice(b"FUZZDIR    ");
+        volume.sectors.insert(1110, root);
+        let failed = run_script(&mut volume, true, |_| {}).expect("the volume mounts");
+        assert!(
+            failed.contains(&"create FUZZDIR"),
+            "failed steps: {failed:?}"
+        );
+    }
+
+    /// harnessの名前が無いvolumeでは、harnessのentryへの操作の失敗をpanicにする。
+    /// FATの空きをすべてbad clusterの印で埋めると、`write NEW.TXT`から失敗する。
+    #[test]
+    #[should_panic(expected = "the kernel failed these steps on a volume fsck.fat accepted")]
+    fn a_failed_step_panics_when_the_volume_is_verified() {
+        let mut volume = SparseVolume::from_records(&builtin_seed());
+        let layout = Layout::of_mount(&mut volume).expect("the seed mounts");
+        for lba in layout.fat.clone() {
+            let lba = lba as u32;
+            let mut sector = volume.sector(lba);
+            for entry in sector.as_chunks_mut::<4>().0 {
+                if u32::from_le_bytes(*entry) == 0 {
+                    *entry = 0x0fff_fff7u32.to_le_bytes();
+                }
+            }
+            volume.sectors.insert(lba, sector);
+        }
+        let _ = run_script(&mut volume, true, |_| {});
+    }
+
+    #[test]
+    fn patch_and_append_overwrites_the_middle_and_extends_the_end() {
+        assert_eq!(
+            patch_and_append(vec![1, 2, 3, 4, 5, 6], 3, &[9, 8]),
+            [1, 2, 3, 9, 8, 6, 9, 8]
+        );
+        // 上書きが末尾を越えると、その分だけ伸びてから追記する。
+        assert_eq!(
+            patch_and_append(vec![1, 2, 3], 1, &[9, 8, 7]),
+            [1, 9, 8, 7, 9, 8, 7]
+        );
+        assert_eq!(patch_and_append(Vec::new(), 0, &[9]), [9, 9]);
+    }
+
+    /// `fsck.fat -n`は、LFNのchecksumが8.3名と合わなくても終了code 0で
+    /// 終わり、直さないと報告するだけである。その報告も問題として扱う。
+    #[test]
+    fn fsck_reports_a_long_name_whose_checksum_does_not_match() {
+        let mut volume = SparseVolume::from_records(&builtin_seed());
+        let layout = Layout::of_mount(&mut volume).expect("the seed mounts");
+        let mut root = volume.sector(1110);
+        for record in root.as_chunks_mut::<32>().0 {
+            if record[11] == 0x0f {
+                record[13] ^= 0xff;
+            }
+        }
+        volume.sectors.insert(1110, root);
+        let report = fsck_volume(&volume, &layout).expect_err("the checksum is wrong");
+        assert!(report.contains("Not auto-correcting"), "{report}");
     }
 
     /// FATで確保済みなのに、どのentryからも辿れないclusterを`fsck.fat`は
@@ -896,23 +1156,6 @@ mod tests {
             }
             assert!(fsck_volume(&volume, &layout).is_err());
         }
-    }
-
-    /// `fsck.fat -n`は、LFNのchecksumが8.3名と合わなくても終了code 0で
-    /// 終わり、直さないと報告するだけである。その報告も問題として扱う。
-    #[test]
-    fn fsck_reports_a_long_name_whose_checksum_does_not_match() {
-        let mut volume = SparseVolume::from_records(&builtin_seed());
-        let layout = Layout::of_mount(&mut volume).expect("the seed mounts");
-        let mut root = volume.sector(1110);
-        for record in root.as_chunks_mut::<32>().0 {
-            if record[11] == 0x0f {
-                record[13] ^= 0xff;
-            }
-        }
-        volume.sectors.insert(1110, root);
-        let report = fsck_volume(&volume, &layout).expect_err("the checksum is wrong");
-        assert!(report.contains("Not auto-correcting"), "{report}");
     }
 
     /// kernelが名前として扱えないentry（OEM文字を含む8.3名、volume labelの
