@@ -271,14 +271,7 @@ impl<R: SectorReader + SectorWriter> Fat32<R> {
             return Err(FatError::NotDirectory);
         }
 
-        // `.`/`..`はwalk_dirがyieldしないため、実entryが1つでもあれば
-        // 空ではない。
-        let mut occupied = false;
-        self.walk_dir(entry.first_cluster, &mut scratch, |_entry, _loc| {
-            occupied = true;
-            true
-        })?;
-        if occupied {
+        if self.dir_has_entries(entry.first_cluster, &mut scratch)? {
             return Err(FatError::NotEmpty);
         }
         // 解放前にchain全体を検証し、破損していれば何も書かずに失敗する。
@@ -933,12 +926,7 @@ impl<R: SectorReader + SectorWriter> Fat32<R> {
             (true, false) => return Err(FatError::NotDirectory),
             // dir→dirは空dirに限り置換。非空はENOTEMPTY。
             (true, true) => {
-                let mut occupied = false;
-                self.walk_dir(target.first_cluster, scratch, |_e, _l| {
-                    occupied = true;
-                    true
-                })?;
-                if occupied {
+                if self.dir_has_entries(target.first_cluster, scratch)? {
                     return Err(FatError::NotEmpty);
                 }
             }
@@ -1130,6 +1118,24 @@ impl<R: SectorReader + SectorWriter> Fat32<R> {
         }
     }
 
+    /// `dir_cluster`のdirectoryに、`.`と`..`以外のentryがあるか。kernelが
+    /// 名前として扱えないentry（OEM文字を含む8.3名など）も数える。
+    /// `walk_dir`が渡すentryだけで判断すると、そうしたentryだけを持つ
+    /// directoryを空とみなして消し、entryが指すcluster chainを、どこからも
+    /// 辿れない確保済みのまま残してしまう。
+    fn dir_has_entries(
+        &mut self,
+        dir_cluster: u32,
+        scratch: &mut [u8; 512],
+    ) -> Result<bool, FatError<R::Error>> {
+        let mut occupied = false;
+        self.walk_records(dir_cluster, scratch, |record, _loc| {
+            occupied = occupies_directory(record);
+            occupied
+        })?;
+        Ok(occupied)
+    }
+
     /// `first`から続くchainの全FAT entryを0（free）へ戻す。
     /// `first == 0`（空file）は何もしない。callerは`chain_tail`等で
     /// chain健全性を先に検証しておくこと。
@@ -1157,6 +1163,18 @@ impl<R: SectorReader + SectorWriter> Fat32<R> {
             }
         }
     }
+}
+
+/// directoryを空でなくするrecordか。削除跡、LFN chunk、`.`、`..`の
+/// ほかは、すべて数える。volume labelの印（attributeの0x08）を持つ
+/// recordも数える。subdirectoryにあるlabelはそもそも壊れたentryで、
+/// それがclusterを指していれば、数えずに消すとそのchainが漏れる。
+#[cfg(not(target_arch = "riscv32"))]
+fn occupies_directory(record: &[u8]) -> bool {
+    record[0] != 0xe5
+        && record[11] != 0x0f
+        && record[..11] != DOT_SHORT_NAME
+        && record[..11] != DOT_DOT_SHORT_NAME
 }
 
 /// FSInfo sectorへ「free/next不明」を書くべきか。lead signatureを持ち、
