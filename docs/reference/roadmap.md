@@ -158,6 +158,7 @@ networkを扱うには、外部割り込みでdeviceの完了を受け取る基�
 
 受け入れ条件は`cargo xtask test irq-uart`、`irq-blk`、`net-ping`、`net-udp`の四経路です。
 `net-ping`はQEMUのuser network経由でgateway 10.0.2.2へICMP echoを送りreplyを受け取ることを、`net-udp`はguestのUDP datagramがhostのecho socketと往復することを観測します。
+この段階の仕組みは、[学習ガイドの第25章](../guide/25-interrupts-and-network.md)が追います。
 
 ### 段階4：multi-hart（完了）
 
