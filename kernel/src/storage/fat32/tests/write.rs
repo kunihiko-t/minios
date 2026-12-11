@@ -118,6 +118,30 @@ fn write_range_extends_across_clusters_and_rejects_sparse_offsets() {
     assert_eq!(desc.size, 702);
 }
 
+// Catches a write that covers only part of a sector skipping the read of
+// that sector: the bytes around the written range would come back as zeros
+// instead of the file's earlier content.
+#[test]
+fn write_range_keeps_the_rest_of_a_partially_written_sector() {
+    let mut fs = mounted_writable_fixture();
+    let mut desc = fs.create_file("NEW.TXT").unwrap();
+    let mut data = [0u8; 700];
+    for (index, byte) in data.iter_mut().enumerate() {
+        *byte = (index % 251) as u8 + 1;
+    }
+    assert_eq!(fs.write_range(&mut desc, 0, &data).unwrap(), 700);
+    // 1番目のsectorと2番目のsectorの途中へ、数byteずつ書く。
+    assert_eq!(fs.write_range(&mut desc, 100, b"mid").unwrap(), 3);
+    assert_eq!(fs.write_range(&mut desc, 600, b"end").unwrap(), 3);
+    data[100..103].copy_from_slice(b"mid");
+    data[600..603].copy_from_slice(b"end");
+
+    let reopened = fs.open_file("NEW.TXT").unwrap();
+    let mut buf = [0; 700];
+    assert_eq!(fs.read_range(&reopened, 0, &mut buf).unwrap(), 700);
+    assert_eq!(buf, data);
+}
+
 // Catches write_range treating the gap between a short cluster chain and a
 // larger recorded size as room to grow: writing a byte inside the claimed
 // size would allocate and zero-fill clusters up to that size, which on a
