@@ -407,13 +407,14 @@ Cargoの子プロセスが失敗した場合も、実行コマンド、終了ス
 
 ## 実行と確認
 
-最初に、ツールチェーン、RISC-Vターゲット、QEMUを診断します。
+最初に、ツールチェーン、RISC-Vターゲット、QEMU、`fsck.fat`を診断します。
 
 ```console
 $ cargo xtask setup
 Rust: rustc 1.98.0 (...)
 Rust target: riscv64gc-unknown-none-elf
 QEMU: 11.1.0
+fsck.fat: /opt/homebrew/sbin/fsck.fat
 ```
 
 この教材はQEMU 11.1.0で動作を確認しています。
@@ -443,7 +444,7 @@ summary: PASSED all 74 phases (elapsed: ...s)
 
 ### Linux CIとローカル検証の対応
 
-GitHub Actionsは`ubuntu-24.04`へ`qemu-system-misc`を導入し、Rust 1.98.0、RV64GCとRV32IMのベアメタルターゲット、rustfmt、Clippyを固定します。
+GitHub Actionsは`ubuntu-24.04`へ`qemu-system-misc`と`dosfstools`を導入し、Rust 1.98.0、RV64GCとRV32IMのベアメタルターゲット、rustfmt、Clippyを固定します。
 CIはpull requestの作成・更新時と、`main`へのpush時に実行します。
 リポジトリ内のPRブランチへpushしてもpull request側の実行だけが始まるため、同じコミットを二重に検査しません。
 キャッシュするのはCargoのレジストリーとGitデータ、ワークスペースの`target`だけです。
@@ -454,6 +455,9 @@ CI専用の検証スクリプトを持たないため、開発者が手元で通
 
 - `missing Rust target`：`rustup target add riscv64gc-unknown-none-elf --toolchain 1.98.0`を実行し、`cargo xtask setup`を再実行します。
 - `qemu-system-riscv64`がない：macOSでは`brew install qemu`、Ubuntuでは`sudo apt-get install qemu-system-misc`を使います。
+- `fsck.fat`がない：macOSでは`brew install dosfstools`、Ubuntuでは`sudo apt-get install dosfstools`を使います。
+- `fsck.fat reported problems in the disk image`：guestの検査が通っても、kernelが書いたFAT32の構造が壊れています。
+  メッセージが示すimageを`fsck.fat -n -v`で読み、最後に書き込んだ経路から疑います。
 - Clippyで停止する：結果の要約直前にある段階のコマンドを単独で実行し、最初の警告を修正します。
   `#[allow]`でまとめて抑制せず、原因を取り除きます。
 - QEMUが時間切れになる：保存されたUART記録の最後の初期化行を探します。

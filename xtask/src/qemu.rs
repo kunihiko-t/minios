@@ -1,7 +1,7 @@
 use std::{
     fmt,
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, Mutex,
@@ -492,6 +492,14 @@ pub enum QemuError {
         expected: &'static str,
         output: String,
     },
+    /// QEMU検査が使い終えたdisk imageを、`fsck.fat`が問題として報告した。
+    /// imageは調べられるよう`image`に残す。
+    DiskCheck {
+        command: String,
+        image: PathBuf,
+        report: String,
+        output: String,
+    },
 }
 
 impl fmt::Display for QemuError {
@@ -583,11 +591,45 @@ impl fmt::Display for QemuError {
                 "QEMU shell transcript did not match expected line/position {expected:?}:\ncommand: {command}\n{}",
                 output.trim_end()
             ),
+            Self::DiskCheck {
+                command,
+                image,
+                report,
+                output,
+            } => write!(
+                formatter,
+                "fsck.fat reported problems in the disk image the QEMU test used (kept at {}):\ncommand: {command}\n{}\nQEMU output:\n{}",
+                image.display(),
+                report.trim_end(),
+                output.trim_end()
+            ),
         }
     }
 }
 
 impl std::error::Error for QemuError {}
+
+/// QEMU検査が使い終えたdisk imageを`fsck.fat -n`で確かめてから消す。kernelが
+/// virtio-blk越しに書いたFAT32の構造を、kernelとは別の実装で照合する。
+/// `fsck.fat`が問題を報告したimageは、後から調べられるよう消さずに残す。
+fn finish_disk(
+    disk: crate::disk::DiskImage,
+    command: &str,
+    output: &[u8],
+) -> Result<(), QemuError> {
+    match crate::disk::fsck(disk.path()) {
+        Ok(()) => {
+            disk.remove();
+            Ok(())
+        }
+        Err(report) => Err(QemuError::DiskCheck {
+            command: command.to_owned(),
+            image: disk.keep(),
+            report,
+            output: output_text(output),
+        }),
+    }
+}
 
 pub fn run_kernel() -> Result<(), QemuError> {
     let kernel = cargo::build_kernel(false).map_err(QemuError::Build)?;
@@ -831,7 +873,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_exact_frames(
             &command_line,
             completed.status.code(),
@@ -853,7 +895,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_exact_frames(
             &command_line,
             completed.status.code(),
@@ -875,7 +917,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
         let completed =
             run_stdin_command(command, command_line.clone(), &user_shell_stdin(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         let expected = user_shell_expected_frames();
         let expected: Vec<&[u8]> = expected.iter().map(Vec::as_slice).collect();
         return verify_exact_frames(
@@ -897,7 +939,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_file_result(&command_line, completed.status.code(), &completed.output);
     }
 
@@ -912,7 +954,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_file_fd_result(&command_line, completed.status.code(), &completed.output);
     }
 
@@ -927,7 +969,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_file_write_result(&command_line, completed.status.code(), &completed.output);
     }
 
@@ -942,7 +984,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_file_unlink_result(
             &command_line,
             completed.status.code(),
@@ -961,7 +1003,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_file_rename_result(
             &command_line,
             completed.status.code(),
@@ -980,7 +1022,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_file_mkdir_result(&command_line, completed.status.code(), &completed.output);
     }
 
@@ -995,7 +1037,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_file_spawn_result(&command_line, completed.status.code(), &completed.output);
     }
 
@@ -1010,7 +1052,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_file_waitpid_result(
             &command_line,
             completed.status.code(),
@@ -1029,7 +1071,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_file_stat_result(&command_line, completed.status.code(), &completed.output);
     }
 
@@ -1044,7 +1086,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_file_readdir_result(
             &command_line,
             completed.status.code(),
@@ -1063,7 +1105,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_file_exec_result(&command_line, completed.status.code(), &completed.output);
     }
 
@@ -1078,7 +1120,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_file_fdinherit_result(
             &command_line,
             completed.status.code(),
@@ -1097,7 +1139,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         let normal =
             verify_file_pipe_result(&command_line, completed.status.code(), &completed.output)?;
 
@@ -1122,7 +1164,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_file_seek_result(&command_line, completed.status.code(), &completed.output);
     }
 
@@ -1283,7 +1325,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
             qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_irq_blk_result(&command_line, completed.status.code(), &completed.output);
     }
 
@@ -1321,7 +1363,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
         })?;
         let (command, command_line) = qemu_command_with_disk(&kernel, harts, disk.path());
         let completed = run_shell_command(command, command_line.clone(), deadline)?;
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_shell_result(&command_line, completed.status.code(), &completed.output);
     }
 
@@ -1333,7 +1375,7 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
         })?;
         let (command, command_line) = qemu_command_with_disk(&kernel, harts, disk.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
-        disk.remove();
+        finish_disk(disk, &command_line, &completed.output)?;
         return verify_test_result(
             &command_line,
             kind,
