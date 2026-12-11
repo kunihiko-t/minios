@@ -2210,7 +2210,7 @@ const USER_SHELL_LAST_LINE_OVER_LIMIT: [u8; USER_SHELL_LINE_MAX + 1] =
 
 /// user-shell検査でshellへ送るscript。Stdin frame 1個ずつの中身で、
 /// 1 frameに2行を詰めた場合と、1行を2 frameへ分けた場合を含める。
-const USER_SHELL_SCRIPT: [&[u8]; 48] = [
+const USER_SHELL_SCRIPT: [&[u8]; 49] = [
     b"echo hello world\ncat HELLO.TXT\n",
     b"cat HELLO",
     b".TXT | wc\n",
@@ -2221,6 +2221,8 @@ const USER_SHELL_SCRIPT: [&[u8]; 48] = [
     // scriptが作ったfileはRTCの起点の分になる。
     b"ls -l HELLO.TXT out.txt DOCS/NOTE.TXT\n",
     b"wc < HELLO.TXT\n",
+    // file引数の合計は、fileごとの行数、単語数、byte数の和になる。
+    b"wc HELLO.TXT DOCS/NOTE.TXT\n",
     b"echo a b c | cat | wc\n",
     // shellを含めprocess tableの上限8個ちょうどを使う7段と、8段の拒否。
     b"echo a b c | cat | cat | cat | cat | cat | wc\n",
@@ -2338,6 +2340,9 @@ fn user_shell_expected_frames() -> Vec<Vec<u8>> {
         exit(),
         // wc < HELLO.TXT
         stdout(b"1 3 18\n"),
+        exit(),
+        // wc HELLO.TXT DOCS/NOTE.TXT
+        stdout(b"2 6 35\n"),
         exit(),
         // echo a b c | cat | wc
         exit(),
