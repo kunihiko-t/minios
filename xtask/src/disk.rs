@@ -706,27 +706,52 @@ pub fn fsck(image: &Path) -> Result<(), String> {
 }
 
 /// [`fsck`]と同じだが、`fsck.fat`を探さずに`program`を使う。
+///
+/// 終了codeが0でも、自動では直さない問題を報告していれば失敗にする
+/// （[`reports_uncorrected_problem`]）。
 pub fn fsck_with(program: &Path, image: &Path) -> Result<(), String> {
     let output = Command::new(program)
         .arg("-n")
         .arg(image)
         .output()
         .map_err(|error| format!("could not run {}: {error}", program.display()))?;
-    if output.status.success() {
-        return Ok(());
-    }
     let mut report = String::from_utf8_lossy(&output.stdout).into_owned();
     report.push_str(&String::from_utf8_lossy(&output.stderr));
+    if output.status.success() && !reports_uncorrected_problem(&report) {
+        return Ok(());
+    }
+    let verdict = match output.status.code() {
+        Some(0) => "reported problems it does not correct automatically".to_owned(),
+        Some(code) => format!("exited with status {code}"),
+        None => "exited with status unknown".to_owned(),
+    };
     Err(format!(
-        "{} -n {} exited with status {}:\n{}",
+        "{} -n {} {verdict}:\n{}",
         program.display(),
         image.display(),
-        output
-            .status
-            .code()
-            .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
         report.trim_end()
     ))
+}
+
+/// `fsck.fat`が自動では直さない問題を告げる行。
+///
+/// `-n`の`fsck.fat`は、自動で直す問題を見つけると、直さずに終えたことを
+/// 終了code 1で示す。ところが自動では直さない問題（LFNのchecksumの不一致、
+/// 列から外れたLFN record、壊れたentryの多いdirectory）は、報告の次の行で
+/// 直さないと告げるだけで、終了codeは0のままである。boot sectorとbackupの
+/// 食い違い（`Not automatically fixing this.`）は含めない。kernelはboot
+/// sectorを書かず、fuzzが変異させたBPBはほとんどbackupと食い違うためである。
+const UNCORRECTED_PROBLEMS: [&str; 3] = [
+    "  Not auto-correcting this.",
+    "  Not dropping it in auto-mode.",
+    "  Not dropping root directory.",
+];
+
+/// `fsck.fat`の報告が、自動では直さない問題を含むか。
+fn reports_uncorrected_problem(report: &str) -> bool {
+    report
+        .lines()
+        .any(|line| UNCORRECTED_PROBLEMS.contains(&line))
 }
 
 /// `files`を置いたimageのうち、0以外のbyteを含むsectorを`(LBA, 内容)`の
@@ -770,7 +795,7 @@ impl Drop for DiskImage {
 mod tests {
     use super::{
         FAT_COUNT, HELLO_TXT, LFN_TXT, NOTE_TXT, RESERVED_SECTORS, SECTOR, SliceReader,
-        fat_sectors, find_program, image_bytes,
+        fat_sectors, find_program, image_bytes, reports_uncorrected_problem,
     };
     use minios_kernel::storage::fat32::Fat32;
     use minios_kernel::storage::{SectorReader, SectorWriter};
@@ -932,6 +957,30 @@ mod tests {
         assert_eq!(fsinfo[488..496], [0xff; 8]);
         assert_eq!(fsinfo[508..], [0x00, 0x00, 0x55, 0xaa]);
         assert!(fsinfo[4..484].iter().all(|byte| *byte == 0));
+    }
+
+    // Catches fsck.fat's uncorrected reports passing as clean: with -n it
+    // exits 0 after a long-name checksum mismatch and only says that it does
+    // not correct it. A boot sector that differs from its backup stays
+    // accepted, because the fuzz's mutated BPBs nearly always differ.
+    #[test]
+    fn problems_fsck_does_not_correct_count_as_reported() {
+        let clean = "fsck.fat 4.2 (2021-01-31)\n\
+            Free cluster summary uninitialized (should be 68874)\n\
+            image: 4 files, 15/68876 clusters\n";
+        assert!(!reports_uncorrected_problem(clean));
+        let lfn = "fsck.fat 4.2 (2021-01-31)\n\
+            Checksum in long filename part wrong (02 vs. expected 57).\n  \
+            Not auto-correcting this.\n\
+            image: 1 files, 2/78736 clusters\n";
+        assert!(reports_uncorrected_problem(lfn));
+        let directory = "/DOCS\n  Has a large number of bad entries. (9/12)\n  \
+            Not dropping it in auto-mode.\n";
+        assert!(reports_uncorrected_problem(directory));
+        let backup = "There are differences between boot sector and its backup.\n\
+            This is mostly harmless. Differences: (offset:original/backup)\n  \
+            65:01/00\n  Not automatically fixing this.\n";
+        assert!(!reports_uncorrected_problem(backup));
     }
 
     // Catches the search skipping PATH order or missing the sbin fallback
