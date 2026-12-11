@@ -94,6 +94,17 @@
   BKLを取る場所と手放す場所は、[第24章](../guide/24-smp.md)と照合する。
   user shellの操作で起きる失敗は、`cargo xtask sh --smp 2`で同じcommandを手で繰り返して再現する。
 
+## networkの検査が失敗する
+
+- **症状**：`net-udp`か`net-sock`が、QEMUを起動する前に`could not start the host UDP echo on 127.0.0.1:7777 (bind)`で失敗する。または、`net-arp`、`net-ping`、`net-udp`が時間切れになるか、QEMUが起動直後に終了する。
+- **診断コマンド**：`lsof -nP -iUDP:7777`でportの使用者を調べる。時間切れなら`cargo xtask test net-arp`、`net-ping`、`net-udp`の順に実行し、どこから失敗するかを確かめる。
+- **考えられる原因**：hostの`127.0.0.1:7777`を別のprocessが使っている。中断したtestのprocessが残っている場合もある。
+  QEMUが`-netdev user`を受け付けずに終了する場合は、QEMUがuser network（libslirp）を含めずにbuildされている。
+  時間切れなら、virtio-net driver、PLICのsourceのenable、ARPとIPv4の組み立て、socketのsystem callのいずれかが退行している。
+- **修正方法**：portを使っているのが中断したtestの残りなら、そのprocessを止めてから再実行する。別のprogramが使っている場合は、そのprogramを終えてから再実行する。
+  QEMUが`-netdev user`を受け付けない場合は、user networkを含むQEMUを入れ直す。Ubuntuの`qemu-system-misc`とHomebrewの`qemu`は、user networkを含む。
+  `net-arp`から失敗するならdeviceの初期化と受信割り込みを、`net-ping`から失敗するならIPv4とICMPを、`net-udp`だけ失敗するならsocketのsystem callと`BlockedOnIo`からの起床を、[第25章](../guide/25-interrupts-and-network.md)と照合する。
+
 ## CIだけ失敗する
 
 - **症状**：ローカルの`cargo xtask check`は通るが、Ubuntu上のGitHub Actionsだけ失敗する。

@@ -457,6 +457,12 @@ pub enum QemuError {
         stage: &'static str,
         error: String,
     },
+    /// net-udpとnet-sockが使うhost側のUDP echoを立てられなかった。
+    UdpEcho {
+        address: String,
+        stage: &'static str,
+        error: String,
+    },
     TimedOut {
         command: String,
         deadline: Duration,
@@ -515,6 +521,15 @@ impl fmt::Display for QemuError {
             Self::Bundle { stage, error } => write!(
                 formatter,
                 "could not build the QEMU test bundle ({stage}):\n{}",
+                error.trim_end()
+            ),
+            Self::UdpEcho {
+                address,
+                stage,
+                error,
+            } => write!(
+                formatter,
+                "could not start the host UDP echo on {address} ({stage}):\n{}",
                 error.trim_end()
             ),
             Self::TimedOut {
@@ -4425,6 +4440,9 @@ fn qemu_command_with_net(kernel: &Path, harts: usize) -> (Command, String) {
     (command, command_line)
 }
 
+/// net-udp検査のguestがdatagramを送る`10.0.2.2:7777`に対応するhost側のaddress。
+const UDP_ECHO_ADDRESS: &str = "127.0.0.1:7777";
+
 /// net-udp検査で使うhost側UDP echo。`127.0.0.1:7777`へbindし、受け取った
 /// datagramを送信元へそのまま返す。QEMUのslirpはguest→`10.0.2.2`の
 /// datagramをhost loopback上のこのsocketへ届ける。`stop`でthreadを閉じて
@@ -4436,17 +4454,28 @@ struct UdpEcho {
 
 impl UdpEcho {
     fn start() -> Result<Self, QemuError> {
-        let socket =
-            std::net::UdpSocket::bind("127.0.0.1:7777").map_err(|error| QemuError::Bundle {
-                stage: "net-udp echo bind",
-                error: error.to_string(),
-            })?;
+        Self::start_at(UDP_ECHO_ADDRESS)
+    }
+
+    fn start_at(address: &str) -> Result<Self, QemuError> {
+        let echo_error = |stage, error: String| QemuError::UdpEcho {
+            address: address.to_owned(),
+            stage,
+            error,
+        };
+        let socket = std::net::UdpSocket::bind(address).map_err(|error| {
+            // portを使っているのが前回のtestの残りか別のprogramかは
+            // ここでは分からないため、解放を促すだけにする。
+            let hint = if error.kind() == io::ErrorKind::AddrInUse {
+                "\nanother process is already using this address; stop it and run the test again"
+            } else {
+                ""
+            };
+            echo_error("bind", format!("{error}{hint}"))
+        })?;
         socket
             .set_read_timeout(Some(Duration::from_millis(50)))
-            .map_err(|error| QemuError::Bundle {
-                stage: "net-udp echo timeout",
-                error: error.to_string(),
-            })?;
+            .map_err(|error| echo_error("read timeout", error.to_string()))?;
         let stop = Arc::new(AtomicBool::new(false));
         let running = Arc::clone(&stop);
         let handle = thread::spawn(move || {
@@ -5521,6 +5550,44 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "QEMU test timed out after 1.250 seconds:\ncommand: 'qemu-system-riscv64' '-kernel' 'kernel.elf'\npartial UART transcript"
+        );
+    }
+
+    #[test]
+    fn udp_echo_error_reports_the_address_stage_and_cause() {
+        let error = QemuError::UdpEcho {
+            address: UDP_ECHO_ADDRESS.to_owned(),
+            stage: "bind",
+            error: "Address already in use (os error 98)".to_owned(),
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "could not start the host UDP echo on 127.0.0.1:7777 (bind):\nAddress already in use (os error 98)"
+        );
+    }
+
+    #[test]
+    fn udp_echo_names_an_address_already_in_use() {
+        let holder = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind an ephemeral port");
+        let address = holder.local_addr().expect("local address").to_string();
+
+        let Err(QemuError::UdpEcho {
+            address: reported,
+            stage,
+            error,
+        }) = UdpEcho::start_at(&address)
+        else {
+            panic!("binding an address in use must fail with a UDP echo error");
+        };
+
+        assert_eq!(reported, address);
+        assert_eq!(stage, "bind");
+        assert!(
+            error.ends_with(
+                "\nanother process is already using this address; stop it and run the test again"
+            ),
+            "{error}"
         );
     }
 
