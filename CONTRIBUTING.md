@@ -39,6 +39,8 @@ FAT32 volumeは最小でも約32 MiBあるため、使っているsectorだけ�
 復元したvolumeへ、fileとdirectoryの作成、書き込み、rename、削除を順に流します。
 組み込みseedはQEMU検査が使うdisk imageで、corpusにはMBRのpartitionの中に作った、1 clusterが4 sectorのmkfs.fatのimageを置いています。
 書き込んだsectorはmemory上に残すため、小さな操作が大量のsectorを書く増幅は、allocation上限の超過としてfindingになります。
+操作列の後で、kernelが書いたsectorがmountしたboot sectorのBPBから求めた領域に収まるかも確かめます。
+書いてよいのはFSInfo（BPBが予約領域内を指し、元の中身がFSInfoか0だけのsector）、全面のFAT、data clusterだけで、それ以外への書き込みと、書いたFAT sectorの位置で面の中身が食い違う状態はpanicとしてfindingになります。
 同じseedは同じ入力列を生成します。
 panic、入力あたりtimeout（`--input-timeout`、既定5秒）、allocation上限（`--alloc-cap`、既定16 MiB）の超過だけをfindingとして報告し、parserが返す通常のerrorはfindingに含めません。
 

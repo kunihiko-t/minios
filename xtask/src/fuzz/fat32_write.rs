@@ -17,9 +17,18 @@
 //!
 //! 書き込んだsectorはmemory上のmapへすべて残す。小さな操作が大量のsectorを書く
 //! 増幅は、allocation上限（`--alloc-cap`）の超過としてfindingになる。
+//!
+//! 操作列の後で、kernelが書いたsectorが、mountしたboot sectorのBPBから求めた
+//! 領域に収まるかを確かめる。書いてよいのは、FSInfo（BPBが予約領域内を指し、
+//! 元の中身がFSInfoか0だけのsector）、全面のFAT、data clusterだけである。
+//! boot sector、backup boot sector、MBR、volumeの外、volume末尾のcluster一つに
+//! 満たない端数への書き込みは、panicとしてfindingになる。kernelが書いたFAT
+//! sectorの位置で面の中身が食い違う場合（一面だけへの書き込みや、一面の範囲を
+//! 越えたentryの書き込み）もfindingになる。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
+use std::ops::Range;
 
 use minios_kernel::storage::fat32::{Fat32, FatError};
 use minios_kernel::storage::{SectorReader, SectorWriter};
@@ -42,6 +51,10 @@ const PATCH_LEN: usize = 700;
 #[derive(Debug, Default)]
 pub(super) struct SparseVolume {
     sectors: BTreeMap<u32, [u8; SECTOR]>,
+    /// kernelが書いたsectorのLBA。
+    written: BTreeSet<u32>,
+    /// kernelが最後に読んだsectorのLBA。
+    last_read: Option<u32>,
 }
 
 impl SparseVolume {
@@ -55,7 +68,104 @@ impl SparseVolume {
                 .entry(lba)
                 .or_insert_with(|| sector.try_into().expect("512-byte sector"));
         }
-        Self { sectors }
+        Self {
+            sectors,
+            ..Self::default()
+        }
+    }
+
+    /// `lba`の今の中身。recordに無いsectorは0である。
+    fn sector(&self, lba: u32) -> [u8; SECTOR] {
+        self.sectors.get(&lba).copied().unwrap_or([0; SECTOR])
+    }
+}
+
+/// mountしたvolumeのうち、kernelが書いてよいsector。
+#[derive(Debug)]
+struct Layout {
+    /// BPBが予約領域内のsectorをFSInfoとして指し、その元の中身がFSInfoか
+    /// 0だけの未初期化sectorであれば、そのLBA。
+    fsinfo: Option<u64>,
+    /// 全面のFAT。
+    fat: Range<u64>,
+    /// FAT一面のsector数。
+    fat_sectors: u64,
+    /// data cluster。volumeの末尾にcluster一つに満たないsectorが余れば、
+    /// それは含まない。
+    data: Range<u64>,
+}
+
+impl Layout {
+    /// `volume`をmountし、kernelが読んだboot sectorのBPBから領域を求める。
+    /// mountが最後に読むsectorがboot sectorである（LBA 0がMBRなら、次に
+    /// partitionの先頭を読む）。mountできなければ`None`を返す。
+    ///
+    /// kernelの計算を借りず、BPBのfieldから直接求める。mountが受理したBPB
+    /// なので、値の範囲はkernelが検査済みである。
+    fn of_mount(volume: &mut SparseVolume) -> Option<Self> {
+        Fat32::mount(&mut *volume).ok()?;
+        let boot = volume.last_read?;
+        let bpb = volume.sector(boot);
+        let u16_at = |offset: usize| u64::from(u16::from_le_bytes([bpb[offset], bpb[offset + 1]]));
+        let u32_at = |offset: usize| {
+            u64::from(u32::from_le_bytes(
+                bpb[offset..offset + 4].try_into().expect("4 bytes"),
+            ))
+        };
+        let start = u64::from(boot);
+        let sectors_per_cluster = u64::from(bpb[13]);
+        let reserved = u16_at(14);
+        let volume_sectors = match u16_at(19) {
+            0 => u32_at(32),
+            sectors => sectors,
+        };
+        let fat_start = start + reserved;
+        let fat_sectors = u32_at(36);
+        let data_start = fat_start + u64::from(bpb[16]) * fat_sectors;
+        let clusters = (start + volume_sectors - data_start) / sectors_per_cluster;
+        let fsinfo = u16_at(48);
+        let fsinfo = (fsinfo != 0 && fsinfo < reserved)
+            .then_some(start + fsinfo)
+            .filter(|lba| {
+                u32::try_from(*lba).is_ok_and(|lba| {
+                    let sector = volume.sector(lba);
+                    sector[..4] == *b"RRaA" || sector.iter().all(|byte| *byte == 0)
+                })
+            });
+        Some(Self {
+            fsinfo,
+            fat: fat_start..data_start,
+            fat_sectors,
+            data: data_start..data_start + clusters * sectors_per_cluster,
+        })
+    }
+
+    /// kernelが書いたsectorのうち、書いてよい領域の外にある最初のLBA。
+    fn first_stray_write(&self, written: &BTreeSet<u32>) -> Option<u32> {
+        written.iter().copied().find(|lba| {
+            let lba = u64::from(*lba);
+            self.fsinfo != Some(lba) && !self.fat.contains(&lba) && !self.data.contains(&lba)
+        })
+    }
+
+    /// kernelが書いたFAT sectorのうち、同じ位置の中身が面によって違う最初の
+    /// LBA。kernelはFATの1 sectorを書き換えるたびに、全面の同じ位置へ同じ
+    /// 内容を書く。一面だけへの書き込みや、FAT一面の範囲を越えて隣の面へ
+    /// はみ出した書き込みは、ここで食い違う。
+    fn first_unmirrored_fat_write(&self, volume: &SparseVolume) -> Option<u32> {
+        let sector =
+            |lba: u64| volume.sector(u32::try_from(lba).expect("the FAT is inside the volume"));
+        volume.written.iter().copied().find(|lba| {
+            let lba = u64::from(*lba);
+            if !self.fat.contains(&lba) {
+                return false;
+            }
+            let first = self.fat.start + (lba - self.fat.start) % self.fat_sectors;
+            let content = sector(first);
+            (first..self.fat.end)
+                .step_by(self.fat_sectors as usize)
+                .any(|copy| sector(copy) != content)
+        })
     }
 }
 
@@ -65,10 +175,8 @@ impl SectorReader for &mut SparseVolume {
     type Error = Infallible;
 
     fn read_sector(&mut self, lba: u32, destination: &mut [u8; 512]) -> Result<(), Infallible> {
-        match self.sectors.get(&lba) {
-            Some(sector) => destination.copy_from_slice(sector),
-            None => destination.fill(0),
-        }
+        *destination = self.sector(lba);
+        self.last_read = Some(lba);
         Ok(())
     }
 }
@@ -76,6 +184,7 @@ impl SectorReader for &mut SparseVolume {
 impl SectorWriter for &mut SparseVolume {
     fn write_sector(&mut self, lba: u32, source: &[u8; 512]) -> Result<(), Infallible> {
         self.sectors.insert(lba, *source);
+        self.written.insert(lba);
         Ok(())
     }
 }
@@ -101,9 +210,22 @@ pub(super) fn builtin_seed() -> Vec<u8> {
 }
 
 /// fuzz入力から復元したvolumeへ操作列を流す。操作が返すerrorは無視する。
+/// kernelがFSInfo、FAT、data cluster以外のsectorを書くか、書いたFAT sectorの
+/// 位置で面の中身が食い違えばpanicする。
 pub(super) fn execute(bytes: &[u8]) {
     let mut volume = SparseVolume::from_records(bytes);
+    let Some(layout) = Layout::of_mount(&mut volume) else {
+        return;
+    };
     let _ = run_script(&mut volume);
+    if let Some(lba) = layout.first_stray_write(&volume.written) {
+        panic!(
+            "the kernel wrote sector {lba}, outside the FSInfo, FAT and data regions: {layout:?}"
+        );
+    }
+    if let Some(lba) = layout.first_unmirrored_fat_write(&volume) {
+        panic!("the kernel wrote FAT sector {lba}, but the FAT copies differ there: {layout:?}");
+    }
 }
 
 type Volume<'a> = Fat32<&'a mut SparseVolume>;
@@ -436,13 +558,125 @@ mod tests {
     fn every_scripted_step_succeeds_on_the_seeds() {
         for (seed, partition_start) in [(builtin_seed(), 0), (corpus_seed(), 2048)] {
             let mut volume = SparseVolume::from_records(&seed);
+            let layout = Layout::of_mount(&mut volume).expect("the seed mounts");
             let failed = run_script(&mut volume).expect("the seed mounts");
             assert!(failed.is_empty(), "failed steps: {failed:?}");
             assert_eq!(
                 fat_entries(&mut volume, partition_start, 0),
                 fat_entries(&mut volume, partition_start, 1)
             );
+            assert_eq!(layout.first_stray_write(&volume.written), None);
+            assert_eq!(layout.first_unmirrored_fat_write(&volume), None);
+            // FSInfoは最初のFAT更新でfreeとnextを「不明」へ揃える。
+            let fsinfo = volume.sector(layout.fsinfo.expect("the seed has FSInfo") as u32);
+            assert_eq!(&fsinfo[..4], b"RRaA");
+            assert_eq!(fsinfo[488..496], [0xff; 8]);
         }
+    }
+
+    /// 書き込み先の検査は、mountしたboot sectorのBPBから領域を求める。
+    /// partitionの無い組み込みseedはLBA 0、corpusのimageはLBA 2048のboot
+    /// sectorを使う。FSInfoは、組み込みseedでは0だけの未初期化sector、corpusの
+    /// imageではmkfs.fatが書いたFSInfoである。
+    #[test]
+    fn the_layout_comes_from_the_mounted_boot_sector() {
+        let layout = Layout::of_mount(&mut SparseVolume::from_records(&builtin_seed()))
+            .expect("the builtin seed mounts");
+        assert_eq!(layout.fsinfo, Some(1));
+        assert_eq!(layout.fat, 32..1110);
+        assert_eq!(layout.fat_sectors, 539);
+        assert_eq!(layout.data, 1110..70_000);
+
+        let layout = Layout::of_mount(&mut SparseVolume::from_records(&corpus_seed()))
+            .expect("the corpus image mounts");
+        assert_eq!(layout.fsinfo, Some(2049));
+        assert_eq!(layout.fat, 2080..3168);
+        assert_eq!(layout.fat_sectors, 544);
+        assert_eq!(layout.data, 3168..280_576);
+    }
+
+    /// FSInfoとして書いてよいのは、元の中身がFSInfoか0だけのsectorだけである。
+    #[test]
+    fn only_a_recognizable_or_blank_sector_counts_as_fsinfo() {
+        let fsinfo_with = |content: Option<[u8; SECTOR]>| {
+            let mut volume = SparseVolume::from_records(&builtin_seed());
+            if let Some(content) = content {
+                volume.sectors.insert(1, content);
+            }
+            Layout::of_mount(&mut volume)
+                .expect("the seed mounts")
+                .fsinfo
+        };
+        let mut recognizable = [0u8; SECTOR];
+        recognizable[..4].copy_from_slice(b"RRaA");
+        assert_eq!(fsinfo_with(None), Some(1));
+        assert_eq!(fsinfo_with(Some(recognizable)), Some(1));
+        assert_eq!(fsinfo_with(Some([0x20; SECTOR])), None);
+    }
+
+    #[test]
+    fn writes_outside_the_layout_are_stray() {
+        // 1 clusterが4 sectorで、volume（LBA 102まで）の末尾に2 sectorの端数が
+        // 余る形。
+        let layout = Layout {
+            fsinfo: Some(1),
+            fat: 32..40,
+            fat_sectors: 4,
+            data: 40..100,
+        };
+        let stray = |lbas: &[u32]| layout.first_stray_write(&lbas.iter().copied().collect());
+        assert_eq!(stray(&[1, 32, 39, 40, 99]), None);
+        for lba in [0, 2, 6, 31, 100, 101, 2048] {
+            assert_eq!(stray(&[32, lba]), Some(lba));
+        }
+        let without_fsinfo = Layout {
+            fsinfo: None,
+            ..layout
+        };
+        assert_eq!(
+            without_fsinfo.first_stray_write(&[1].into_iter().collect()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_fat_sector_written_to_one_copy_only_is_unmirrored() {
+        let mut volume = SparseVolume::default();
+        let layout = Layout {
+            fsinfo: None,
+            fat: 32..40,
+            fat_sectors: 4,
+            data: 40..100,
+        };
+        // 二面へ同じ内容を書いた位置は揃っている。
+        let mut disk = &mut volume;
+        disk.write_sector(33, &[1; SECTOR]).unwrap();
+        disk.write_sector(37, &[1; SECTOR]).unwrap();
+        assert_eq!(layout.first_unmirrored_fat_write(&volume), None);
+        // 二面目だけへ書いた位置は、一面目の同じ位置と食い違う。
+        let mut disk = &mut volume;
+        disk.write_sector(38, &[2; SECTOR]).unwrap();
+        assert_eq!(layout.first_unmirrored_fat_write(&volume), Some(38));
+    }
+
+    /// BPBのFSInfo欄がbackup boot sector（sector 6）を指すvolume。FSInfoでも
+    /// 0だけでもないsectorなので、kernelはそこへ触れずに書き込みを続ける。
+    #[test]
+    fn a_bpb_naming_the_backup_boot_sector_as_fsinfo_keeps_the_backup() {
+        let mut volume = SparseVolume::from_records(&builtin_seed());
+        let mut boot = volume.sector(0);
+        boot[48..50].copy_from_slice(&6u16.to_le_bytes());
+        volume.sectors.insert(0, boot);
+        let backup = volume.sector(6);
+        assert_eq!(backup[510..], [0x55, 0xaa]);
+
+        let layout = Layout::of_mount(&mut volume).expect("the volume mounts");
+        assert_eq!(layout.fsinfo, None);
+        let failed = run_script(&mut volume).expect("the volume mounts");
+        assert!(failed.is_empty(), "failed steps: {failed:?}");
+        assert_eq!(volume.sector(6), backup);
+        assert_eq!(layout.first_stray_write(&volume.written), None);
+        assert_eq!(layout.first_unmirrored_fat_write(&volume), None);
     }
 
     /// 組み込みseedでは元のfileとdirectoryも含めてすべて消え、rootは空になり、
