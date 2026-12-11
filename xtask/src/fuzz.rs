@@ -1,4 +1,5 @@
-//! FAT32・ELF・boot payload・FDTのparserとnetwork stackの決定性fuzz harness。
+//! FAT32・ELF・boot payload・FDTのparser、FAT32の書き込み経路、network stackの
+//! 決定性fuzz harness。
 //!
 //! 標準libraryのみで動作し、seedとcorpusが同じなら同じ入力列を生成する。
 //! 検出対象はpanic、hang、過大allocationの三つである。parserが返す通常の
@@ -27,6 +28,8 @@ use minios_kernel::net::virtio_net::{ETH_FRAME_MAX, NetError};
 use minios_kernel::storage::SectorReader;
 use minios_kernel::storage::fat32::Fat32;
 
+mod fat32_write;
+
 /// Fuzz対象のparser。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FuzzTarget {
@@ -40,16 +43,19 @@ pub enum FuzzTarget {
     Net,
     /// `MachineSpec::from_dtb`によるDTBの検証＋kernelが使う導出値の計算。
     Fdt,
+    /// `Fat32`のcreate・write・mkdir・rename・unlink・rmdirを順に流す。
+    Fat32Write,
 }
 
 impl FuzzTarget {
     /// CLIが受け付ける全対象。usageとerror messageの一覧はこの順に並ぶ。
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Fat32,
         Self::Elf,
         Self::BootPayload,
         Self::Net,
         Self::Fdt,
+        Self::Fat32Write,
     ];
 
     /// CLI名から対象を解決する。
@@ -70,6 +76,7 @@ impl FuzzTarget {
             Self::BootPayload => "boot-payload",
             Self::Net => "net",
             Self::Fdt => "fdt",
+            Self::Fat32Write => "fat32-write",
         }
     }
 }
@@ -374,6 +381,7 @@ pub fn run_input(
             FuzzTarget::BootPayload => execute_boot_payload(&owned),
             FuzzTarget::Net => execute_net(&owned),
             FuzzTarget::Fdt => execute_fdt(&owned),
+            FuzzTarget::Fat32Write => fat32_write::execute(&owned),
         },
         timeout,
     );
@@ -879,6 +887,7 @@ pub fn builtin_seeds(target: FuzzTarget) -> Vec<Vec<u8>> {
         ],
         FuzzTarget::Net => vec![net_seed()],
         FuzzTarget::Fdt => vec![fdt_seed()],
+        FuzzTarget::Fat32Write => vec![fat32_write::builtin_seed()],
     }
 }
 
@@ -1243,13 +1252,21 @@ mod tests {
         assert_eq!(FuzzTarget::Net.name(), "net");
         assert_eq!(FuzzTarget::parse("fdt"), Some(FuzzTarget::Fdt));
         assert_eq!(FuzzTarget::Fdt.name(), "fdt");
+        assert_eq!(
+            FuzzTarget::parse("fat32-write"),
+            Some(FuzzTarget::Fat32Write)
+        );
+        assert_eq!(FuzzTarget::Fat32Write.name(), "fat32-write");
         for target in FuzzTarget::ALL {
             assert_eq!(FuzzTarget::parse(target.name()), Some(target));
         }
-        assert_eq!(FuzzTarget::cli_names(), "fat32|elf|boot-payload|net|fdt");
+        assert_eq!(
+            FuzzTarget::cli_names(),
+            "fat32|elf|boot-payload|net|fdt|fat32-write"
+        );
         assert_eq!(
             FuzzError::UnknownTarget("qemu".to_owned()).to_string(),
-            "unknown fuzz target: qemu (expected fat32|elf|boot-payload|net|fdt)"
+            "unknown fuzz target: qemu (expected fat32|elf|boot-payload|net|fdt|fat32-write)"
         );
     }
 

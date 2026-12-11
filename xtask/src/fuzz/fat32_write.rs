@@ -1,0 +1,475 @@
+//! FAT32の書き込み経路のfuzz harness。
+//!
+//! `fat32` targetはmountと読み出しまでを試す。こちらは入力から復元したvolumeへ
+//! fileとdirectoryの作成、書き込み、rename、削除を順に流し、kernelがvolumeを
+//! 書き換える経路を検査する。
+//!
+//! 入力は「little-endianの4 byte LBAと512 byteのsector」の繰り返しで、recordに
+//! 無いsectorは0として読む。FAT32はdata cluster数が65,525以上でなければならず、
+//! 1 cluster 1 sectorでもvolumeは約32 MiBになる。使っているsectorだけを入力に
+//! 載せれば、既定の128 KiBの入力上限の中で、boot sector、FSInfo、2面のFAT、
+//! directory、file dataのどこへでも変異が届く。
+//!
+//! 同じLBAのrecordが複数あれば最初のものを使い、516 byteに満たない末尾の断片は
+//! 捨てる。挿入や削除の変異は、そこから後ろのrecordの境界をずらす。ずれたrecordは
+//! sectorの中身（多くは0）をLBAとして読む。後のrecordを優先すると、それがLBA 0の
+//! boot sectorを上書きし、ほとんどの入力がmountで止まってしまう。
+//!
+//! 書き込んだsectorはmemory上のmapへすべて残す。小さな操作が大量のsectorを書く
+//! 増幅は、allocation上限（`--alloc-cap`）の超過としてfindingになる。
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+
+use minios_kernel::storage::fat32::{Fat32, FatError};
+use minios_kernel::storage::{SectorReader, SectorWriter};
+
+/// sectorの大きさ。kernelのFAT32は512 byte sectorだけを扱う。
+const SECTOR: usize = 512;
+/// 入力1 recordの大きさ（LBAとsector）。
+const RECORD: usize = 4 + SECTOR;
+/// volumeに元からあるentryのうち、読み書きと削除を試す数の上限。
+const DISCOVER_MAX: usize = 16;
+/// harnessが`FUZZDIR`に作るfileの数。`.`と`..`を合わせると1 sectorの16 recordを
+/// 超え、directoryは次のsector（1 cluster 1 sectorのvolumeでは次のcluster）へ伸びる。
+const FUZZDIR_FILES: usize = 20;
+/// harnessが書くfileの中身の長さ。512 byte sectorを三つにまたがる。
+const PAYLOAD_LEN: usize = 1300;
+/// 既存のfileへ書く長さ。sectorの境界をまたぐ。
+const PATCH_LEN: usize = 700;
+
+/// 入力のrecord列から復元したvolume。
+#[derive(Debug, Default)]
+pub(super) struct SparseVolume {
+    sectors: BTreeMap<u32, [u8; SECTOR]>,
+}
+
+impl SparseVolume {
+    /// record列を読む。同じLBAは最初のrecordを使い、末尾の断片は捨てる。
+    pub(super) fn from_records(bytes: &[u8]) -> Self {
+        let mut sectors = BTreeMap::new();
+        for record in bytes.as_chunks::<RECORD>().0 {
+            let (lba, sector) = record.split_at(4);
+            let lba = u32::from_le_bytes(lba.try_into().expect("4-byte LBA"));
+            sectors
+                .entry(lba)
+                .or_insert_with(|| sector.try_into().expect("512-byte sector"));
+        }
+        Self { sectors }
+    }
+}
+
+/// `Fat32`はbackendを所有するため、可変参照へtraitを実装する。testは操作列の
+/// 後でvolumeの中身を直接読める。
+impl SectorReader for &mut SparseVolume {
+    type Error = Infallible;
+
+    fn read_sector(&mut self, lba: u32, destination: &mut [u8; 512]) -> Result<(), Infallible> {
+        match self.sectors.get(&lba) {
+            Some(sector) => destination.copy_from_slice(sector),
+            None => destination.fill(0),
+        }
+        Ok(())
+    }
+}
+
+impl SectorWriter for &mut SparseVolume {
+    fn write_sector(&mut self, lba: u32, source: &[u8; 512]) -> Result<(), Infallible> {
+        self.sectors.insert(lba, *source);
+        Ok(())
+    }
+}
+
+/// `(LBA, 内容)`の列を入力のrecord列へ直す。0だけのsectorは、載せなくても
+/// 同じ値に読めるため省く。
+fn encode_records<'a>(sectors: impl IntoIterator<Item = (u32, &'a [u8; SECTOR])>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (lba, sector) in sectors {
+        if sector.iter().any(|byte| *byte != 0) {
+            bytes.extend_from_slice(&lba.to_le_bytes());
+            bytes.extend_from_slice(sector);
+        }
+    }
+    bytes
+}
+
+/// 組み込みseed。QEMU検査がkernelへ渡すdisk imageで、partitionを持たず、
+/// 1 clusterが1 sectorである。`DOCS`のsubdirectory、LFN名のfile、2面のFATを持つ。
+pub(super) fn builtin_seed() -> Vec<u8> {
+    let sectors = crate::disk::used_sectors(&[]);
+    encode_records(sectors.iter().map(|(lba, sector)| (*lba, sector)))
+}
+
+/// fuzz入力から復元したvolumeへ操作列を流す。操作が返すerrorは無視する。
+pub(super) fn execute(bytes: &[u8]) {
+    let mut volume = SparseVolume::from_records(bytes);
+    let _ = run_script(&mut volume);
+}
+
+type Volume<'a> = Fat32<&'a mut SparseVolume>;
+
+/// 作成と更新の日時を書く経路も通すための固定の時計（2023-11-14T22:13:20Z）。
+fn fixed_clock() -> Option<u64> {
+    Some(1_700_000_000_000)
+}
+
+/// harness自身が作るentryへの操作のうち、失敗したものを記録する。
+#[derive(Debug, Default)]
+struct Steps(Vec<&'static str>);
+
+impl Steps {
+    fn expect(&mut self, step: &'static str, succeeded: bool) {
+        if !succeeded {
+            self.0.push(step);
+        }
+    }
+}
+
+/// mountしたvolumeへ一連の操作を流し、harness自身のentryへの操作のうち
+/// 失敗したものの名前を返す。mountできなければ`None`を返す。
+///
+/// volumeに元からあるentryへの操作（読み書き、renameして戻す、削除）は、壊れた
+/// volumeでは失敗するのが正しいため、結果を見ない。harnessが作るentryへの
+/// 操作は、正しいvolumeなら成功するはずである。testはseedでこの一覧が空に
+/// なることを確かめ、変異がその先の経路まで届く起点になっていることを保証する。
+fn run_script(volume: &mut SparseVolume) -> Option<Vec<&'static str>> {
+    let mut fs = Fat32::mount(volume).ok()?.with_clock(fixed_clock);
+    let payload: Vec<u8> = (0..PAYLOAD_LEN).map(|index| (index % 251) as u8).collect();
+    let mut steps = Steps::default();
+
+    let (files, dirs) = discover(&mut fs);
+    exercise_existing(&mut fs, &files, &dirs, &payload);
+    create_own_entries(&mut fs, &mut steps, &payload);
+    rename_own_entries(&mut fs, &mut steps);
+    rename_existing_and_back(&mut fs, &files, &dirs);
+    remove_all(&mut fs, &mut steps, &files, &dirs);
+    let _ = fs.for_each_entry("", |_| {});
+    Some(steps.0)
+}
+
+/// rootと、rootの直下のdirectoryにあるentryを最大`DISCOVER_MAX`個集め、fileと
+/// directoryのpathに分ける。directoryは親が子より先に並ぶ。
+fn discover(fs: &mut Volume<'_>) -> (Vec<String>, Vec<String>) {
+    let mut found: Vec<(String, bool)> = Vec::new();
+    let _ = fs.for_each_entry("", |entry| {
+        if found.len() < DISCOVER_MAX {
+            found.push((entry.name().to_owned(), entry.is_directory()));
+        }
+    });
+    let roots: Vec<String> = found
+        .iter()
+        .filter(|(_, directory)| *directory)
+        .map(|(path, _)| path.clone())
+        .collect();
+    for root in roots {
+        let _ = fs.for_each_entry(&root, |entry| {
+            if found.len() < DISCOVER_MAX {
+                found.push((format!("{root}/{}", entry.name()), entry.is_directory()));
+            }
+        });
+    }
+    let (dirs, files): (Vec<_>, Vec<_>) = found.into_iter().partition(|(_, directory)| *directory);
+    (
+        files.into_iter().map(|(path, _)| path).collect(),
+        dirs.into_iter().map(|(path, _)| path).collect(),
+    )
+}
+
+/// 既存のfileを読み、途中を上書きし、末尾へ追記する。directoryは属性とentryを
+/// 読み、最初のdirectoryには8.3名とLFN名のfileを作って消す。
+fn exercise_existing(fs: &mut Volume<'_>, files: &[String], dirs: &[String], payload: &[u8]) {
+    let mut buffer = [0u8; 1024];
+    for path in files {
+        let _ = fs.stat(path);
+        let _ = fs.read_file(path, |_| {});
+        let Ok(mut file) = fs.open_file(path) else {
+            continue;
+        };
+        let _ = fs.modified_of(&file);
+        let middle = u64::from(file.size() / 2);
+        let _ = fs.read_range(&file, middle, &mut buffer);
+        let _ = fs.write_range(&mut file, middle, &payload[..PATCH_LEN]);
+        let end = u64::from(file.size());
+        let _ = fs.write_range(&mut file, end, &payload[..PATCH_LEN]);
+    }
+    for path in dirs {
+        let _ = fs.stat(path);
+        let _ = fs.entry_at(path, 1);
+    }
+    if let Some(dir) = dirs.first() {
+        for name in ["IN.TXT", "Fuzz long name.txt"] {
+            let path = format!("{dir}/{name}");
+            if let Ok(mut file) = fs.create_file(&path) {
+                let _ = fs.write_range(&mut file, 0, &payload[..PATCH_LEN]);
+            }
+            let _ = fs.unlink_file(&path);
+        }
+    }
+}
+
+/// harness自身のfileとdirectoryを作って書く。
+fn create_own_entries(fs: &mut Volume<'_>, steps: &mut Steps, payload: &[u8]) {
+    let created = fs.create_file("NEW.TXT");
+    steps.expect("create NEW.TXT", created.is_ok());
+    if let Ok(mut file) = created {
+        steps.expect(
+            "write NEW.TXT",
+            fs.write_range(&mut file, 0, payload).is_ok(),
+        );
+        // sector全体を覆う上書きは、read-modify-writeを省く別の経路を通る。
+        steps.expect(
+            "overwrite a whole sector of NEW.TXT",
+            fs.write_range(&mut file, 512, &payload[..512]).is_ok(),
+        );
+    }
+    // 8.3名は大文字と小文字を区別しないため、既存のfileを開き直す。
+    steps.expect(
+        "reopen new.txt",
+        fs.create_file("new.txt")
+            .is_ok_and(|file| file.size() as usize == PAYLOAD_LEN),
+    );
+    let long = fs.create_file("A long file name.txt");
+    steps.expect("create a long name", long.is_ok());
+    if let Ok(mut file) = long {
+        steps.expect(
+            "write a long name",
+            fs.write_range(&mut file, 0, b"long").is_ok(),
+        );
+    }
+    steps.expect("create FUZZDIR", fs.create_dir("FUZZDIR").is_ok());
+    steps.expect(
+        "refuse FUZZDIR twice",
+        matches!(fs.create_dir("FUZZDIR"), Err(FatError::Exists)),
+    );
+    for index in 0..FUZZDIR_FILES {
+        let made = fs.create_file(&format!("FUZZDIR/F{index}.TXT"));
+        steps.expect("create a file in FUZZDIR", made.is_ok());
+        if let Ok(mut file) = made {
+            steps.expect(
+                "write a file in FUZZDIR",
+                fs.write_range(&mut file, 0, &[index as u8]).is_ok(),
+            );
+        }
+    }
+    steps.expect(
+        "create a long directory name",
+        fs.create_dir("FUZZDIR/Sub Dir").is_ok(),
+    );
+}
+
+/// harness自身のentryを、同じdirectory内と別directoryへrenameする。
+fn rename_own_entries(fs: &mut Volume<'_>, steps: &mut Steps) {
+    steps.expect(
+        "move NEW.TXT into FUZZDIR",
+        fs.rename("NEW.TXT", "FUZZDIR/MOVED.TXT").is_ok(),
+    );
+    steps.expect(
+        "rename a long name",
+        fs.rename("A long file name.txt", "Another long name.txt")
+            .is_ok(),
+    );
+    steps.expect(
+        "replace a file by rename",
+        fs.rename("FUZZDIR/F0.TXT", "FUZZDIR/F1.TXT")
+            .is_ok_and(|outcome| outcome.replaced.is_some()),
+    );
+    steps.expect("rename FUZZDIR", fs.rename("FUZZDIR", "RENAMED").is_ok());
+    // 別のdirectoryへ移したdirectoryは`..`を新しい親（rootなら0）へ書き換える。
+    steps.expect(
+        "move a directory to the root",
+        fs.rename("RENAMED/Sub Dir", "Moved Sub Dir").is_ok(),
+    );
+    steps.expect(
+        "refuse to move a directory into itself",
+        matches!(
+            fs.rename("RENAMED", "RENAMED/INNER"),
+            Err(FatError::MoveIntoItself)
+        ),
+    );
+}
+
+/// 既存の最初のfileとdirectoryをrenameし、元の名前へ戻す。directoryは
+/// harnessのdirectoryの中へ移すため、`..`の検証と書き換えを通る。
+fn rename_existing_and_back(fs: &mut Volume<'_>, files: &[String], dirs: &[String]) {
+    if let Some(file) = files.first() {
+        let _ = fs.rename(file, "FIRST.BAK");
+        let _ = fs.rename("FIRST.BAK", file);
+    }
+    if let Some(dir) = dirs.first() {
+        let _ = fs.rename(dir, "RENAMED/DIR.BAK");
+        let _ = fs.rename("RENAMED/DIR.BAK", dir);
+    }
+}
+
+/// 既存のfileとdirectory（子から先に）、harness自身のentryを消す。
+fn remove_all(fs: &mut Volume<'_>, steps: &mut Steps, files: &[String], dirs: &[String]) {
+    steps.expect(
+        "refuse to unlink a directory",
+        matches!(fs.unlink_file("RENAMED"), Err(FatError::IsDirectory)),
+    );
+    steps.expect(
+        "refuse to remove a file as a directory",
+        matches!(
+            fs.remove_dir("Another long name.txt"),
+            Err(FatError::NotDirectory)
+        ),
+    );
+    steps.expect(
+        "refuse to remove a non-empty directory",
+        matches!(fs.remove_dir("RENAMED"), Err(FatError::NotEmpty)),
+    );
+    for path in files {
+        let _ = fs.unlink_file(path);
+    }
+    for path in dirs.iter().rev() {
+        let _ = fs.remove_dir(path);
+    }
+    // `F0.TXT`はrenameで`F1.TXT`を置き換えたため、残りは`F1`からである。
+    for index in 1..FUZZDIR_FILES {
+        steps.expect(
+            "unlink a file in RENAMED",
+            fs.unlink_file(&format!("RENAMED/F{index}.TXT")).is_ok(),
+        );
+    }
+    steps.expect(
+        "unlink the moved file",
+        fs.unlink_file("RENAMED/MOVED.TXT").is_ok(),
+    );
+    steps.expect("remove RENAMED", fs.remove_dir("RENAMED").is_ok());
+    steps.expect(
+        "remove the moved directory",
+        fs.remove_dir("Moved Sub Dir").is_ok(),
+    );
+    steps.expect(
+        "unlink the renamed long name",
+        fs.unlink_file("Another long name.txt").is_ok(),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// corpusにあるmkfs.fatのimage。MBRのpartition（LBA 2048から）の中にあり、
+    /// 1 clusterが4 sectorである。組み込みseedと違うmountの経路とcluster内の
+    /// sector送りを通す。
+    fn corpus_seed() -> Vec<u8> {
+        let path = crate::workspace_root().join("xtask/corpus/fat32-write/mbr-partition-spc4.bin");
+        std::fs::read(&path).expect("the corpus holds the partitioned volume")
+    }
+
+    /// volumeのFATを一面分、上位4 bitを除いたentryの列として読む。
+    fn fat_entries(volume: &mut SparseVolume, partition_start: u32, copy: u32) -> Vec<u32> {
+        let mut sector = [0u8; SECTOR];
+        let mut disk = &mut *volume;
+        disk.read_sector(partition_start, &mut sector).unwrap();
+        let reserved = u32::from(u16::from_le_bytes([sector[14], sector[15]]));
+        let fat_sectors = u32::from_le_bytes(sector[36..40].try_into().unwrap());
+        let start = partition_start + reserved + copy * fat_sectors;
+        let mut entries = Vec::new();
+        for lba in start..start + fat_sectors {
+            disk.read_sector(lba, &mut sector).unwrap();
+            entries.extend(
+                sector
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|entry| u32::from_le_bytes(*entry) & 0x0fff_ffff),
+            );
+        }
+        entries
+    }
+
+    #[test]
+    fn records_keep_the_first_sector_for_each_lba_and_drop_a_partial_tail() {
+        let mut bytes = encode_records([(7, &[1u8; SECTOR]), (9, &[0u8; SECTOR])]);
+        // 0だけのsectorは載らない。
+        assert_eq!(bytes.len(), RECORD);
+        bytes.extend_from_slice(&encode_records([(7, &[2u8; SECTOR])]));
+        bytes.extend_from_slice(&[0xff; RECORD - 1]);
+        let mut volume = SparseVolume::from_records(&bytes);
+        assert_eq!(volume.sectors.len(), 1);
+        let mut disk = &mut volume;
+        let mut sector = [0xaa; SECTOR];
+        disk.read_sector(7, &mut sector).unwrap();
+        assert_eq!(sector, [1; SECTOR]);
+        disk.read_sector(9, &mut sector).unwrap();
+        assert_eq!(sector, [0; SECTOR]);
+    }
+
+    #[test]
+    fn the_partitioned_volume_in_the_corpus_mounts_with_its_tree() {
+        let mut volume = SparseVolume::from_records(&corpus_seed());
+        let mut fs = Fat32::mount(&mut volume).expect("mkfs.fat's volume mounts");
+        let mut root = Vec::new();
+        fs.for_each_entry("", |entry| root.push(entry.name().to_owned()))
+            .unwrap();
+        // volume labelと削除跡（mtoolsで消した`DELETED.TXT`）は並ばない。
+        assert_eq!(
+            root,
+            [
+                "DIR1",
+                "Long name with spaces.txt",
+                "BIG.BIN",
+                "EMPTY.TXT",
+                "Readme.txt",
+                "日本語.txt"
+            ]
+        );
+        let mut children = 0;
+        fs.for_each_entry("DIR1", |_| children += 1).unwrap();
+        assert_eq!(children, 21);
+        let mut deep = Vec::new();
+        fs.read_file("DIR1/Nested Dir/deep.txt", |bytes| {
+            deep.extend_from_slice(bytes)
+        })
+        .unwrap();
+        assert_eq!(deep, b"deep inside\n");
+        let big = fs.stat("BIG.BIN").unwrap();
+        assert_eq!(big.size, 5000);
+    }
+
+    /// seed（組み込みとcorpus）では、harness自身のentryへの操作がすべて成功し、
+    /// 2面のFATは同じ内容のまま残る。失敗する操作があれば、変異はその先の経路へ
+    /// 届かない。
+    #[test]
+    fn every_scripted_step_succeeds_on_the_seeds() {
+        for (seed, partition_start) in [(builtin_seed(), 0), (corpus_seed(), 2048)] {
+            let mut volume = SparseVolume::from_records(&seed);
+            let failed = run_script(&mut volume).expect("the seed mounts");
+            assert!(failed.is_empty(), "failed steps: {failed:?}");
+            assert_eq!(
+                fat_entries(&mut volume, partition_start, 0),
+                fat_entries(&mut volume, partition_start, 1)
+            );
+        }
+    }
+
+    /// 組み込みseedでは元のfileとdirectoryも含めてすべて消え、rootは空になり、
+    /// FATにはroot directoryのchainだけが残る。どこかの操作がclusterを解放し
+    /// 忘れると、ここで食い違う。
+    #[test]
+    fn the_script_releases_every_cluster_on_the_builtin_seed() {
+        let mut volume = SparseVolume::from_records(&builtin_seed());
+        run_script(&mut volume).expect("the seed mounts");
+
+        let mut root = Vec::new();
+        Fat32::mount(&mut volume)
+            .unwrap()
+            .for_each_entry("", |entry| root.push(entry.name().to_owned()))
+            .unwrap();
+        assert!(root.is_empty(), "{root:?}");
+
+        let fat = fat_entries(&mut volume, 0, 0);
+        let mut chain = vec![2usize];
+        while fat[*chain.last().unwrap()] < 0x0fff_fff8 {
+            chain.push(fat[*chain.last().unwrap()] as usize);
+            assert!(chain.len() <= 4, "the root chain does not end: {chain:?}");
+        }
+        chain.sort_unstable();
+        let allocated: Vec<usize> = (2..fat.len())
+            .filter(|cluster| fat[*cluster] != 0)
+            .collect();
+        assert_eq!(allocated, chain);
+    }
+}

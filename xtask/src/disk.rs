@@ -622,22 +622,30 @@ impl DiskImage {
     }
 }
 
+/// `files`を置いたimageのうち、0以外のbyteを含むsectorを`(LBA, 内容)`の
+/// LBA順で返す。ここに無いsectorはすべて0である。sparse fileの書き出しと、
+/// `cargo xtask fuzz --target fat32-write`の組み込みseedが使う。
+pub(crate) fn used_sectors(files: &[(&str, &[u8])]) -> Vec<(u32, [u8; SECTOR])> {
+    let image = image_bytes(files);
+    let (sectors, rest) = image.as_chunks::<SECTOR>();
+    debug_assert!(rest.is_empty(), "the image is a whole number of sectors");
+    sectors
+        .iter()
+        .zip(0u32..)
+        .filter(|(sector, _)| sector.iter().any(|byte| *byte != 0))
+        .map(|(sector, lba)| (lba, *sector))
+        .collect()
+}
+
 /// `files`を置いたFAT32 imageを、使用sectorだけを書いたsparse fileとして
 /// `path`へ書く。
 fn write_image(path: &Path, files: &[(&str, &[u8])]) -> Result<(), String> {
-    let image = image_bytes(files);
     let mut file = std::fs::File::create(path)
         .map_err(|error| format!("could not create {}: {error}", path.display()))?;
     // 非0 byteを含む領域だけをseek+writeし、残りはholeのままにする。
-    let mut lba = 0u32;
-    while (lba as usize) < VOLUME_SECTORS as usize {
-        let start = lba as usize * SECTOR;
-        let sector = &image[start..start + SECTOR];
-        if sector.iter().any(|byte| *byte != 0) {
-            write_sector(&mut file, lba, sector)
-                .map_err(|error| format!("could not write sector {lba}: {error}"))?;
-        }
-        lba += 1;
+    for (lba, sector) in used_sectors(files) {
+        write_sector(&mut file, lba, &sector)
+            .map_err(|error| format!("could not write sector {lba}: {error}"))?;
     }
     // 末尾を宣言して読み出し側がshort readしないようにする。
     file.set_len(u64::from(VOLUME_SECTORS) * SECTOR as u64)
