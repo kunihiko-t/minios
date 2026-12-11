@@ -30,6 +30,9 @@ cargo xtask fuzz --target fat32-write --iters 20000
 ```
 
 対象は`fat32`、`elf`、`boot-payload`、`net`、`fdt`、`fat32-write`の六つで、入力は`xtask/corpus/<target>/`のseedを乱数seedで変異させて作ります。
+`fat32`の入力はvolume imageそのもので、mountできたvolumeはrootのfileを読んだ後、directoryを4段までたどって照合します。
+一覧に出た名前はpathとして`stat`で引けること、`entry_at`が同じ位置で同じentryを返すこと、fileは`read_file`と、`open_file`の後の`read_range`が同じ中身を返し、その長さがentryのsizeと等しいことを求め、違えばpanicとしてfindingにします。
+組み込みseedは空のvolumeと、LFN、小文字の印を持つ8.3名、入れ子のdirectory、2 clusterにまたがるfileを置いた小さな木のvolumeです。
 `net`の入力は「little-endianの2 byte長とethernet frame」の繰り返しで、UDP socketを二つ開いたstackへ順に受信させ、積まれたdatagramを取り出すまでを一連で試します。
 `fdt`の入力はDTBそのもので、corpusにはQEMU `virt`（`-smp 2 -m 128M`）が渡すDTBを置いています。
 `MachineSpec::from_dtb`が受理した記述からは、kernelが使う値をすべて計算します。
