@@ -2124,9 +2124,31 @@ const SPAWN_ARGS_EXPECTED_FRAMES: [&[u8]; 11] = [
     PAYLOAD_DIAGNOSTIC_FRAME,
 ];
 
+/// user shellが受け付ける1行の上限（`guest/src/bin/sh.rs`の`LINE_MAX`）。
+const USER_SHELL_LINE_MAX: usize = 256;
+
+/// 改行を除いて上限ちょうどの行。built-inの`cd /`の後を空白で埋めており、
+/// shellは何もframeを出さずに実行する。
+const USER_SHELL_LINE_AT_LIMIT: [u8; USER_SHELL_LINE_MAX + 1] = {
+    let mut line = [b' '; USER_SHELL_LINE_MAX + 1];
+    line[0] = b'c';
+    line[1] = b'd';
+    line[3] = b'/';
+    line[USER_SHELL_LINE_MAX] = b'\n';
+    line
+};
+
+/// 改行を除いて上限を1 byte超える行。shellは改行まで読み捨て、実行せずに
+/// stderrへ1行出す。
+const USER_SHELL_LINE_OVER_LIMIT: [u8; USER_SHELL_LINE_MAX + 2] = {
+    let mut line = [b'x'; USER_SHELL_LINE_MAX + 2];
+    line[USER_SHELL_LINE_MAX + 1] = b'\n';
+    line
+};
+
 /// user-shell検査でshellへ送るscript。Stdin frame 1個ずつの中身で、
 /// 1 frameに2行を詰めた場合と、1行を2 frameへ分けた場合を含める。
-const USER_SHELL_SCRIPT: [&[u8]; 45] = [
+const USER_SHELL_SCRIPT: [&[u8]; 47] = [
     b"echo hello world\ncat HELLO.TXT\n",
     b"cat HELLO",
     b".TXT | wc\n",
@@ -2150,6 +2172,9 @@ const USER_SHELL_SCRIPT: [&[u8]; 45] = [
     b"rm \"my notes.txt\"\n",
     b"echo \"a | b\"\n",
     b"echo \"oops\n",
+    // 1行は256 byteまで。上限ちょうどの行は実行され、1 byte超える行は拒否される。
+    &USER_SHELL_LINE_AT_LIMIT,
+    &USER_SHELL_LINE_OVER_LIMIT,
     // 日本語の名前はLFNのUCS-2で作られ、UTF-8のまま一覧と読み戻しができる。
     "echo こんにちは > メモ.txt\n".as_bytes(),
     b"ls\n",
@@ -2286,6 +2311,9 @@ fn user_shell_expected_frames() -> Vec<Vec<u8>> {
         exit(),
         // echo "oops：閉じていない引用符は何も起動しない。
         control_frame(FrameKind::Stderr, b"sh: unterminated quote\n"),
+        // 上限ちょうどの`cd /`はbuilt-inなのでframeを出さない。
+        // 上限を1 byte超える行は実行されない。
+        control_frame(FrameKind::Stderr, b"sh: line too long (max 256 bytes)\n"),
         // echo こんにちは > メモ.txt
         exit(),
         // ls：rootの一覧の末尾に日本語の名前が出る。

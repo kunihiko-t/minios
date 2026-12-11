@@ -173,6 +173,7 @@ shellは退避したconsole、pipeの両端、redirect先のfdへclose-on-exec�
 全員を起動してから、shellは起動順にpidを`waitpid`し、最後のcommandの終了codeを覚えます。
 前段が後段より先に終わるとは限りませんが、終了したprocessの記録は台帳に残るため、順に待てば全員を回収できます。
 pipelineの段数はshellを含めて`MAX_PROCS`（8）に収まる7個までで、8個以上の行は何も起動せずに構文errorとして拒否します。
+1行は改行を除いて`LINE_MAX`の256 byteまでです。超えた行は改行まで読み捨て、何も起動せずに標準エラーへ1行出します。
 `spawn`の失敗は、不在pathの`ENOENT`を`not found`、table満杯やframe不足の`ENOMEM`をprocess枠かmemoryの不足として標準エラーへ1行出し、次の行へ進みます。
 2段目以降で失敗した場合、前段のpipeのread端を持つのはshellだけなので、shellはそのfdを閉じてから待ちます。
 前段の書き手はbufferが満杯になっても止まらず、次の`write`で`EPIPE`を受け取ります。
@@ -285,6 +286,8 @@ cat 'my notes.txt'
 rm "my notes.txt"
 echo "a | b"
 echo "oops
+cd /（後ろを空白で埋めて256 byteにした行）
+x…x（xを257個並べた行）
 echo こんにちは > メモ.txt
 ls
 cat メモ.txt
@@ -316,7 +319,7 @@ nosuch
 ```
 
 標準出力には`hello world`、`hello from virtio`、`1 3 18`、`redirected`、`ls -l`の3行、`1 3 18`、`1 3 6`、`1 3 6`、`saved`、`quoted words`、`a | b`が順に届き、日本語の名前で作った`メモ.txt`を含むrootの一覧と`こんにちは`、続いて`pwd`の`/work`、作業directoryを一覧する`ls`の`saved.notes`、`saved`、`cd ..`の後の`pwd`の`/`、片付け後の`ls`が出すrootの一覧、`rm`の終了statusを出す`echo $?`の`1`、`yes`、`a`、`b`、`a;b && c $?`、backgroundの`sleep`より先に終わる`now`、killした`sleep`の終了code`75`が届きます。
-標準エラーには、8段のpipelineへの`sh: too many commands in a pipeline (max 7)`、閉じていない引用符への`sh: unterminated quote`、存在しないdirectoryへの`sh: cd: nosuchdir: cannot change directory (errno -2)`、`rm nosuch.txt`の`rm: nosuch.txt: cannot remove (errno -2)`（終了code 1）、`cd / &`への`sh: cd: built-in commands cannot run in the background`、`sh: nosuch: not found (errno -2)`が届きます。
+標準エラーには、8段のpipelineへの`sh: too many commands in a pipeline (max 7)`、閉じていない引用符への`sh: unterminated quote`、257 byteの行への`sh: line too long (max 256 bytes)`、存在しないdirectoryへの`sh: cd: nosuchdir: cannot change directory (errno -2)`、`rm nosuch.txt`の`rm: nosuch.txt: cannot remove (errno -2)`（終了code 1）、`cd / &`への`sh: cd: built-in commands cannot run in the background`、`sh: nosuch: not found (errno -2)`が届きます。
 pipelineでconsoleへ書くのは最後のcommandだけで、そのcommandは前段が全員終了してwrite端が消えた後にEOFを読んでから出力します。
 このため前段のExit frameは必ず最後のcommandの出力より前に並び、harnessはframe列を完全一致で照合できます。
 EOFを読んだshellは0で終了します。
