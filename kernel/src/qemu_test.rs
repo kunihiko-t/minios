@@ -197,9 +197,10 @@ pub(crate) fn run_net_arp_test(
     frames: &mut dyn FrameSource,
 ) {
     use minios_kernel::net::arp;
+    use minios_kernel::net::ipv4::Ipv4Config;
 
-    const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
-    const GUEST_IP: [u8; 4] = [10, 0, 2, 15];
+    const GATEWAY_IP: [u8; 4] = Ipv4Config::QEMU_USER_NET.gateway;
+    const GUEST_IP: [u8; 4] = Ipv4Config::QEMU_USER_NET.address;
 
     let (mut net, net_irq) = probe_net_device(spec, frames);
 
@@ -259,13 +260,13 @@ pub(crate) fn run_net_ping_test(
     spec: &minios_kernel::fdt::MachineSpec,
     frames: &mut dyn FrameSource,
 ) {
+    use minios_kernel::net::ipv4::Ipv4Config;
     use minios_kernel::net::stack::Stack;
 
-    const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
-    const GUEST_IP: [u8; 4] = [10, 0, 2, 15];
+    const GATEWAY_IP: [u8; 4] = Ipv4Config::QEMU_USER_NET.gateway;
 
     let (net, net_irq) = probe_net_device(spec, frames);
-    let mut stack = Stack::new(net, GUEST_IP);
+    let mut stack = Stack::new(net, Ipv4Config::QEMU_USER_NET);
     if let Err(error) = stack.ping(GATEWAY_IP, 0x4d53, 1, b"minios-ping") {
         fatal_qemu_test(format_args!("net-ping: ping failed: {error:?}"));
     }

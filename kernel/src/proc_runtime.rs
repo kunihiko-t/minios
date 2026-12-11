@@ -49,16 +49,12 @@ type RuntimeNetDevice = minios_kernel::net::virtio_net::VirtioNet<
 #[cfg(target_arch = "riscv64")]
 static mut NET_STACK: Option<minios_kernel::net::stack::Stack<RuntimeNetDevice>> = None;
 
-/// QEMU user-netがguestへ割り当てる既定address。slirp環境では常に
-/// `10.0.2.15`である。
-#[cfg(target_arch = "riscv64")]
-const GUEST_IP: [u8; 4] = [10, 0, 2, 15];
-
 /// FDTが報告するvirtio-mmio slotからnet deviceをprobeする。見つかった
 /// deviceのPLIC sourceをenableしてstackを返し、net以外のslotやframe
 /// 不足のslotは読み飛ばす。`Err(ENODEV)`はnet device無し。
 #[cfg(target_arch = "riscv64")]
 fn probe_net_stack() -> Result<minios_kernel::net::stack::Stack<RuntimeNetDevice>, isize> {
+    use minios_kernel::net::ipv4::Ipv4Config;
     use minios_kernel::net::stack::Stack;
     use minios_kernel::net::virtio_net::{NetQueueRegion, NetRxBufPage, VirtioNet};
 
@@ -96,7 +92,8 @@ fn probe_net_stack() -> Result<minios_kernel::net::stack::Stack<RuntimeNetDevice
             if irq != 0 {
                 drivers::plic::enable(irq);
             }
-            return Ok(Stack::new(device, GUEST_IP));
+            // slirp環境のguestは常に`10.0.2.15/24`で、gatewayは`10.0.2.2`である。
+            return Ok(Stack::new(device, Ipv4Config::QEMU_USER_NET));
         }
     }
     Err(minios_abi::syscall::ENODEV)

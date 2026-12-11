@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use minios_kernel::boot_payload::BootPayload;
 use minios_kernel::elf::{ElfImage, LoadPlan};
 use minios_kernel::net::arp::{ETH_TYPE_ARP, ETH_TYPE_IPV4};
-use minios_kernel::net::ipv4::{PROTO_ICMP, PROTO_UDP, checksum};
+use minios_kernel::net::ipv4::{Ipv4Config, PROTO_ICMP, PROTO_UDP, checksum};
 use minios_kernel::net::stack::{Link, MAX_DATAGRAM_LEN, Stack};
 use minios_kernel::net::udp::encode_datagram;
 use minios_kernel::net::virtio_net::{ETH_FRAME_MAX, NetError};
@@ -422,13 +422,14 @@ fn execute_boot_payload(bytes: &[u8]) {
     }
 }
 
-/// net harnessのstackが名乗るMACとIPv4 address。QEMU `virt`の
+/// net harnessのstackが名乗るMACとIPv4の設定。QEMU `virt`の
 /// `-netdev user`でguestが受け取る既定値と同じにする。
 const NET_OUR_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
-const NET_OUR_IP: [u8; 4] = [10, 0, 2, 15];
+const NET_CONFIG: Ipv4Config = Ipv4Config::QEMU_USER_NET;
+const NET_OUR_IP: [u8; 4] = NET_CONFIG.address;
 /// seed frameの送信元。slirpのgatewayに当たる。
 const NET_PEER_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
-const NET_PEER_IP: [u8; 4] = [10, 0, 2, 2];
+const NET_PEER_IP: [u8; 4] = NET_CONFIG.gateway;
 /// harnessが開く二つのsocketのlocal port。stackはephemeral範囲の先頭から
 /// socket indexの順に割り当てる。
 const NET_SOCKET_PORTS: [u16; 2] = [49152, 49153];
@@ -505,7 +506,7 @@ fn feed_net<'a>(
             rest: bytes,
             transmitted,
         },
-        NET_OUR_IP,
+        NET_CONFIG,
     );
     // UDPのdemuxが宛先portを照合する経路を踏むよう、socketを開いておく。
     let sockets = [stack.socket_open(1), stack.socket_open(2)];

@@ -19,6 +19,55 @@ pub struct Ipv4Packet<'a> {
     pub payload: &'a [u8],
 }
 
+/// IPv4 interfaceの設定。`address`と`netmask`が自分のsubnetを決め、
+/// subnetの外への送信は`gateway`へ任せる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv4Config {
+    /// 自分のIPv4 address。
+    pub address: [u8; 4],
+    /// subnet mask。1のbitが`address`と一致する宛先を同じlink上とみなす。
+    pub netmask: [u8; 4],
+    /// default gateway。subnetの外の宛先へのframeはこのhostのMACへ送る。
+    pub gateway: [u8; 4],
+}
+
+impl Ipv4Config {
+    /// QEMU user-net（slirp）の既定のnetwork。guestは`10.0.2.15`で、
+    /// subnetは`10.0.2.0/24`、gatewayの`10.0.2.2`はslirp自身である。
+    pub const QEMU_USER_NET: Self = Self {
+        address: [10, 0, 2, 15],
+        netmask: [255, 255, 255, 0],
+        gateway: [10, 0, 2, 2],
+    };
+
+    /// `dst`宛のpacketを載せたframeを最初に受け取るhost（next hop）を返す。
+    /// 同じsubnetの宛先なら`dst`自身、subnetの外なら`gateway`である。
+    /// IP headerの宛先は`dst`のままで、ethernetの宛先だけがnext hopになる。
+    ///
+    /// wireへ出せるunicastの宛先でなければ`None`を返す。
+    /// - `0.0.0.0/8`（このnetwork）、`127.0.0.0/8`（loopback）、
+    ///   `224.0.0.0/4`（multicast）、`240.0.0.0/4`（予約。limited broadcastの
+    ///   `255.255.255.255`を含む）
+    /// - 自分のsubnetのnetwork address（host部が全て0）とbroadcast
+    ///   （host部が全て1）。host部が1 bit以下の`/31`と`/32`には無い
+    /// - 自分自身。loopbackを持たないため、自分宛ては送れない
+    pub fn next_hop(&self, dst: [u8; 4]) -> Option<[u8; 4]> {
+        if matches!(dst[0], 0 | 127 | 224..) || dst == self.address {
+            return None;
+        }
+        let mask = u32::from_be_bytes(self.netmask);
+        let target = u32::from_be_bytes(dst);
+        if target & mask != u32::from_be_bytes(self.address) & mask {
+            return Some(self.gateway);
+        }
+        let host = target & !mask;
+        if (!mask).count_ones() >= 2 && (host == 0 || host == !mask) {
+            return None;
+        }
+        Some(dst)
+    }
+}
+
 /// 16 bitずつのone's complement checksum。IPv4 headerとICMP messageの
 /// 両方で使う。`data`のlenは偶数でなくてよい（末尾は0 pad扱い）。
 pub fn checksum(data: &[u8]) -> u16 {
@@ -140,6 +189,62 @@ mod tests {
         assert_eq!(packet.dst, DST);
         assert_eq!(packet.protocol, PROTO_UDP);
         assert_eq!(packet.payload, &payload);
+    }
+
+    #[test]
+    fn next_hop_is_the_destination_inside_the_subnet_and_the_gateway_outside() {
+        let config = Ipv4Config::QEMU_USER_NET;
+        // 10.0.2.0/24の中はARPで宛先自身のMACを問う。
+        assert_eq!(config.next_hop([10, 0, 2, 2]), Some([10, 0, 2, 2]));
+        assert_eq!(config.next_hop([10, 0, 2, 3]), Some([10, 0, 2, 3]));
+        assert_eq!(config.next_hop([10, 0, 2, 254]), Some([10, 0, 2, 254]));
+        // subnetの外はgatewayへ渡す。
+        assert_eq!(config.next_hop([10, 0, 3, 2]), Some([10, 0, 2, 2]));
+        assert_eq!(config.next_hop([192, 0, 2, 1]), Some([10, 0, 2, 2]));
+        assert_eq!(config.next_hop([8, 8, 8, 8]), Some([10, 0, 2, 2]));
+    }
+
+    #[test]
+    fn next_hop_rejects_destinations_that_are_not_unicast_on_the_wire() {
+        let config = Ipv4Config::QEMU_USER_NET;
+        for dst in [
+            [0, 0, 0, 0],
+            [0, 1, 2, 3],
+            [127, 0, 0, 1],
+            [224, 0, 0, 1],
+            [239, 255, 255, 250],
+            [240, 0, 0, 1],
+            [255, 255, 255, 255],
+            // subnetのnetwork addressとbroadcast。
+            [10, 0, 2, 0],
+            [10, 0, 2, 255],
+            // 自分自身。
+            [10, 0, 2, 15],
+        ] {
+            assert_eq!(config.next_hop(dst), None, "{dst:?}");
+        }
+        // 外のsubnetのbroadcastは、自分からは普通のaddressに見えるのでgatewayへ渡す。
+        assert_eq!(config.next_hop([10, 0, 3, 255]), Some([10, 0, 2, 2]));
+    }
+
+    #[test]
+    fn next_hop_keeps_both_addresses_of_a_point_to_point_subnet() {
+        // /31はhost部が1 bitしかなく、network addressもbroadcastも無い（RFC 3021）。
+        let config = Ipv4Config {
+            address: [192, 168, 0, 0],
+            netmask: [255, 255, 255, 254],
+            gateway: [192, 168, 0, 1],
+        };
+        assert_eq!(config.next_hop([192, 168, 0, 1]), Some([192, 168, 0, 1]));
+        assert_eq!(config.next_hop([192, 168, 0, 2]), Some([192, 168, 0, 1]));
+        // /32は自分だけのsubnetで、他の宛先はすべてgatewayへ渡す。
+        let config = Ipv4Config {
+            address: [10, 0, 2, 15],
+            netmask: [255, 255, 255, 255],
+            gateway: [10, 0, 2, 2],
+        };
+        assert_eq!(config.next_hop([10, 0, 2, 2]), Some([10, 0, 2, 2]));
+        assert_eq!(config.next_hop([10, 0, 2, 16]), Some([10, 0, 2, 2]));
     }
 
     #[test]

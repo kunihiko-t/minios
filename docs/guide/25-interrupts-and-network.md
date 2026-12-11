@@ -28,6 +28,13 @@ QEMUの内部にslirpという小さなTCP/IP stackが動き、guestには`10.0.
 guestの既定addressは`10.0.2.15`で、gatewayの`10.0.2.2`はhost自身の別名も兼ねます。
 guestが`10.0.2.2`のUDP portへ送ったdatagramは、hostの`127.0.0.1`の同じportへ届きます。
 
+`/24`は、addressの上位24 bit（`10.0.2`）が自分と同じ宛先を、同じlink上の相手とみなすという意味です。
+同じlink上の相手へは、ARPでその相手のMACを問い、ethernet frameを直接届けます。
+subnetの外の宛先へは、frameをgatewayのMACへ送り、その先の配送をgatewayへ任せます。
+IP headerの宛先は最終的な宛先のままで、ethernetの宛先だけがgatewayになります。
+frameを最初に受け取るこのhostを、next hopと呼びます。
+slirpがARPに答えるのはgatewayの`10.0.2.2`とDNSの`10.0.2.3`だけで、subnetの外の宛先へのUDPはhostのsocketから送り出します。
+
 ## 実装
 
 ### PLICのregister
@@ -164,12 +171,19 @@ QEMU上では`VirtioNet`が`Link`を実装し、host testは送信frameへscript
 `drain_rx`の中ではdeviceを借用しているため、ARP replyやecho replyの送信は、借用を返した後に行う必要があるからです。
 `handle_frame`はethernet headerのEtherTypeで振り分けます。
 
-- ARP（`0x0806`）：自分宛のreplyならcacheへ記録し、自分のIP addressを問うrequestならreplyを返す。cacheは1組だけで、QEMUの仮想networkでは相手がgatewayだけなので足ります。
+- ARP（`0x0806`）：自分宛のreplyならcacheへ記録し、自分のIP addressを問うrequestならreplyを返す。cacheは1組だけです。subnetの外への送信もgatewayのMACを使うため、QEMUの仮想networkでは事実上gatewayの1組で足ります。
 - IPv4（`0x0800`）：`parse_packet`がversion、header長、全長、header checksum（RFC 1071の1の補数和）を検査し、fragmentは再構成せずに捨てる。宛先が自分のpacketだけを、ICMPとUDPへ振り分けます。
 - ICMP：echo requestにはreplyを返す。宛先MACにはrequestの送信元MACをそのまま使うため、ARPを引きません。echo replyは`ping`が待つ記録へ残します。
 - UDP：checksumを検証し、宛先portが一致するsocketのqueueへ積む。queueはsocketごとに4件のringで、到着順に取り出し、満杯なら届いたdatagramを捨てます。
 
-送信側では、`resolve`がARPで宛先MACを求めます。
+送信側では、まず[`kernel/src/net/ipv4.rs`](../../kernel/src/net/ipv4.rs)の`Ipv4Config::next_hop`がnext hopを選びます。
+stackの設定は`Ipv4Config::QEMU_USER_NET`で、addressが`10.0.2.15`、netmaskが`255.255.255.0`、gatewayが`10.0.2.2`です。
+宛先とnetmaskのANDが、自分のaddressとnetmaskのANDに等しければ同じsubnetで、next hopは宛先自身です。
+等しくなければ、next hopはgatewayです。
+wireへ出せるunicastの宛先でなければ`None`を返し、`sendto`は1 frameも送らずに`EINVAL`で失敗します。
+対象は`0.0.0.0/8`、loopbackの`127.0.0.0/8`、multicastの`224.0.0.0/4`、予約の`240.0.0.0/4`（`255.255.255.255`を含む）、自分のsubnetのnetwork address（`10.0.2.0`）とbroadcast（`10.0.2.255`）、自分自身の`10.0.2.15`です。
+このstackはbroadcast、multicast、loopbackを扱わないため、これらへ送っても受け取る相手がいません。
+次に、`resolve`がnext hopのMACをARPで求めます。
 cacheに無ければbroadcastのARP requestを2回送り、replyが来るまで`poll`を最大100,000回繰り返します。
 `send_ipv4`はTTL 64、fragmentなしのIPv4 headerにchecksumを入れ、ethernet headerを付けて送ります。
 UDPのchecksumは、送信元と宛先のIPv4 address、protocol番号17、UDP長を並べたpseudo headerと、datagram全体の1の補数和から計算します（RFC 768）。
@@ -205,7 +219,7 @@ probeを先に済ませるのは、重い初期化を`socket`の中で行うと�
 
 [`kernel/src/control.rs`](../../kernel/src/control.rs)の`socket`は、呼び出したprocessのpidを所有者としてsocketを開きます。
 tableが満杯なら`EMFILE`、net deviceが無ければ`ENODEV`です。
-`sendto`は、dispatch層が`copy_from_user`でpayloadと`SockAddr`を写してから`socket_send_to`へ渡し、ARPの解決、UDPとIPv4の組み立て、送信までを一度に行います。
+`sendto`は、dispatch層が`copy_from_user`でpayloadと`SockAddr`を写してから`socket_send_to`へ渡し、next hopの選択とARPの解決、UDPとIPv4の組み立て、送信までを一度に行います。
 ARPの解決はtrap handlerの中でpollして待ちますが、回数に上限があり、slirpのgatewayはすぐに応答するため短く済みます。
 datagramの到着のように、いつ来るか分からない待ちだけを`BlockedOnIo`へ回します。
 
@@ -215,7 +229,7 @@ queueが空なら`block_current_on_io`でcallerを`BlockedOnIo`へmarkし、`EAG
 dispatch層は第19章のpipeと同じく`sepc`をecallへ戻して`Blocked`にするため、guestへ`EAGAIN`が返ることはありません。
 datagramが届くとvirtio-netの受信割り込みがflagを立て、dispatch loopがprocessを起こし、同じecallの`stack.poll`がdatagramをqueueへ取り込みます。
 
-stackの失敗は、開いていないか所有者でないsocketが`EBADF`、大きすぎるpacketが`EINVAL`、table満杯が`EMFILE`、ARPの応答切れやdeviceの失敗が`EIO`へ写ります。
+stackの失敗は、開いていないか所有者でないsocketが`EBADF`、大きすぎるpacketとunicastで送れない宛先が`EINVAL`、table満杯が`EMFILE`、ARPの応答切れやdeviceの失敗が`EIO`へ写ります。
 
 guestは[`guest/src/net.rs`](../../guest/src/net.rs)の`UdpSocket`を使います。
 `UdpSocket::new_waiting`は、`EMFILE`の間は1 msずつ`sleep`して開き直します。
@@ -312,6 +326,7 @@ markerの`irq-uart: ok`は、kernelがUARTの受信割り込みを1回以上clai
 - context番号を`2 * hart + 1`と決め打ちする：QEMU `virt`の配線では正しくても、Device Treeが別の並びを記述するmachineでは別のcontextを開いてしまいます。boot hartがhart 1の回で、contextを1のまま使う誤りも同じ形です。
 - PLICのthresholdを開かない：OpenSBIはS-mode contextのthresholdを7で渡すため、優先度1のsourceは全て閾値以下で配送されません。
 - UDPのchecksumをdatagramだけで計算する：pseudo headerを含めないと値が合いません。slirpは0でないchecksumを検証するため、送ったdatagramを黙って捨て、`net-udp`はechoを待ったまま時間切れになります。
+- subnetの外の宛先をARPで直接問う：slirpはgatewayとDNSのaddressにしかARPで答えないため、replyが来ないまま`resolve`が上限まで`poll`し、`sendto`は`EIO`で失敗します。frameはgatewayのMACへ送り、IP headerの宛先だけを最終的な宛先にします。
 - `virtio_net_hdr`を10 byteとして扱う：deviceは12 byteのheaderを書くため、ethernet frameが2 byteずれ、EtherTypeもaddressも読めなくなります。
 - 受信bufferをavail ringへ戻し忘れる：postした8個を使い切った時点で、deviceはframeを書く場所を失い、受信が止まります。
 - `drain_rx`のclosureの中で応答を送ろうとする：deviceを二重に借用することになり、Rustではcompileが通りません。stagingへ写してから処理します。
@@ -334,6 +349,12 @@ host testの`a_full_socket_queue_drops_the_newest_datagram`は、4件のqueueへ
 `UdpSocket::push`を、満杯なら最も古い1件を捨てて新しいdatagramを積む形へ書き換え、`cargo test -p minios-kernel net::stack --locked`でどのtestがどう失敗するかを確かめてください。
 要求と応答を1件ずつ往復する`net_udp`のような使い方と、最新の値だけに意味がある計測値の配信とで、どちらの方針が向くかを考えます。
 確認後は`push`を元に戻します。
+
+[`kernel/src/net/ipv4.rs`](../../kernel/src/net/ipv4.rs)の`Ipv4Config::next_hop`で、subnetの外の宛先へ`Some(self.gateway)`を返す行を`Some(dst)`へ書き換え、`cargo test -p minios-kernel --lib --locked net::`を実行してください。
+host testの`datagrams_outside_the_subnet_go_to_the_gateway_mac`は、fakeのlinkがslirpと同じくgatewayを問うARP requestにだけ答えるため、`sends through the gateway: Timeout`で失敗します。
+`next_hop`のtestも三つ失敗し、`10.0.3.2`のnext hopが`10.0.2.2`ではなく`10.0.3.2`になったことなどを報告します。
+netmaskを`255.255.0.0`にした設定では`10.0.3.2`のnext hopがどうなるかを考え、その設定のままslirpの上で`10.0.3.2`へ送ると何が起きるかを説明してください。
+確認後は`next_hop`を元に戻します。
 
 `cargo xtask test --smp 2 net-udp`を実行し、1 hartと同じ出力になることを確かめてください。
 device割り込みはboot hartのcontextだけへ届くため、net-udpがsecondary hartで`BlockedOnIo`に入った回も、boot hartがclaimしてから起こします。

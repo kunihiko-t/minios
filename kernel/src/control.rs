@@ -689,7 +689,7 @@ fn net_errno(error: minios_kernel::net::stack::StackError) -> isize {
 
     match error {
         StackError::BadSocket => EBADF,
-        StackError::PacketTooLarge => EINVAL,
+        StackError::PacketTooLarge | StackError::InvalidDestination => EINVAL,
         StackError::NoSocket => EMFILE,
         StackError::Timeout | StackError::Link(_) => EIO,
     }
