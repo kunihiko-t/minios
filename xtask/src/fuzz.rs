@@ -1,4 +1,4 @@
-//! FAT32・ELF・boot payload parserとnetwork stackの決定性fuzz harness。
+//! FAT32・ELF・boot payload・FDTのparserとnetwork stackの決定性fuzz harness。
 //!
 //! 標準libraryのみで動作し、seedとcorpusが同じなら同じ入力列を生成する。
 //! 検出対象はpanic、hang、過大allocationの三つである。parserが返す通常の
@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 use minios_kernel::boot_payload::BootPayload;
 use minios_kernel::elf::{ElfImage, LoadPlan};
+use minios_kernel::fdt::{
+    MachineSpec, PLIC_CONTEXTS_MAX, PLIC_HARTS_MAX, PLIC_SOURCES_MAX, VIRTIO_MMIO_MAX,
+};
 use minios_kernel::net::arp::{ETH_TYPE_ARP, ETH_TYPE_IPV4};
 use minios_kernel::net::ipv4::{Ipv4Config, PROTO_ICMP, PROTO_UDP, checksum};
 use minios_kernel::net::stack::{Link, MAX_DATAGRAM_LEN, Stack};
@@ -35,18 +38,28 @@ pub enum FuzzTarget {
     BootPayload,
     /// `Stack::poll`による受信frameのdemux＋socket queueの取り出し。
     Net,
+    /// `MachineSpec::from_dtb`によるDTBの検証＋kernelが使う導出値の計算。
+    Fdt,
 }
 
 impl FuzzTarget {
+    /// CLIが受け付ける全対象。usageとerror messageの一覧はこの順に並ぶ。
+    pub const ALL: [Self; 5] = [
+        Self::Fat32,
+        Self::Elf,
+        Self::BootPayload,
+        Self::Net,
+        Self::Fdt,
+    ];
+
     /// CLI名から対象を解決する。
     pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "fat32" => Some(Self::Fat32),
-            "elf" => Some(Self::Elf),
-            "boot-payload" => Some(Self::BootPayload),
-            "net" => Some(Self::Net),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|target| target.name() == name)
+    }
+
+    /// 全対象のCLI名を`|`でつないだ一覧。usageとerror messageに載せる。
+    pub fn cli_names() -> String {
+        Self::ALL.map(Self::name).join("|")
     }
 
     /// CLI名とcorpus directory名を返す。
@@ -56,6 +69,7 @@ impl FuzzTarget {
             Self::Elf => "elf",
             Self::BootPayload => "boot-payload",
             Self::Net => "net",
+            Self::Fdt => "fdt",
         }
     }
 }
@@ -136,6 +150,8 @@ pub struct FuzzReport {
 pub enum FuzzError {
     /// 設定値が不正である。
     InvalidConfig(&'static str),
+    /// `--target`の名前がどの対象にも当たらない。
+    UnknownTarget(String),
     /// fileの読み書きに失敗した。
     Io {
         /// 操作の内容。
@@ -167,6 +183,11 @@ impl fmt::Display for FuzzError {
             Self::InvalidConfig(reason) => {
                 write!(formatter, "invalid fuzz configuration: {reason}")
             }
+            Self::UnknownTarget(name) => write!(
+                formatter,
+                "unknown fuzz target: {name} (expected {})",
+                FuzzTarget::cli_names()
+            ),
             Self::Io {
                 context,
                 path,
@@ -353,6 +374,7 @@ pub fn run_input(
             FuzzTarget::Elf => execute_elf(&owned),
             FuzzTarget::BootPayload => execute_boot_payload(&owned),
             FuzzTarget::Net => execute_net(&owned),
+            FuzzTarget::Fdt => execute_fdt(&owned),
         },
         timeout,
     );
@@ -629,6 +651,218 @@ fn net_seed() -> Vec<u8> {
     ])
 }
 
+/// DTBを`MachineSpec::from_dtb`へ通し、受理したmachine記述ではkernelが使う
+/// 導出値をすべて計算する。kernelは`virtio_mmio[..virtio_mmio_count]`を
+/// sliceする。FDTが宣言したPLICのsource番号からpriorityとenableの
+/// registerの位置を、hartのcontext番号からenableとthresholdとclaimの
+/// registerの位置を計算する。payload窓とframe allocatorの上端はRAMの範囲
+/// から引き算で求める。これらの前提を破る記述を受理したら、panicで
+/// findingにする。
+fn execute_fdt(bytes: &[u8]) {
+    let Ok(spec) = MachineSpec::from_dtb(bytes) else {
+        return;
+    };
+    assert!(
+        spec.virtio_mmio_count <= VIRTIO_MMIO_MAX,
+        "accepted {} virtio-mmio slots (max {VIRTIO_MMIO_MAX})",
+        spec.virtio_mmio_count
+    );
+    for irq in spec.virtio_mmio_irq[..spec.virtio_mmio_count]
+        .iter()
+        .chain([&spec.rtc_irq])
+    {
+        assert!(
+            *irq < PLIC_SOURCES_MAX,
+            "accepted PLIC source {irq} (sources are below {PLIC_SOURCES_MAX})"
+        );
+    }
+    for hart in 0..=PLIC_HARTS_MAX {
+        if let Some(context) = spec.plic_s_context(hart) {
+            assert!(
+                context < PLIC_CONTEXTS_MAX,
+                "accepted PLIC context {context} for hart {hart} (contexts are below {PLIC_CONTEXTS_MAX})"
+            );
+        }
+    }
+    let window = spec.payload_window();
+    let fdt = spec.fdt_region();
+    assert!(
+        spec.ram.start < spec.managed_end() && window.end == fdt.start && fdt.end == spec.ram.end,
+        "inconsistent memory layout: ram {:#x?}, payload {window:#x?}, fdt {fdt:#x?}",
+        spec.ram
+    );
+}
+
+/// FDTのstructure blockとstrings blockを書いていくseed専用のbuilder。
+/// propertyの名前は初出の順にstrings blockへ並べる。
+#[derive(Default)]
+struct DtbBuilder {
+    structure: Vec<u8>,
+    strings: Vec<u8>,
+    names: Vec<(String, u32)>,
+}
+
+impl DtbBuilder {
+    const BEGIN_NODE: u32 = 1;
+    const END_NODE: u32 = 2;
+    const PROP: u32 = 3;
+    const END: u32 = 9;
+
+    fn begin(&mut self, name: &str) -> &mut Self {
+        self.word(Self::BEGIN_NODE);
+        self.structure.extend_from_slice(name.as_bytes());
+        self.structure.push(0);
+        self.pad();
+        self
+    }
+
+    fn end(&mut self) -> &mut Self {
+        self.word(Self::END_NODE);
+        self
+    }
+
+    fn prop(&mut self, name: &str, value: &[u8]) -> &mut Self {
+        let offset = self.name_offset(name);
+        self.word(Self::PROP);
+        self.word(u32::try_from(value.len()).expect("seed property fits in u32"));
+        self.word(offset);
+        self.structure.extend_from_slice(value);
+        self.pad();
+        self
+    }
+
+    /// big endianの32 bit cellを並べたproperty。
+    fn cells(&mut self, name: &str, cells: &[u32]) -> &mut Self {
+        let value: Vec<u8> = cells.iter().flat_map(|cell| cell.to_be_bytes()).collect();
+        self.prop(name, &value)
+    }
+
+    fn word(&mut self, value: u32) {
+        self.structure.extend_from_slice(&value.to_be_bytes());
+    }
+
+    fn pad(&mut self) {
+        while !self.structure.len().is_multiple_of(4) {
+            self.structure.push(0);
+        }
+    }
+
+    fn name_offset(&mut self, name: &str) -> u32 {
+        if let Some((_, offset)) = self.names.iter().find(|(known, _)| known == name) {
+            return *offset;
+        }
+        let offset = u32::try_from(self.strings.len()).expect("seed strings fit in u32");
+        self.strings.extend_from_slice(name.as_bytes());
+        self.strings.push(0);
+        self.names.push((name.to_owned(), offset));
+        offset
+    }
+
+    /// headerと空のmemory reservation mapを前に付け、DTB全体を返す。
+    fn finish(mut self) -> Vec<u8> {
+        self.word(Self::END);
+        const HEADER_LEN: usize = 40;
+        const RESERVE_MAP_LEN: usize = 16;
+        let off_struct = HEADER_LEN + RESERVE_MAP_LEN;
+        let off_strings = off_struct + self.structure.len();
+        let total = off_strings + self.strings.len();
+        let mut dtb = Vec::with_capacity(total);
+        for field in [
+            0xd00d_feed,
+            total,
+            off_struct,
+            off_strings,
+            HEADER_LEN,
+            17, // version
+            16, // last_comp_version
+            0,  // boot_cpuid_phys
+            self.strings.len(),
+            self.structure.len(),
+        ] {
+            let field = u32::try_from(field).expect("seed header field fits in u32");
+            dtb.extend_from_slice(&field.to_be_bytes());
+        }
+        dtb.extend_from_slice(&[0; RESERVE_MAP_LEN]);
+        dtb.extend_from_slice(&self.structure);
+        dtb.extend_from_slice(&self.strings);
+        dtb
+    }
+}
+
+/// `-smp 2`のQEMU `virt`に倣ったDTB。memory、2 hartとそれぞれのcpu-intc、
+/// RTC、UART、virtio-mmio 1 slot、2 hartのM-modeとS-modeのcontextを持つPLICを
+/// 並べ、`from_dtb`が見る全ての種類のnodeへ変異を届かせる。
+fn fdt_seed() -> Vec<u8> {
+    let mut dtb = DtbBuilder::default();
+    dtb.begin("")
+        .cells("#address-cells", &[2])
+        .cells("#size-cells", &[2])
+        .prop("compatible", b"riscv-virtio\0");
+    dtb.begin("memory@80000000")
+        .prop("device_type", b"memory\0")
+        .cells("reg", &[0, 0x8000_0000, 0, 0x0800_0000])
+        .end();
+    dtb.begin("cpus")
+        .cells("#address-cells", &[1])
+        .cells("#size-cells", &[0])
+        .cells("timebase-frequency", &[10_000_000]);
+    for hart in 0..2u32 {
+        dtb.begin(&format!("cpu@{hart}"))
+            .prop("device_type", b"cpu\0")
+            .cells("reg", &[hart])
+            .prop("compatible", b"riscv\0")
+            .begin("interrupt-controller")
+            .cells("#interrupt-cells", &[1])
+            .prop("interrupt-controller", &[])
+            .prop("compatible", b"riscv,cpu-intc\0")
+            .cells("phandle", &[hart + 1])
+            .end()
+            .end();
+    }
+    dtb.end();
+    dtb.begin("soc")
+        .cells("#address-cells", &[2])
+        .cells("#size-cells", &[2])
+        .prop("compatible", b"simple-bus\0");
+    for (name, base, size, irq, compatible) in [
+        (
+            "rtc@101000",
+            0x0010_1000,
+            0x1000,
+            11,
+            &b"google,goldfish-rtc\0"[..],
+        ),
+        ("serial@10000000", 0x1000_0000, 0x100, 10, b"ns16550a\0"),
+        (
+            "virtio_mmio@10001000",
+            0x1000_1000,
+            0x1000,
+            1,
+            b"virtio,mmio\0",
+        ),
+    ] {
+        dtb.begin(name)
+            .cells("interrupts", &[irq])
+            .cells("interrupt-parent", &[3])
+            .cells("reg", &[0, base, 0, size])
+            .prop("compatible", compatible)
+            .end();
+    }
+    // `<phandle cause>`の組の位置がcontext番号になる。cause 11がM-mode、
+    // 9がS-modeのexternal割り込みで、hart 0のS-modeはcontext 1、hart 1は3。
+    dtb.begin("plic@c000000")
+        .cells("phandle", &[3])
+        .cells("reg", &[0, 0x0c00_0000, 0, 0x0060_0000])
+        .cells("interrupts-extended", &[1, 11, 1, 9, 2, 11, 2, 9])
+        .prop("interrupt-controller", &[])
+        .prop("compatible", b"sifive,plic-1.0.0\0riscv,plic0\0")
+        .cells("#interrupt-cells", &[1])
+        .end();
+    dtb.end();
+    dtb.end();
+    dtb.finish()
+}
+
 /// 対象の最小seed。corpus fileがなくてもharnessは動作する。
 pub fn builtin_seeds(target: FuzzTarget) -> Vec<Vec<u8>> {
     match target {
@@ -645,6 +879,7 @@ pub fn builtin_seeds(target: FuzzTarget) -> Vec<Vec<u8>> {
             .to_vec(),
         ],
         FuzzTarget::Net => vec![net_seed()],
+        FuzzTarget::Fdt => vec![fdt_seed()],
     }
 }
 
@@ -991,6 +1226,84 @@ mod tests {
         assert_eq!(FuzzTarget::BootPayload.name(), "boot-payload");
         assert_eq!(FuzzTarget::parse("net"), Some(FuzzTarget::Net));
         assert_eq!(FuzzTarget::Net.name(), "net");
+        assert_eq!(FuzzTarget::parse("fdt"), Some(FuzzTarget::Fdt));
+        assert_eq!(FuzzTarget::Fdt.name(), "fdt");
+        for target in FuzzTarget::ALL {
+            assert_eq!(FuzzTarget::parse(target.name()), Some(target));
+        }
+        assert_eq!(FuzzTarget::cli_names(), "fat32|elf|boot-payload|net|fdt");
+        assert_eq!(
+            FuzzError::UnknownTarget("qemu".to_owned()).to_string(),
+            "unknown fuzz target: qemu (expected fat32|elf|boot-payload|net|fdt)"
+        );
+    }
+
+    #[test]
+    fn fdt_seed_describes_a_two_hart_qemu_virt_machine() {
+        let spec = MachineSpec::from_dtb(&fdt_seed()).expect("the seed is a valid machine");
+        assert_eq!(spec.ram, 0x8000_0000..0x8800_0000);
+        assert_eq!(spec.uart_base, 0x1000_0000);
+        assert_eq!(spec.timebase_hz, 10_000_000);
+        assert_eq!(spec.virtio_mmio[..spec.virtio_mmio_count], [0x1000_1000]);
+        assert_eq!(spec.virtio_mmio_irq[..spec.virtio_mmio_count], [1]);
+        assert_eq!(spec.plic_base, 0x0c00_0000);
+        assert_eq!(spec.plic_s_context(0), Some(1));
+        assert_eq!(spec.plic_s_context(1), Some(3));
+        assert_eq!((spec.rtc_base, spec.rtc_irq), (0x0010_1000, 11));
+    }
+
+    #[test]
+    fn the_qemu_dtb_in_the_corpus_lists_virtio_slots_in_node_order() {
+        // QEMU `virt`（`-smp 2 -m 128M`）が実際に渡したDTBである。virtio-mmioの
+        // nodeはaddressの降順に並ぶため、slotの並びからirqを推測するparserは
+        // ここで食い違う。
+        let path = crate::workspace_root().join("xtask/corpus/fdt/qemu-virt-smp2.bin");
+        let dtb = std::fs::read(&path).expect("the corpus holds the QEMU DTB");
+        let spec = MachineSpec::from_dtb(&dtb).expect("QEMU's own DTB is a valid machine");
+        assert_eq!(spec.ram, 0x8000_0000..0x8800_0000);
+        assert_eq!(spec.uart_base, 0x1000_0000);
+        assert_eq!(spec.timebase_hz, 10_000_000);
+        assert_eq!(spec.virtio_mmio_count, VIRTIO_MMIO_MAX);
+        assert_eq!(
+            spec.virtio_mmio,
+            [
+                0x1000_8000,
+                0x1000_7000,
+                0x1000_6000,
+                0x1000_5000,
+                0x1000_4000,
+                0x1000_3000,
+                0x1000_2000,
+                0x1000_1000
+            ]
+        );
+        assert_eq!(spec.virtio_mmio_irq, [8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(spec.plic_base, 0x0c00_0000);
+        assert_eq!(spec.plic_s_context(0), Some(1));
+        assert_eq!(spec.plic_s_context(1), Some(3));
+        assert_eq!((spec.rtc_base, spec.rtc_irq), (0x0010_1000, 11));
+    }
+
+    /// corpusは変異の起点であり、組み込みseedもcorpusのfileも、それぞれの
+    /// harnessをそのまま通る。空の入力はどのparserも拒否し、findingにならない。
+    #[test]
+    fn every_corpus_seed_and_empty_input_pass_their_target() {
+        let corpus = crate::workspace_root().join("xtask/corpus");
+        for target in FuzzTarget::ALL {
+            let seeds = load_corpus(&corpus, target, DEFAULT_MAX_BYTES)
+                .expect("every target has a corpus directory");
+            assert!(
+                seeds.len() > builtin_seeds(target).len(),
+                "{target:?} has no corpus file"
+            );
+            for input in seeds.iter().map(Vec::as_slice).chain([&[][..]]) {
+                let outcome = run_input(target, input, Duration::from_secs(5), DEFAULT_ALLOC_CAP);
+                assert!(
+                    matches!(outcome, InputOutcome::Pass { .. }),
+                    "{target:?}: {outcome:?}"
+                );
+            }
+        }
     }
 
     #[test]

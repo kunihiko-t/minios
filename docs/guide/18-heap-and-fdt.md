@@ -47,6 +47,9 @@ virtio-mmioとRTCのnodeが持つ`interrupts`の先頭cellは、PLICのsource番
 PLIC仕様が定めるsourceは1から1023（`PLIC_SOURCES_MAX`未満）です。
 これより大きい番号ではpriorityとenableのregister位置がPLICの配列の外を指すため、parserは`interrupts`が無い場合と同じ0（割り込みなし）にします。
 
+parserはfirmwareから渡されたbyte列をそのまま読むため、`cargo xtask fuzz --target fdt`の対象にもしています。
+harnessは受理した`MachineSpec`から、kernelが使う値（virtio-mmioのslot数、PLICのsource番号とcontext番号、payload窓とFDT予約の配置）をすべて計算し、前提を破る記述をfindingにします。
+
 `from_dtb`は解析結果をさらに検査します。
 RAMの両端が4096 byte整列であり、長さが`FDT_RESERVED_LEN`と`BUNDLE_MAX_LEN`（6 MiB）の和より大きく、`uart_base`が0でない場合だけ受理します。
 RAMの末尾から順に、`fdt_region()`が最後の2 MiB、`payload_window()`がその直下の`BUNDLE_MAX_LEN`、`managed_end()`が窓の下端です。
