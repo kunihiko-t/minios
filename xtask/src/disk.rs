@@ -9,7 +9,8 @@
 //! 検査が渡す追加fileは`DOCS`か`BIN`の下へ並べる。cluster配置は[`image_bytes`]を参照。
 //!
 //! imageはsparse fileとして書き出す: 総サイズ約34 MiBだが、実際に書くのは
-//! boot sector・FAT 2面・directory・file dataのうち0以外を含むsectorだけである。
+//! boot sector・FSInfo・FAT 2面・directory・file dataのうち0以外を含むsector
+//! だけである。
 
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -369,6 +370,18 @@ fn image_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
     // BPBが宣言したsector 6へbackup boot sectorを置く。
     let backup = boot.to_vec();
     image[6 * SECTOR..7 * SECTOR].copy_from_slice(&backup);
+
+    // --- FSInfo (BPBが宣言したsector 1) ---
+    // free cluster数と次の空きclusterの手がかりは、規定の「不明」値にする。
+    // kernelはFSInfoを読まず、最初のFAT更新で同じ「不明」へ揃えるため、
+    // 実数を数えて書いても使われない。signatureの無いsectorは、host側の
+    // `fsck.fat`がFSInfoの破損として報告する。
+    let fsinfo = &mut image[SECTOR..2 * SECTOR];
+    fsinfo[0..4].copy_from_slice(b"RRaA"); // lead signature
+    fsinfo[484..488].copy_from_slice(b"rrAa"); // struct signature
+    fsinfo[488..492].copy_from_slice(&u32::MAX.to_le_bytes()); // free cluster数
+    fsinfo[492..496].copy_from_slice(&u32::MAX.to_le_bytes()); // 次の空きcluster
+    fsinfo[508..512].copy_from_slice(&[0x00, 0x00, 0x55, 0xaa]); // trail signature
 
     // --- FAT (2面同一): [0]=media, [1]=EOC, [2]〜[9]=固定entryのEOC ---
     let mut fat = std::vec![0u8; fat_sectors as usize * SECTOR];
@@ -811,6 +824,20 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{path} must be readable: {error:?}"));
             assert_eq!(&content, expected, "{path}");
         }
+    }
+
+    // Catches the FSInfo sector the BPB names being left blank: fsck.fat
+    // reports a sector without the signatures as a damaged FSInfo.
+    #[test]
+    fn the_fsinfo_sector_carries_its_signatures_and_unknown_counts() {
+        let image = image_bytes(&[]);
+        assert_eq!(u16::from_le_bytes([image[48], image[49]]), 1);
+        let fsinfo = &image[SECTOR..2 * SECTOR];
+        assert_eq!(&fsinfo[..4], b"RRaA");
+        assert_eq!(&fsinfo[484..488], b"rrAa");
+        assert_eq!(fsinfo[488..496], [0xff; 8]);
+        assert_eq!(fsinfo[508..], [0x00, 0x00, 0x55, 0xaa]);
+        assert!(fsinfo[4..484].iter().all(|byte| *byte == 0));
     }
 
     // Catches a fat_sectors estimate that leaves data_cluster_count under the
