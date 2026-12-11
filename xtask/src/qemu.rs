@@ -638,7 +638,8 @@ fn shell_tool_disk(persist: Option<&Path>) -> Result<crate::disk::DiskImage, Qem
 /// 標準エラーへ流す。shellがEOFか`exit`で終わるとkernelがQEMUを止め、
 /// この関数も戻る。`disk`を渡すとそのpathのdisk imageを使って残すため、
 /// shellで書いたfileを次の起動でも読める。
-pub fn run_user_shell(disk: Option<&Path>) -> Result<(), QemuError> {
+/// `harts`はQEMU `virt`のhart数で、2ならsecondary hartもuser processを実行する。
+pub fn run_user_shell(disk: Option<&Path>, harts: usize) -> Result<(), QemuError> {
     use crate::console::{ConsoleEvent, FrameStream, stdin_frames};
     use std::io::Read;
     use std::sync::mpsc;
@@ -649,7 +650,7 @@ pub fn run_user_shell(disk: Option<&Path>) -> Result<(), QemuError> {
         PayloadBundle::create_with(assemble_test_bundle(b"version=1\nname=sh\narg=-i\n", &elf)?)?;
     let disk = shell_tool_disk(disk)?;
     let (mut command, command_line) =
-        qemu_command_with_payload_and_disk(&kernel, 1, bundle.path(), disk.path());
+        qemu_command_with_payload_and_disk(&kernel, harts, bundle.path(), disk.path());
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

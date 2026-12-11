@@ -90,6 +90,7 @@
   1のときだけ失敗するなら、hart idを`kernel_main`の`a0`から、PLICのS-mode contextをFDTの`interrupts-extended`から引いているかを調べる。
   `MiniOS smp: hart slot N took the kernel lock twice`と`released the kernel lock held by`はBKLの取り方と手放し方の誤りを、`MiniOS hart: tp=... does not point at a hart slot`は`tp`の設定漏れを示す。
   BKLを取る場所と手放す場所は、[第24章](../guide/24-smp.md)と照合する。
+  user shellの操作で起きる失敗は、`cargo xtask sh --smp 2`で同じcommandを手で繰り返して再現する。
 
 ## CIだけ失敗する
 

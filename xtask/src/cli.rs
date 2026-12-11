@@ -6,14 +6,31 @@ pub enum Command {
     Build,
     Run,
     /// user shell（`SH.ELF`）をboot payloadにして端末から対話的に使う。
-    /// `Some(path)`ならdisk imageをそのpathへ置いて終了後も残す。
-    Sh(Option<PathBuf>),
+    Sh(ShOptions),
     Bundle(BundleOptions),
     Test(TestFilter),
     /// `cargo xtask test --smp 2`。QEMU testを2 hartのQEMU `virt`で実行する。
     TestOnTwoHarts(TestFilter),
     Check,
     Fuzz(FuzzOptions),
+}
+
+/// `cargo xtask sh`の入力。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShOptions {
+    /// `Some(path)`ならdisk imageをそのpathへ置いて終了後も残す。
+    pub disk: Option<PathBuf>,
+    /// QEMU `virt`のhart数。1か2で、2ならsecondary hartもuser processを実行する。
+    pub harts: usize,
+}
+
+impl Default for ShOptions {
+    fn default() -> Self {
+        Self {
+            disk: None,
+            harts: 1,
+        }
+    }
 }
 
 /// `cargo xtask bundle`の入力。`None`の項目はbundle側の既定値を使う。
@@ -122,7 +139,7 @@ pub fn help() -> &'static str {
   cargo xtask setup\n\
   cargo xtask build\n\
   cargo xtask run\n\
-  cargo xtask sh [--disk <path>]\n\
+  cargo xtask sh [--disk <path>] [--smp <1|2>]\n\
   cargo xtask bundle [--name <name>] [--arg <value>]... [--output <path>]\n\
   cargo xtask bundle --image <guest-bin> [--image <guest-bin>]... [--output <path>]\n\
   cargo xtask test [--smp <1|2>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack]\n\
@@ -136,13 +153,7 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
         [command] if command == "setup" => Ok(Command::Setup),
         [command] if command == "build" => Ok(Command::Build),
         [command] if command == "run" => Ok(Command::Run),
-        [command] if command == "sh" => Ok(Command::Sh(None)),
-        [command, flag, path] if command == "sh" && flag == "--disk" => {
-            Ok(Command::Sh(Some(PathBuf::from(path))))
-        }
-        [command, ..] if command == "sh" => Err(CliError::InvalidShOptions(
-            "expected no options or --disk <path>".to_owned(),
-        )),
+        [command, options @ ..] if command == "sh" => parse_sh_options(options).map(Command::Sh),
         [command, flag, rest @ ..] if command == "test" && flag == "--smp" => parse_smp_test(rest),
         [command] if command == "test" => Ok(Command::Test(TestFilter::All)),
         [command, test] if command == "test" && test == "all" => Ok(Command::Test(TestFilter::All)),
@@ -348,6 +359,60 @@ fn parse_smp_test(rest: &[String]) -> Result<Command, CliError> {
     }
 }
 
+/// `sh`以降のoption列をparseする。`--disk <path>`と`--smp <1|2>`を
+/// 任意の順で一度ずつ受け付ける。
+fn parse_sh_options(options: &[String]) -> Result<ShOptions, CliError> {
+    let mut parsed = ShOptions::default();
+    let mut seen_disk = false;
+    let mut seen_smp = false;
+    let mut index = 0;
+    while index < options.len() {
+        let flag = options[index].as_str();
+        let Some(value) = options.get(index + 1) else {
+            return Err(CliError::InvalidShOptions(match flag {
+                "--disk" => "--disk requires a path".to_owned(),
+                "--smp" => "--smp requires a hart count (1 or 2)".to_owned(),
+                _ => format!("unknown sh option: {flag}"),
+            }));
+        };
+        match flag {
+            "--disk" if seen_disk => {
+                return Err(CliError::InvalidShOptions(
+                    "duplicate sh option: --disk".to_owned(),
+                ));
+            }
+            "--disk" => {
+                seen_disk = true;
+                parsed.disk = Some(PathBuf::from(value));
+            }
+            "--smp" if seen_smp => {
+                return Err(CliError::InvalidShOptions(
+                    "duplicate sh option: --smp".to_owned(),
+                ));
+            }
+            "--smp" => {
+                seen_smp = true;
+                parsed.harts = match value.as_str() {
+                    "1" => 1,
+                    "2" => 2,
+                    _ => {
+                        return Err(CliError::InvalidShOptions(format!(
+                            "--smp expects 1 or 2 harts, got {value}"
+                        )));
+                    }
+                };
+            }
+            _ => {
+                return Err(CliError::InvalidShOptions(format!(
+                    "unknown sh option: {flag}"
+                )));
+            }
+        }
+        index += 2;
+    }
+    Ok(parsed)
+}
+
 /// `bundle`以降のoption列をparseする。`--arg`だけが繰り返し可能で、
 /// 値の意味検査 (文字種や上限) はbundle生成側の責務である。
 fn parse_bundle_options(options: &[String]) -> Result<BundleOptions, CliError> {
@@ -474,10 +539,16 @@ mod tests {
         assert_eq!(parse(&owned(&["setup"])), Ok(Command::Setup));
         assert_eq!(parse(&owned(&["build"])), Ok(Command::Build));
         assert_eq!(parse(&owned(&["run"])), Ok(Command::Run));
-        assert_eq!(parse(&owned(&["sh"])), Ok(Command::Sh(None)));
+        assert_eq!(
+            parse(&owned(&["sh"])),
+            Ok(Command::Sh(ShOptions::default()))
+        );
         assert_eq!(
             parse(&owned(&["sh", "--disk", "work.img"])),
-            Ok(Command::Sh(Some(PathBuf::from("work.img"))))
+            Ok(Command::Sh(ShOptions {
+                disk: Some(PathBuf::from("work.img")),
+                harts: 1,
+            }))
         );
         assert!(matches!(
             parse(&owned(&["sh", "--disk"])),
@@ -815,5 +886,41 @@ mod tests {
                 "duplicate bundle option: --output".to_owned()
             ))
         );
+    }
+
+    // Catches `sh` dropping the hart count, accepting it only in one position,
+    // or silently taking a repeated, out-of-range or trailing option.
+    #[test]
+    fn sh_accepts_disk_and_hart_count_in_either_order() {
+        let expected = Command::Sh(ShOptions {
+            disk: Some(PathBuf::from("work.img")),
+            harts: 2,
+        });
+        assert_eq!(
+            parse(&owned(&["sh", "--smp", "2", "--disk", "work.img"])),
+            Ok(expected.clone())
+        );
+        assert_eq!(
+            parse(&owned(&["sh", "--disk", "work.img", "--smp", "2"])),
+            Ok(expected)
+        );
+        assert_eq!(
+            parse(&owned(&["sh", "--smp", "1"])),
+            Ok(Command::Sh(ShOptions::default()))
+        );
+        for args in [
+            &["sh", "--smp"][..],
+            &["sh", "--smp", "3"][..],
+            &["sh", "--smp", "0"][..],
+            &["sh", "--smp", "two"][..],
+            &["sh", "--smp", "2", "--smp", "2"][..],
+            &["sh", "--disk", "a.img", "--disk", "b.img"][..],
+            &["sh", "--smp", "2", "extra"][..],
+        ] {
+            assert!(
+                matches!(parse(&owned(args)), Err(CliError::InvalidShOptions(_))),
+                "{args:?}"
+            );
+        }
     }
 }
