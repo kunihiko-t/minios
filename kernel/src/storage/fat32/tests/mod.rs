@@ -3,7 +3,7 @@ extern crate std;
 use super::parse::{lfn_checksum, read_u16, read_u32, to_short_name};
 use super::{DirEntry, Fat32, FatError};
 use crate::storage::{SectorReader, SectorWriter};
-use std::{string::String, vec::Vec};
+use std::{collections::BTreeMap, string::String, vec::Vec};
 
 mod case;
 mod dir;
@@ -76,6 +76,84 @@ impl<const N: usize> SectorWriter for MemoryReader<N> {
         }
         Err(ReadError::MissingSector(lba))
     }
+}
+
+/// 配列に載らない大きさのvolume。boot sectorはLBA 0に置き、書かれて
+/// いない第1 FATのentryは`fat_entry`が返す値として読ませる。それ以外の
+/// 書かれていないsectorは0として読め、書き込みはvolume内ならどこでも
+/// 受け付ける。上位clusterの確保やFAT全体を使うchainの検査に使う。
+struct SyntheticDisk {
+    boot: [u8; 512],
+    fat_start: u32,
+    fat_sectors: u32,
+    volume_sectors: u32,
+    fat_entry: fn(u32) -> u32,
+    written: BTreeMap<u32, [u8; 512]>,
+    /// `read_sector`が読んだLBAの履歴。
+    reads: Vec<u32>,
+}
+
+impl SyntheticDisk {
+    fn new(boot: [u8; 512], fat_entry: fn(u32) -> u32) -> Self {
+        Self {
+            boot,
+            fat_start: u32::from(read_u16(&boot, 14)),
+            fat_sectors: read_u32(&boot, 36),
+            volume_sectors: read_u32(&boot, 32),
+            fat_entry,
+            written: BTreeMap::new(),
+            reads: Vec::new(),
+        }
+    }
+}
+
+impl SectorReader for SyntheticDisk {
+    type Error = ReadError;
+
+    fn read_sector(&mut self, lba: u32, destination: &mut [u8; 512]) -> Result<(), Self::Error> {
+        self.reads.push(lba);
+        if lba >= self.volume_sectors {
+            return Err(ReadError::MissingSector(lba));
+        }
+        if let Some(sector) = self.written.get(&lba) {
+            destination.copy_from_slice(sector);
+        } else if lba == 0 {
+            destination.copy_from_slice(&self.boot);
+        } else if (self.fat_start..self.fat_start + self.fat_sectors).contains(&lba) {
+            let first = (lba - self.fat_start) * 128;
+            for index in 0..128 {
+                write_u32(
+                    destination,
+                    index as usize * 4,
+                    (self.fat_entry)(first + index),
+                );
+            }
+        } else {
+            destination.fill(0);
+        }
+        Ok(())
+    }
+}
+
+impl SectorWriter for SyntheticDisk {
+    fn write_sector(&mut self, lba: u32, source: &[u8; 512]) -> Result<(), Self::Error> {
+        if lba >= self.volume_sectors {
+            return Err(ReadError::MissingSector(lba));
+        }
+        self.written.insert(lba, *source);
+        Ok(())
+    }
+}
+
+/// `SyntheticDisk`用のboot sector。1面のFATは`fat_sectors` sectorで、
+/// data領域（cluster 2）はLBA `32 + fat_sectors`から始まり、data
+/// clusterは`data_clusters`個ある。cluster sizeは1 sector。
+fn synthetic_boot_sector(fat_sectors: u32, data_clusters: u32) -> [u8; 512] {
+    let mut boot = valid_boot_sector();
+    boot[16] = 1;
+    write_u32(&mut boot, 36, fat_sectors);
+    write_u32(&mut boot, 32, 32 + fat_sectors + data_clusters);
+    boot
 }
 
 fn write_u16(sector: &mut [u8; 512], offset: usize, value: u16) {
