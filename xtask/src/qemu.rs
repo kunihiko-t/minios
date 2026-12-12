@@ -2246,7 +2246,7 @@ const USER_SHELL_LAST_LINE_OVER_LIMIT: [u8; USER_SHELL_LINE_MAX + 1] =
 
 /// user-shell検査でshellへ送るscript。Stdin frame 1個ずつの中身で、
 /// 1 frameに2行を詰めた場合と、1行を2 frameへ分けた場合を含める。
-const USER_SHELL_SCRIPT: [&[u8]; 97] = [
+const USER_SHELL_SCRIPT: [&[u8]; 100] = [
     b"echo hello world\ncat HELLO.TXT\n",
     b"cat HELLO",
     b".TXT | wc\n",
@@ -2259,6 +2259,12 @@ const USER_SHELL_SCRIPT: [&[u8]; 97] = [
     b"wc < HELLO.TXT\n",
     // file引数の合計は、fileごとの行数、単語数、byte数の和になる。
     b"wc HELLO.TXT DOCS/NOTE.TXT\n",
+    // `-l`、`-w`、`-c`は出す数を選ぶ。1語へまとめても分けてもよく、順は常に行数、単語数、byte数。
+    b"wc -l DOCS/LINES.TXT; wc -cw HELLO.TXT; wc -c -l < DOCS/NOTE.TXT\n",
+    // `ls`は1行1件で書くため、`BIN`のtoolの数を数えられる。
+    b"ls /BIN | wc -l\n",
+    // 読めない引数は使い方を出して2で終わる。`--`の後ろの語は`-`で始まってもfileの名前になる。
+    b"wc -x; echo $?; wc -- -l; echo $?\n",
     b"echo a b c | cat | wc\n",
     // shellを含めprocess tableの上限8個ちょうどを使う7段と、8段の拒否。
     b"echo a b c | cat | cat | cat | cat | cat | wc\n",
@@ -2465,6 +2471,26 @@ fn user_shell_expected_frames() -> Vec<Vec<u8>> {
         exit(),
         // wc HELLO.TXT DOCS/NOTE.TXT
         stdout(b"2 6 35\n"),
+        exit(),
+        // wc -l DOCS/LINES.TXT; wc -cw HELLO.TXT; wc -c -l < DOCS/NOTE.TXT
+        stdout(b"100\n"),
+        exit(),
+        stdout(b"3 18\n"),
+        exit(),
+        stdout(b"1 17\n"),
+        exit(),
+        // ls /BIN | wc -l：`wc`は`ls`の終了後にEOFを読む。
+        exit(),
+        stdout(format!("{}\n", crate::guest::SHELL_TOOLS.len()).as_bytes()),
+        exit(),
+        // wc -x; echo $?; wc -- -l; echo $?
+        control_frame(FrameKind::Stderr, b"usage: wc [-l] [-w] [-c] [file...]\n"),
+        control_frame(FrameKind::Exit, &2u32.to_le_bytes()),
+        stdout(b"2\n"),
+        exit(),
+        control_frame(FrameKind::Stderr, b"wc: -l: cannot open (errno -2)\n"),
+        control_frame(FrameKind::Exit, &1u32.to_le_bytes()),
+        stdout(b"1\n"),
         exit(),
         // echo a b c | cat | wc
         exit(),

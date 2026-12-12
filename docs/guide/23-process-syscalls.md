@@ -169,7 +169,10 @@ pathを受けるsyscallは[`kernel/src/path.rs`](../../kernel/src/path.rs)の`re
 shellはcommandを`/BIN/NAME.ELF`という絶対pathへ解決するので、作業directoryを変えてもtoolは見つかります。
 `cd`と`pwd`は1段のcommandでredirect（`2>`や`>&2`も含む）がない場合だけbuilt-inとして扱います。
 起動されるtoolは[`cat.rs`](../../guest/src/bin/cat.rs)、[`wc/main.rs`](../../guest/src/bin/wc/main.rs)、[`echo.rs`](../../guest/src/bin/echo.rs)と、file操作の[`ls.rs`](../../guest/src/bin/ls.rs)、[`mkdir.rs`](../../guest/src/bin/mkdir.rs)、[`rmdir.rs`](../../guest/src/bin/rmdir.rs)、[`rm.rs`](../../guest/src/bin/rm.rs)、[`mv.rs`](../../guest/src/bin/mv.rs)、[`cp/main.rs`](../../guest/src/bin/cp/main.rs)、実時刻を出す[`date.rs`](../../guest/src/bin/date.rs)、指定した秒数だけ待つ[`sleep.rs`](../../guest/src/bin/sleep.rs)、process一覧を出す[`ps.rs`](../../guest/src/bin/ps.rs)、先頭の行だけを出す[`head/main.rs`](../../guest/src/bin/head/main.rs)、末尾の行だけを出す[`tail/main.rs`](../../guest/src/bin/tail/main.rs)、行を並べ替える[`sort/main.rs`](../../guest/src/bin/sort/main.rs)、文字列を含む行を選ぶ[`grep/main.rs`](../../guest/src/bin/grep/main.rs)です。
-`wc`は引数のfile（なければstdin）の行数、単語数、byte数の合計を1行で出します。単語はfileの境界をまたがないため、合計はfileごとの数の和です。数え方は[`count.rs`](../../guest/src/bin/wc/count.rs)へ分けてあり、`syntax.rs`と同じくhost上の`cargo test -p minios-guest --lib`が検査します。
+`wc [-l] [-w] [-c] [file...]`は引数のfile（なければstdin）の行数、単語数、byte数の合計を1行で出します。単語はfileの境界をまたがないため、合計はfileごとの数の和です。
+`-l`、`-w`、`-c`を付けると、行数、単語数、byte数のうち選んだ数だけを出します。
+`-cw`のように1語へまとめても構わず、flagを書いた順に関係なく、数は行数、単語数、byte数の順に並びます。
+引数の読み方と数え方は[`count.rs`](../../guest/src/bin/wc/count.rs)へ分けてあり、`syntax.rs`と同じくhost上の`cargo test -p minios-guest --lib`が検査します。
 `head [-n lines] [file...]`は引数のfile（なければstdin）の先頭`lines`行（既定は10行）を出し、fileが2個以上なら各fileの前に`==> 名前 <==`の見出しを付けます。必要な行を出したら残りは読みません。引数の読み方は`tail`と共有する[`options.rs`](../../guest/src/bin/head/options.rs)へ、行の切り出しは[`lines.rs`](../../guest/src/bin/head/lines.rs)へ分けてあり、どちらも`cargo test -p minios-guest --lib`が検査します。
 `tail [-n lines] [file...]`は同じ引数を取り、最後の`lines`行を出します。
 最後の行は入力の終わりまで決まらないため、`head`と違って入力をEOFまで読みます。
@@ -363,6 +366,9 @@ cat out.txt
 ls -l HELLO.TXT out.txt DOCS/NOTE.TXT
 wc < HELLO.TXT
 wc HELLO.TXT DOCS/NOTE.TXT
+wc -l DOCS/LINES.TXT; wc -cw HELLO.TXT; wc -c -l < DOCS/NOTE.TXT
+ls /BIN | wc -l
+wc -x; echo $?; wc -- -l; echo $?
 echo a b c | cat | wc
 echo a b c | cat | cat | cat | cat | cat | wc
 echo a | cat | cat | cat | cat | cat | cat | wc
@@ -454,7 +460,11 @@ nosuch
 x…x（xを257個並べ、改行のないままEOFになる最終行）
 ```
 
-標準出力には`hello world`、`hello from virtio`、`1 3 18`、`redirected`、`ls -l`の3行、`1 3 18`、`2 6 35`、`1 3 6`、`1 3 6`が順に届きます。
+標準出力には`hello world`、`hello from virtio`、`1 3 18`、`redirected`、`ls -l`の3行、`1 3 18`、`2 6 35`が順に届きます。
+続いて`wc -l`が`LINES.TXT`の行数の`100`を、`wc -cw`が単語数とbyte数の`3 18`を、`wc -c -l`が行数とbyte数の`1 17`を出します。
+flagを書いた順に関係なく、数は行数、単語数、byte数の順に並びます。
+`ls /BIN | wc -l`は`BIN`のtoolの数の`17`を出し、読めない引数の`wc -x`と、開けないfileを渡した`wc -- -l`の後の`echo $?`は`2`と`1`を出します。
+その後に、pipelineの`wc`が出す`1 3 6`と`1 3 6`が届きます。
 続いて`head`が出す`line 001`と`line 002`、`hello from virtio`、見出しを付けた`hello from virtio`と`note inside docs`、pipelineの`head`が出す`line 001`と`line 002`、`echo $?`の`0`、`ls -l DOCS BIN`の1行目が届きます。
 `tail`は`line 091`から`line 100`までの10行、pipelineの`tail -n 2`が出す`line 099`と`line 100`、見出しを付けた`line 100`と`note inside docs`を出し、開けないfileがあった後の`echo $?`は`1`を出します。
 出す行が無い`tail -n 0`は、長さ0のStdout frameも書かずに終わります。
@@ -479,7 +489,7 @@ commentだけの行は何も起動せず、`echo a#b # trailing comment`は`a#b`
 引用符で囲んだ`'echo $0 $# $2 $3 $1'`は外のshellでは置き換わらずにそのまま`a.sh`へ書かれ、`sh a.sh x 'y z'`は無い`$3`を除いた`a.sh 2 y z x`を出します。
 `$1`へredirectする`b.sh`は、`got.txt`へ書いた`hi`を続く`cat`で読み戻させ、`$1`の無い実行では`echo $?`が`2`を出します。
 その後に`saved`、`quoted words`、`a | b`が順に届き、日本語の名前で作った`メモ.txt`を含むrootの一覧と`こんにちは`、`cp`で写した`copy.txt`と`DOCS/copy.txt`がそれぞれ出す`hello from virtio`、`cp nosuch.txt`の後の`echo $?`の`1`、続いて`pwd`の`/work`、作業directoryを一覧する`ls`の`saved.notes`、`saved`、`cd ..`の後の`pwd`の`/`、片付け後の`ls`が出すrootの一覧、`rm`の終了statusを出す`echo $?`の`1`、`yes`、`a`、`b`、`a;b && c $?`、backgroundの`sleep`より先に終わる`now`、killした`sleep`の終了code`75`が届きます。
-標準エラーには、8段のpipelineへの`sh: too many commands in a pipeline (max 7)`、`head -n x`への`usage: head [-n lines] [file...]`（終了code 2）、開けないfileを渡した`tail`への`tail: nosuch.txt: cannot open (errno -2)`（終了code 1）、行数の無い`tail -n`への`usage: tail [-n lines] [file...]`（終了code 2）、`grep x nosuch.txt`への`grep: nosuch.txt: cannot open (errno -2)`（終了code 2）、patternの無い`grep`への`usage: grep [-v] pattern [file...]`（終了code 2）、上限を超える入力への`sort: input exceeds 65536 bytes`（終了code 2）、開けないfileを渡した`sort`への`sort: nosuch.txt: cannot open (errno -2)`（終了code 2）、読めない引数の`sort -x`への`usage: sort [-r] [-u] [file...]`（終了code 2）、`>&2`を付けた`echo`の`to stderr`、展開で語が上限を超えた`echo /BIN/* /BIN/*`への`sh: too many arguments after expansion`、存在しないscriptへの`sh: nosuch.sh: cannot open (errno -2)`（終了code 127）、redirect先の`$1`が無い`sh b.sh`への`sh: ambiguous redirect`（終了code 2）、閉じていない引用符への`sh: unterminated quote`、257 byteの行への`sh: line too long (max 256 bytes)`、`cp nosuch.txt copy.txt`への`cp: nosuch.txt: cannot open (errno -2)`（終了code 1）、引数の無い`cp`への`usage: cp <from> <to>`（終了code 2）、存在しないdirectoryへの`sh: cd: nosuchdir: cannot change directory (errno -2)`、`rm nosuch.txt`の`rm: nosuch.txt: cannot remove (errno -2)`（終了code 1）、`cd / &`への`sh: cd: built-in commands cannot run in the background`、`sh: nosuch: not found (errno -2)`、改行のないままEOFになる257 byteの最終行への2回目の`sh: line too long (max 256 bytes)`が届きます。
+標準エラーには、読めない引数の`wc -x`への`usage: wc [-l] [-w] [-c] [file...]`（終了code 2）、`--`の後ろの`-l`をfileの名前として開けなかった`wc`への`wc: -l: cannot open (errno -2)`（終了code 1）、8段のpipelineへの`sh: too many commands in a pipeline (max 7)`、`head -n x`への`usage: head [-n lines] [file...]`（終了code 2）、開けないfileを渡した`tail`への`tail: nosuch.txt: cannot open (errno -2)`（終了code 1）、行数の無い`tail -n`への`usage: tail [-n lines] [file...]`（終了code 2）、`grep x nosuch.txt`への`grep: nosuch.txt: cannot open (errno -2)`（終了code 2）、patternの無い`grep`への`usage: grep [-v] pattern [file...]`（終了code 2）、上限を超える入力への`sort: input exceeds 65536 bytes`（終了code 2）、開けないfileを渡した`sort`への`sort: nosuch.txt: cannot open (errno -2)`（終了code 2）、読めない引数の`sort -x`への`usage: sort [-r] [-u] [file...]`（終了code 2）、`>&2`を付けた`echo`の`to stderr`、展開で語が上限を超えた`echo /BIN/* /BIN/*`への`sh: too many arguments after expansion`、存在しないscriptへの`sh: nosuch.sh: cannot open (errno -2)`（終了code 127）、redirect先の`$1`が無い`sh b.sh`への`sh: ambiguous redirect`（終了code 2）、閉じていない引用符への`sh: unterminated quote`、257 byteの行への`sh: line too long (max 256 bytes)`、`cp nosuch.txt copy.txt`への`cp: nosuch.txt: cannot open (errno -2)`（終了code 1）、引数の無い`cp`への`usage: cp <from> <to>`（終了code 2）、存在しないdirectoryへの`sh: cd: nosuchdir: cannot change directory (errno -2)`、`rm nosuch.txt`の`rm: nosuch.txt: cannot remove (errno -2)`（終了code 1）、`cd / &`への`sh: cd: built-in commands cannot run in the background`、`sh: nosuch: not found (errno -2)`、改行のないままEOFになる257 byteの最終行への2回目の`sh: line too long (max 256 bytes)`が届きます。
 pipelineでconsoleへ書くのは最後のcommandだけで、そのcommandは前段が全員終了してwrite端が消えた後にEOFを読んでから出力します。
 このため前段のExit frameは必ず最後のcommandの出力より前に並び、harnessはframe列を完全一致で照合できます。
 前段より先に終わる`head`では順序が逆になり、`head`の出力とExit frameの後に、`EPIPE`を受け取った書き手の終了code 141のExit frameが並びます。
