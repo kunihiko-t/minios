@@ -61,10 +61,11 @@ pub const GUEST_PS: &str = "minios-guest-ps";
 pub const GUEST_HEAD: &str = "minios-guest-head";
 pub const GUEST_TAIL: &str = "minios-guest-tail";
 pub const GUEST_SORT: &str = "minios-guest-sort";
+pub const GUEST_UNIQ: &str = "minios-guest-uniq";
 pub const GUEST_GREP: &str = "minios-guest-grep";
 /// user shellの`BIN/`へ置くtool。`(disk上のpath, guest bin名)`。shell自身も
 /// `BIN/SH.ELF`として置き、`sh FILE`でscriptを実行できるようにする。
-pub const SHELL_TOOLS: [(&str, &str); 17] = [
+pub const SHELL_TOOLS: [(&str, &str); 18] = [
     ("BIN/CAT.ELF", GUEST_CAT),
     ("BIN/WC.ELF", GUEST_WC),
     ("BIN/ECHO.ELF", GUEST_ECHO),
@@ -80,6 +81,7 @@ pub const SHELL_TOOLS: [(&str, &str); 17] = [
     ("BIN/HEAD.ELF", GUEST_HEAD),
     ("BIN/TAIL.ELF", GUEST_TAIL),
     ("BIN/SORT.ELF", GUEST_SORT),
+    ("BIN/UNIQ.ELF", GUEST_UNIQ),
     ("BIN/GREP.ELF", GUEST_GREP),
     ("BIN/SH.ELF", GUEST_SH),
 ];
