@@ -478,3 +478,39 @@ fn cloexec_resets_on_dup2_close_and_reuse() {
     assert_eq!(again, reused);
     assert_eq!(table.get(pid).unwrap().cloexec(again), Ok(false));
 }
+
+// Catches an open file table smaller than the fd slots of every process:
+// each slot, the console fds included, may point at a description of its
+// own, so opening a file must never run out of descriptions while the
+// process still has a free fd slot.
+#[test]
+fn every_fd_slot_of_every_process_can_hold_its_own_description() {
+    use minios_abi::syscall::{EMFILE, FIRST_FILE_FD, MAX_OPEN_FILES};
+
+    let mut fixture = SpawnFixture::new();
+    let mut table = ProcessTable::new();
+    let mut opened = 0u32;
+    for index in 0..MAX_PROCS as u32 {
+        let pid = table.insert(fixture.spawn("fd-full")).expect("insert");
+        // console fdも、それぞれ専用の記述を指すfdで置き換える。
+        for console in 0..FIRST_FILE_FD {
+            let fd = open(&mut table, pid, FileDesc::for_test(index, opened), false);
+            opened += 1;
+            let process = table.get_mut(pid).unwrap();
+            process.dup2(fd, console).expect("dup2 onto a console fd");
+            assert!(process.close_fd(fd));
+        }
+        for _ in 0..MAX_OPEN_FILES {
+            open(&mut table, pid, FileDesc::for_test(index, opened), false);
+            opened += 1;
+        }
+        // 断るのはfd tableが埋まったときだけである。
+        assert_eq!(
+            table.alloc_file_fd(pid, FileDesc::for_test(index, opened), false),
+            Err(EMFILE)
+        );
+    }
+    let live = table.live_files().iter().filter(|&&live| live).count();
+    assert_eq!(live, MAX_PROCS * FD_TABLE_LEN);
+    assert_eq!(opened as usize, live);
+}
