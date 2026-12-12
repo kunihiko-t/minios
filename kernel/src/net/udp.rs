@@ -136,18 +136,70 @@ mod tests {
         assert!(parse_datagram(GUEST, GATEWAY, &buf[..len]).is_some());
     }
 
+    // Catches parse_datagram trusting a length it should refuse. The checksum
+    // field of each bad copy is 0, which skips verification, so the length
+    // check alone has to refuse it before the payload is sliced.
     #[test]
     fn parse_datagram_rejects_length_mismatches() {
         let mut buf = [0u8; 64];
         let len = encode_datagram(&mut buf, GUEST, GATEWAY, 1, 2, b"ab").expect("fits");
+        buf[6..8].fill(0);
         // headerのlenが実packetより大きい。
-        buf[5] = 100;
+        buf[4..6].copy_from_slice(&100u16.to_be_bytes());
         assert!(parse_datagram(GUEST, GATEWAY, &buf[..len]).is_none());
-        // header以下のlen。
-        buf[5] = UDP_HEADER_LEN as u8 - 1;
-        buf[4] = 0;
+        // header未満のlen。
+        buf[4..6].copy_from_slice(&(UDP_HEADER_LEN as u16 - 1).to_be_bytes());
         assert!(parse_datagram(GUEST, GATEWAY, &buf[..len]).is_none());
         // packet自体が短い。
         assert!(parse_datagram(GUEST, GATEWAY, &buf[..4]).is_none());
+    }
+
+    // Catches parse_datagram refusing datagrams it must take: one with no
+    // data (a bare 8-byte header), and one whose header length is shorter
+    // than the IP payload, where the bytes after the length are not data.
+    #[test]
+    fn parse_datagram_accepts_empty_and_trailing_byte_datagrams() {
+        let mut buf = [0u8; 64];
+        let len = encode_datagram(&mut buf, GUEST, GATEWAY, 1, 2, &[]).expect("fits");
+        assert_eq!(len, UDP_HEADER_LEN);
+        let datagram = parse_datagram(GUEST, GATEWAY, &buf[..len]).expect("an empty datagram");
+        assert!(datagram.data.is_empty());
+
+        let len = encode_datagram(&mut buf, GUEST, GATEWAY, 1, 2, b"ab").expect("fits");
+        let datagram =
+            parse_datagram(GUEST, GATEWAY, &buf[..len + 3]).expect("trailing bytes are ignored");
+        assert_eq!(datagram.data, b"ab");
+    }
+
+    // Catches off-by-one size checks in encode_datagram: a buffer exactly as
+    // long as the datagram is enough and one byte less is refused, and the
+    // largest datagram the 16-bit length can describe is built while one
+    // byte more is refused.
+    #[test]
+    fn encode_datagram_fits_exact_buffers_and_the_largest_length() {
+        let mut exact = [0u8; UDP_HEADER_LEN + 2];
+        assert_eq!(
+            encode_datagram(&mut exact, GUEST, GATEWAY, 1, 2, b"ab"),
+            Some(UDP_HEADER_LEN + 2)
+        );
+        let mut short = [0u8; UDP_HEADER_LEN + 1];
+        assert_eq!(
+            encode_datagram(&mut short, GUEST, GATEWAY, 1, 2, b"ab"),
+            None
+        );
+
+        let max = usize::from(u16::MAX);
+        let mut big = std::vec![0u8; max + 1];
+        let largest = std::vec![0u8; max - UDP_HEADER_LEN];
+        assert_eq!(
+            encode_datagram(&mut big, GUEST, GATEWAY, 1, 2, &largest),
+            Some(max)
+        );
+        assert_eq!(u16::from_be_bytes([big[4], big[5]]), u16::MAX);
+        let too_large = std::vec![0u8; max - UDP_HEADER_LEN + 1];
+        assert_eq!(
+            encode_datagram(&mut big, GUEST, GATEWAY, 1, 2, &too_large),
+            None
+        );
     }
 }

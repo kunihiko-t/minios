@@ -154,9 +154,19 @@ pub fn parse_packet(packet: &[u8]) -> Option<Ipv4Packet<'_>> {
 mod tests {
     extern crate std;
     use super::*;
+    use std::vec::Vec;
 
     const SRC: [u8; 4] = [10, 0, 2, 15];
     const DST: [u8; 4] = [10, 0, 2, 2];
+
+    /// headerのchecksumを計算し直す。不正なpacketを、checksumではなく
+    /// 検査したい欠陥で拒まれる形にするために使う。
+    fn with_checksum(mut packet: Vec<u8>) -> Vec<u8> {
+        packet[10..12].fill(0);
+        let sum = checksum(&packet[..IPV4_HEADER_LEN]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        packet
+    }
 
     #[test]
     fn checksum_folds_the_ones_complement_sum() {
@@ -247,6 +257,9 @@ mod tests {
         assert_eq!(config.next_hop([10, 0, 2, 16]), Some([10, 0, 2, 2]));
     }
 
+    // Catches parse_packet accepting a malformed packet. Each malformed copy
+    // gets its header checksum recomputed, so it is refused for its own
+    // defect and not merely because the checksum no longer adds up.
     #[test]
     fn parse_packet_rejects_malformed_packets() {
         let payload = [1u8, 2, 3];
@@ -255,19 +268,82 @@ mod tests {
         // version/IHL違い。
         let mut bad = buf[..len].to_vec();
         bad[0] = 0x46;
-        assert!(parse_packet(&bad).is_none());
+        assert!(parse_packet(&with_checksum(bad)).is_none());
         // checksumを壊す。
         let mut bad = buf[..len].to_vec();
         bad[12] ^= 0xff;
         assert!(parse_packet(&bad).is_none());
-        // fragment flag。
-        let mut bad = buf[..len].to_vec();
-        bad[7] = 1; // offset=1
-        assert!(parse_packet(&bad).is_none());
-        // 短いpacketと切り詰められたtotal_len。
+        // fragment offsetとMF flag。
+        for flags in [0x0001u16, 0x2000] {
+            let mut bad = buf[..len].to_vec();
+            bad[6..8].copy_from_slice(&flags.to_be_bytes());
+            assert!(parse_packet(&with_checksum(bad)).is_none(), "{flags:#06x}");
+        }
+        // headerの先頭すら読めない短さと、header未満の長さ。
+        assert!(parse_packet(&buf[..2]).is_none());
         assert!(parse_packet(&buf[..IPV4_HEADER_LEN - 1]).is_none());
-        let mut bad = buf[..len].to_vec();
-        bad[3] = (IPV4_HEADER_LEN - 1) as u8;
-        assert!(parse_packet(&bad).is_none());
+        // headerより短いtotal_lenと、届いたbyte数より長いtotal_len。
+        for total_len in [IPV4_HEADER_LEN - 1, len + 1] {
+            let mut bad = buf[..len].to_vec();
+            bad[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            assert!(parse_packet(&with_checksum(bad)).is_none(), "{total_len}");
+        }
+    }
+
+    // Catches parse_packet refusing packets it must take: a bare header with
+    // no payload, a packet followed by the padding a short Ethernet frame
+    // carries, and a packet with only the don't-fragment flag set.
+    #[test]
+    fn parse_packet_accepts_bare_padded_and_dont_fragment_packets() {
+        let mut buf = [0u8; 64];
+        let len = encode_packet(&mut buf, SRC, DST, PROTO_UDP, &[]).expect("fits");
+        assert_eq!(len, IPV4_HEADER_LEN);
+        let packet = parse_packet(&buf[..len]).expect("a bare header parses");
+        assert!(packet.payload.is_empty());
+
+        let len = encode_packet(&mut buf, SRC, DST, PROTO_UDP, &[7, 8]).expect("fits");
+        // 60 byteのEthernet frameへ収めるための0のpad。payloadはtotal_lenまで。
+        let packet = parse_packet(&buf[..len + 18]).expect("a padded packet parses");
+        assert_eq!(packet.payload, &[7, 8]);
+
+        // DF（0x4000）はfragmentではない。Linuxは多くのpacketに立てる。
+        let mut dont_fragment = buf[..len].to_vec();
+        dont_fragment[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        let dont_fragment = with_checksum(dont_fragment);
+        let packet = parse_packet(&dont_fragment).expect("a DF packet parses");
+        assert_eq!(packet.payload, &[7, 8]);
+    }
+
+    // Catches off-by-one size checks in encode_packet: a buffer exactly as
+    // long as the packet is enough and one byte less is refused, and the
+    // largest packet the 16-bit total length can describe is built while one
+    // byte more is refused.
+    #[test]
+    fn encode_packet_fits_exact_buffers_and_the_largest_total_length() {
+        let payload = [0xab; 4];
+        let mut exact = [0u8; IPV4_HEADER_LEN + 4];
+        assert_eq!(
+            encode_packet(&mut exact, SRC, DST, PROTO_UDP, &payload),
+            Some(IPV4_HEADER_LEN + 4)
+        );
+        let mut short = [0u8; IPV4_HEADER_LEN + 3];
+        assert_eq!(
+            encode_packet(&mut short, SRC, DST, PROTO_UDP, &payload),
+            None
+        );
+
+        let max = usize::from(u16::MAX);
+        let mut big = std::vec![0u8; max + 1];
+        let largest = std::vec![0u8; max - IPV4_HEADER_LEN];
+        assert_eq!(
+            encode_packet(&mut big, SRC, DST, PROTO_UDP, &largest),
+            Some(max)
+        );
+        assert_eq!(u16::from_be_bytes([big[2], big[3]]), u16::MAX);
+        let too_large = std::vec![0u8; max - IPV4_HEADER_LEN + 1];
+        assert_eq!(
+            encode_packet(&mut big, SRC, DST, PROTO_UDP, &too_large),
+            None
+        );
     }
 }
