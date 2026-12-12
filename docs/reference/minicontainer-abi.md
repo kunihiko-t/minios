@@ -160,7 +160,7 @@ syscall番号は`a7`、引数は`a0..a5`、戻り値は`a0`へ置きます。
 | 4 | `read_file` | `a0=path pointer`、`a1=path length`、`a2=buffer pointer`、`a3=buffer length` | `path`はUTF-8のFAT32パスで256 byte以下。戻り値は読んだbyte数。fileがbufferより長い場合は先頭で打ち切る |
 | 5 | `open` | `a0=path pointer`、`a1=path length` | `path`はUTF-8のFAT32パスで256 byte以下。戻り値は3以上のread-only file descriptorか負のerrno。processごとにfd 0、1、2とは別に最大16個まで開ける |
 | 6 | `close` | `a0=fd` | fd 0、1、2を含むfdのslotを空ける。戻り値は0か負のerrno |
-| 7 | `create` | `a0=path pointer`、`a1=path length` | `open`と同じpath規約で、fileが無ければ作成し、writableなfile descriptorを返す。最終要素が8.3名へ正規化できなければLFNで作る |
+| 7 | `create` | `a0=path pointer`、`a1=path length` | `open`と同じpath規約で、fileが無ければ作成し、あれば長さ0へ切り詰めて、writableなfile descriptorを返す。最終要素が8.3名へ正規化できなければLFNで作る |
 | 8 | `unlink` | `a0=path pointer`、`a1=path length` | `open`と同じpath規約で、fileを削除する。戻り値は0か負のerrno |
 | 9 | `lseek` | `a0=fd`、`a1=offset（符号付き）`、`a2=whence` | fdのoffsetを`whence`（0=file先頭、1=現在offset、2=file末尾）基準の`offset`へ更新する。戻り値は新しいoffsetか負のerrno |
 | 10 | `pread` | `a0=fd`、`a1=pointer`、`a2=length`、`a3=offset` | fileの`offset` byte目から読む。fdが保持するoffsetは動かさない。戻り値はbyte数、EOFは0 |
@@ -205,7 +205,8 @@ pathを受けるsyscallはどれも、`/`で始まるpathをroot directoryから
 作業directoryは`chdir`で変え、`getcwd`で読みます。`spawn`したchildは呼び出し側の作業directoryを引き継ぎ、`exec`は作業directoryを変えません。
 `open`は`read_file`と同じpath規約で、成功するとfileをread-onlyの`fd`へ結び付けます。
 `open`、`create`、`pipe`は、fd 0、1、2が空いていても使わず、`FIRST_FILE_FD`（3）以上で最小の空きslotを割り当てます。
-`create`はfileが存在しなければentryを親directoryへ追加し、存在すればそのfileをwritableに開きます。8.3形へ正規化できる名前は大文字の8.3名だけで作り、baseと拡張子のそれぞれが小文字だけならentryのbyte 12（`NTRes`）の印（base `0x08`、拡張子`0x10`）で小文字として一覧に出します。それ以外の名前（空白を含む、拡張子が4文字以上、`Readme.txt`のようにbaseか拡張子の中で大小が混ざるなど）はVFATのLFN record列と、`README.TXT`や`LONGFI~1.TXT`のような重複しない8.3 aliasで作ります。既存entryとの照合は、8.3名なら正規化した8.3名で、LFNなら表示名の大小文字を無視して行います。長い名前には日本語など基本多言語面（BMP、U+FFFFまで）の文字を使え、LFN recordへUCS-2で書きます。このとき8.3 aliasでは8.3名に使えない文字が`_`に置き替わります（`メモ.txt`は`__~1.TXT`）。FATが名前に禁じる`" * : < > ? |`を含む名前、制御文字やBMP外の文字（絵文字など）を含む名前、末尾が空白か`.`の長い名前は`EINVAL`です。
+`create`はfileが存在しなければentryを親directoryへ追加し、存在すればPOSIXの`O_TRUNC`と同じくそのfileを長さ0へ切り詰め、cluster chainを解放してからwritableに開きます。8.3形へ正規化できる名前は大文字の8.3名だけで作り、baseと拡張子のそれぞれが小文字だけならentryのbyte 12（`NTRes`）の印（base `0x08`、拡張子`0x10`）で小文字として一覧に出します。それ以外の名前（空白を含む、拡張子が4文字以上、`Readme.txt`のようにbaseか拡張子の中で大小が混ざるなど）はVFATのLFN record列と、`README.TXT`や`LONGFI~1.TXT`のような重複しない8.3 aliasで作ります。既存entryとの照合は、8.3名なら正規化した8.3名で、LFNなら表示名の大小文字を無視して行います。長い名前には日本語など基本多言語面（BMP、U+FFFFまで）の文字を使え、LFN recordへUCS-2で書きます。このとき8.3 aliasでは8.3名に使えない文字が`_`に置き替わります（`メモ.txt`は`__~1.TXT`）。FATが名前に禁じる`" * : < > ? |`を含む名前、制御文字やBMP外の文字（絵文字など）を含む名前、末尾が空白か`.`の長い名前は`EINVAL`です。
+既存fileへの`create`は、同じfileを指す他のfd（他processのものを含む）を失効させず、長さ0のfileを指すものとして残します。それらのfdのoffsetは変わらず、`read`はEOFとして0を返し、offsetが0より大きいwritable fdの`write`は穴あき書き込みとして`EINVAL`です。各fdは自分の位置記述子を持つため、切り詰めた後に別のfdで書いた内容は、開き直すまで見えません。切り詰めるfileのcluster chainが壊れている場合は、entryもFATも変えずに`EIO`を返します。
 file fdへの`read`と`write`は現在のoffsetから行い、処理した分だけoffsetを進めます。
 fdはread専用（`open`由来）またはwrite専用（`create`由来）のどちらかであり、writable fdへの`read`とread-only fdへの`write`は`EBADF`を返します。
 `write`のoffsetがfile sizeを越える場合は穴あき書き込みになるため`EINVAL`を返します。size以内なら上書きと末尾への追記ができます。
@@ -218,7 +219,7 @@ fdはread専用（`open`由来）またはwrite専用（`create`由来）のど�
 `dup2`は`oldfd`のentryを`newfd`へ複製します。`oldfd`が空いている場合と、どちらかがfd table（0から`FD_TABLE_LEN - 1`、現在は18）の範囲外の場合は`EBADF`で、何も変えません。`oldfd == newfd`は開いていれば何もせず`newfd`を返します。
 それ以外では、まず`newfd`を`close`と同じく閉じます。閉じたのがpipe端なら、そのpipeを待つprocessをwakeしてEOFや`EPIPE`を再判定させます。
 複製したpipe端は独立したlive端として数えるため、EOFと`EPIPE`は同じpipeを指す端がすべて閉じてから起きます。
-file entryは位置記述子とoffsetごとcopyするため、POSIXと異なり`dup2`後の2個のfdはoffsetを共有しません。片方の`read`/`write`/`lseek`はもう片方のoffsetを動かしません。`unlink`による失効と`rename`による追従は、複製したfdにも同じく働きます。
+file entryは位置記述子とoffsetごとcopyするため、POSIXと異なり`dup2`後の2個のfdはoffsetを共有しません。片方の`read`/`write`/`lseek`はもう片方のoffsetを動かしません。`unlink`による失効、`rename`による追従、`create`による切り詰めは、複製したfdにも同じく働きます。
 `unlink`はdir entryとそれに続く長い名前のrecord列を削除し、fileのcluster chainを解放します。directoryには使えず、`EISDIR`を返します。
 POSIXと異なり、削除したentryを指すfdはどのprocessのものも即座に失効し、以後の`read`/`write`/`close`は`EBADF`を返します。これはclusterを即座に解放するために必要な規約です。
 `rename`はfileまたはdirectoryを別のpathへ移します。同一directory内では名前の変更、別directoryを指定した場合は移動になります。新しい名前は`create`と同じ規約で8.3名かLFNになります。LFNの名前へのrenameは、同じdirectory内でもentryをdirectoryの末尾へ置き直すため、entryの物理位置が変わり、開いているfdは移動と同じく新しい位置へ追従します。

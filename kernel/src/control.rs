@@ -116,7 +116,9 @@ impl ControlSource for UartControlSource<'_> {
     }
 
     /// guestの`create`を遅延mount済みのstorage sessionへ委譲し、
-    /// writableなfdを割り当てる。
+    /// writableなfdを割り当てる。既存fileはsessionが長さ0へ切り詰めて
+    /// chainを解放するため、同じentryを開いている全processのfdも長さ0へ
+    /// 揃えてから新しいfdを割り当てる。
     #[cfg(target_arch = "riscv64")]
     fn create_file(&mut self, path: &str) -> Result<usize, isize> {
         // 相対pathは現在processの作業directory基準で解決する。
@@ -126,6 +128,9 @@ impl ControlSource for UartControlSource<'_> {
             // Safety: dispatch経由でtrap handlerの実行窓から呼ばれる。
             let session = unsafe { crate::borrow_file_storage() }.map_err(storage_errno)?;
             let desc = session.create_file(path).map_err(fat_errno)?;
+            let (dir_cluster, dir_index) = desc.dir_location();
+            // Safety: 同上。fd tableの走査はこの呼び出し内で完結する。
+            unsafe { crate::truncate_file_fds(dir_cluster, dir_index) };
             // Safety: 同上。借用はこの呼び出し内で完結する。
             unsafe { crate::alloc_file_fd(desc, true) }
         })

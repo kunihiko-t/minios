@@ -186,6 +186,56 @@ fn revoke_file_fds_crosses_process_boundaries() {
     assert!(p1.fd_mut(keep1).is_some());
 }
 
+// Catches create's truncation closing other descriptors or leaving them
+// on the freed chain: every process's fd on the truncated entry must stay
+// open at its offset but see an empty file, while fds on other entries
+// keep their content.
+#[test]
+fn truncate_file_fds_empties_matching_fds_across_processes() {
+    let mut fixture = SpawnFixture::new();
+    let mut table = ProcessTable::new();
+    let mut p0 = fixture.spawn("fd-t0");
+    let mut p1 = fixture.spawn("fd-t1");
+    let content = |cluster, index| FileDesc::for_test(cluster, index).with_content_for_test(7, 600);
+
+    let reader = p0
+        .alloc_fd(content(4, 2), false)
+        .expect("p0 slot must be free");
+    let keep = p0
+        .alloc_fd(content(9, 1), false)
+        .expect("p0 slot must be free");
+    let writer = p1
+        .alloc_fd(content(4, 2), true)
+        .expect("p1 slot must be free");
+    p0.fd_mut(reader)
+        .and_then(FdEntry::file_mut)
+        .expect("fd is live")
+        .set_offset(100);
+    table.insert(p0).expect("insert p0");
+    table.insert(p1).expect("insert p1");
+
+    table.truncate_file_fds(4, 2);
+
+    let p0 = table.get_mut(0).expect("p0 is live");
+    let entry = p0
+        .fd_mut(reader)
+        .and_then(FdEntry::file_mut)
+        .expect("the reader stays open");
+    assert_eq!((entry.desc().size(), entry.offset()), (0, 100));
+    let entry = p0
+        .fd_mut(keep)
+        .and_then(FdEntry::file_mut)
+        .expect("an fd on another entry stays open");
+    assert_eq!(entry.desc().size(), 600);
+    let p1 = table.get_mut(1).expect("p1 is live");
+    let entry = p1
+        .fd_mut(writer)
+        .and_then(FdEntry::file_mut)
+        .expect("the writer stays open");
+    assert!(entry.writable());
+    assert_eq!(entry.desc().size(), 0);
+}
+
 // Catches the fd table outliving its process: a process spawned after a
 // predecessor exited must start with an empty table instead of
 // inheriting the predecessor's descriptors.

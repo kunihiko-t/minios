@@ -84,7 +84,7 @@ pub fn sys_close(fd: usize) -> isize {
     ecall(SyscallNumber::Close, fd, 0, 0, 0)
 }
 
-/// `create`を呼ぶ。戻り値はwritable fdか負のerrno。
+/// `create`を呼ぶ。既存fileは長さ0へ切り詰める。戻り値はwritable fdか負のerrno。
 pub fn sys_create(path: *const u8, path_len: usize) -> isize {
     ecall(SyscallNumber::Create, path as usize, path_len, 0, 0)
 }
