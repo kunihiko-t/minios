@@ -162,16 +162,42 @@ pub struct Params<'a> {
     /// `$!`：最後にbackgroundで起動したprocessのpid。まだ無ければ`None`で、
     /// 語そのものが消える。
     pub last_background: Option<&'a [u8]>,
+    /// `$0`：scriptのpath。stdinを読むshellでは`sh`。
+    pub name: &'a [u8],
+    /// `$1`から`$9`：scriptへ渡した引数。無い番号の語は消える。
+    pub args: &'a [&'a [u8]],
+    /// `$#`：`args`の個数の10進数。
+    pub count: &'a [u8],
 }
 
-/// 構文検査だけに使う、値を問わない特殊parameter。
+impl<'a> Params<'a> {
+    /// 引用符で囲まない語`text`が特殊parameterなら、置き換えた結果を返す。
+    /// 値の無いparameterは`Some(None)`、parameterでない語は`None`である。
+    fn expand(&self, text: &[u8]) -> Option<Option<&'a [u8]>> {
+        Some(match text {
+            b"$?" => Some(self.status),
+            b"$!" => self.last_background,
+            b"$#" => Some(self.count),
+            b"$0" => Some(self.name),
+            &[b'$', digit @ b'1'..=b'9'] => self.args.get(usize::from(digit - b'1')).copied(),
+            _ => return None,
+        })
+    }
+}
+
+/// 構文検査だけに使う特殊parameter。実行時の値で検査の結果が変わらない
+/// よう、どのparameterにも値を持たせる。
 const CHECK_PARAMS: Params<'static> = Params {
     status: b"0",
-    last_background: None,
+    last_background: Some(b"0"),
+    name: b"sh",
+    args: &[b"0", b"0", b"0", b"0", b"0", b"0", b"0", b"0", b"0"],
+    count: b"9",
 };
 
-/// 1行をpipelineへ分解する。空行は`Ok(None)`。引用符で囲まない語`$?`と
-/// `$!`は`params`の値へ置き換える。
+/// 1行をpipelineへ分解する。空行は`Ok(None)`。引用符で囲まない語`$?`、
+/// `$!`、`$#`、`$0`から`$9`は`params`の値へ置き換える。値の無いparameter
+/// の語は消え、redirectのfile名の位置で消えれば`ambiguous redirect`になる。
 pub fn parse<'a>(line: &'a [u8], params: Params<'a>) -> Result<Option<Pipeline<'a>>, &'static str> {
     let empty = Stage {
         argv: [&[]; SPAWN_MAX_ARGC],
@@ -206,13 +232,12 @@ pub fn parse<'a>(line: &'a [u8], params: Params<'a>) -> Result<Option<Pipeline<'
                 redirect = Some(op);
             }
             Token::Word { text, quoted } => {
-                let word = match (quoted, text) {
-                    (false, b"$?") => params.status,
-                    (false, b"$!") => match params.last_background {
-                        Some(pid) => pid,
-                        None => continue,
-                    },
-                    _ => text,
+                let expanded = if quoted { None } else { params.expand(text) };
+                let word = match expanded {
+                    None => text,
+                    Some(Some(value)) => value,
+                    Some(None) if redirect.is_some() => return Err("ambiguous redirect"),
+                    Some(None) => continue,
                 };
                 match redirect.take() {
                     Some(b'<') => {
@@ -635,6 +660,15 @@ mod tests {
         assert_eq!(rejected(&format!("{arguments} x")), "too many arguments");
     }
 
+    /// 対話shellと同じ、backgroundもscriptの引数も無い特殊parameter。
+    const NOTHING: Params<'static> = Params {
+        status: b"0",
+        last_background: None,
+        name: b"sh",
+        args: &[],
+        count: b"0",
+    };
+
     // Catches quoted or partial `$?`/`$!` being replaced, or `$!` leaving an
     // empty argument when nothing has run in the background.
     #[test]
@@ -642,6 +676,7 @@ mod tests {
         let params = Params {
             status: b"3",
             last_background: Some(b"12"),
+            ..NOTHING
         };
         let pipeline = parse(b"echo $? '$?' \"$!\" $! $?x > $?", params)
             .unwrap()
@@ -655,8 +690,45 @@ mod tests {
             )
         );
 
-        let pipeline = parse(b"kill $!", CHECK_PARAMS).unwrap().unwrap();
+        let pipeline = parse(b"kill $!", NOTHING).unwrap().unwrap();
         assert_eq!(shape(&pipeline), (vec![vec!["kill"]], None, None));
+    }
+
+    // Catches `$1`..`$9` reading the wrong argument, a missing argument
+    // leaving an empty word, `$10` being read as `$1` followed by `0`, or a
+    // redirect to a missing argument silently taking the next word.
+    #[test]
+    fn positional_parameters_expand_to_script_arguments() {
+        let params = Params {
+            name: b"a.sh",
+            args: &[b"x", b"y z"],
+            count: b"2",
+            ..NOTHING
+        };
+        let pipeline = parse(b"echo $0 $# $1 $2 $3 '$1' $10 $1x > $1", params)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            shape(&pipeline),
+            (
+                vec![vec!["echo", "a.sh", "2", "x", "y z", "$1", "$10", "$1x"]],
+                None,
+                Some("x")
+            )
+        );
+        assert_eq!(
+            parse(b"echo $0 $# $1", NOTHING).map(|pipeline| shape(&pipeline.unwrap())),
+            Ok((vec![vec!["echo", "sh", "0"]], None, None))
+        );
+        for line in ["echo > $1 extra", "cat < $3", "echo > $!"] {
+            assert_eq!(
+                parse(line.as_bytes(), NOTHING).map(|_| ()),
+                Err("ambiguous redirect"),
+                "{line}"
+            );
+        }
+        // 構文検査は実行時の値に左右されない。
+        assert_eq!(check_list(b"echo hi > $1; cat < $9 > $!"), Ok(()));
     }
 
     // Catches a single `|` being taken as `||`, connectors inside quotes

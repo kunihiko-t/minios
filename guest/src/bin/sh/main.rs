@@ -1,6 +1,6 @@
 //! MiniOS user shell（`SH.ELF`）。
 //!
-//! `sh [-i] [file]`。stdin（file引数があればそのfile）を1行ずつ読み、
+//! `sh [-i] [file [arg...]]`。stdin（file引数があればそのfile）を1行ずつ読み、
 //! `|`で区切った最大7個のcommandをpipelineとして起動する。最初の
 //! commandには`< file`、最後のcommandには`> file`を付けられる。
 //! `"…"`か`'…'`で囲んだ語は空白や演算子を含められる。
@@ -22,7 +22,9 @@
 //! file引数を渡すと、そのfileをscriptとして読む。scriptのfdにはclose-on-execを
 //! 立てるため、childは読まない。childのstdinはshell自身のstdinのままである。
 //! EOFでは最後に実行したcommandの終了statusで終了し、`-i`は無視する。
-//! 開けないfileはstderrへ1行出して127で終了する。
+//! 開けないfileはstderrへ1行出して127で終了する。fileの後ろの引数は
+//! scriptの引数で、引用符で囲まない語`$1`から`$9`がその値へ、`$#`が個数へ、
+//! `$0`がfileのpathへ置き換わる。無い番号の`$N`は語ごと消える。
 //!
 //! 各commandは「dup2してからspawn」で起動する。kernelは`spawn`時に
 //! fd tableを複製するため、shell自身のfd 0/1をpipe端やredirect先へ
@@ -46,7 +48,9 @@
 
 mod syntax;
 
-use minios_abi::syscall::{EINVAL, ENOENT, ENOMEM, FD_TABLE_LEN, MAX_PATH_LEN, STDIN, STDOUT};
+use minios_abi::syscall::{
+    EINVAL, ENOENT, ENOMEM, FD_TABLE_LEN, MAX_PATH_LEN, SPAWN_MAX_ARGC, STDIN, STDOUT,
+};
 use minios_guest::{
     Args, Errno, eprintln,
     fs::{self, File},
@@ -218,8 +222,19 @@ fn run(pipeline: &Pipeline<'_>, jobs: &mut Jobs, background: bool) -> i32 {
     status
 }
 
+/// `$0`、`$1`から`$9`、`$#`の値。起動時に決まり、行ごとには変わらない。
+#[derive(Clone, Copy)]
+struct Positional<'a> {
+    /// `$0`。scriptのpathで、stdinを読むshellでは`sh`。
+    name: &'a [u8],
+    /// `$1`以降。scriptのpathの後ろに渡した引数。
+    args: &'a [&'a [u8]],
+    /// `$#`。`args`の個数の10進数。
+    count: &'a [u8],
+}
+
 /// 1行を実行し、新しい終了statusを返す。構文errorのある行は何も実行しない。
-fn execute_line(line: &[u8], status: i32, jobs: &mut Jobs) -> i32 {
+fn execute_line(line: &[u8], status: i32, jobs: &mut Jobs, positional: Positional<'_>) -> i32 {
     let line = strip_comment(line);
     if let Err(message) = check_list(line) {
         eprintln!("sh: {message}");
@@ -233,7 +248,7 @@ fn execute_line(line: &[u8], status: i32, jobs: &mut Jobs) -> i32 {
         };
         if run_next {
             let background = connector == Some(Connector::Background);
-            status = execute(segment, status, jobs, background);
+            status = execute(segment, status, jobs, background, positional);
         }
         run_next = match connector {
             None | Some(Connector::Then | Connector::Background) => true,
@@ -313,7 +328,13 @@ fn kill_builtin(pids: &[&[u8]]) -> i32 {
 }
 
 /// 1個のpipelineを実行し、新しい終了statusを返す。`background`なら待たない。
-fn execute(line: &[u8], status: i32, jobs: &mut Jobs, background: bool) -> i32 {
+fn execute(
+    line: &[u8],
+    status: i32,
+    jobs: &mut Jobs,
+    background: bool,
+    positional: Positional<'_>,
+) -> i32 {
     let mut digits = [0u8; 11];
     let mut last_digits = [0u8; 11];
     let params = Params {
@@ -321,6 +342,9 @@ fn execute(line: &[u8], status: i32, jobs: &mut Jobs, background: bool) -> i32 {
         last_background: jobs
             .last
             .map(|pid| format_status(pid as i32, &mut last_digits)),
+        name: positional.name,
+        args: positional.args,
+        count: positional.count,
     };
     let pipeline = match parse(line, params) {
         Ok(Some(pipeline)) => pipeline,
@@ -405,16 +429,31 @@ fn report_line_too_long() {
 minios_guest::entry!(main);
 
 fn main(args: Args) -> i32 {
+    // `-i`はscriptのpathより前だけで読み、pathより後ろは全てscriptの引数にする。
+    let mut rest = args.skip(1);
     let mut interactive = false;
     let mut script_path = None;
-    for arg in args.skip(1) {
+    for arg in rest.by_ref() {
         if arg == b"-i" {
             interactive = true;
-        } else if script_path.replace(arg).is_some() {
-            eprintln!("usage: sh [-i] [file]");
-            return SYNTAX_STATUS;
+        } else {
+            script_path = Some(arg);
+            break;
         }
     }
+    // kernelはargvを`SPAWN_MAX_ARGC`個までしか渡さないため、全部収まる。
+    let mut script_args: [&[u8]; SPAWN_MAX_ARGC] = [&[]; SPAWN_MAX_ARGC];
+    let mut argc = 0;
+    for (slot, arg) in script_args.iter_mut().zip(rest) {
+        *slot = arg;
+        argc += 1;
+    }
+    let mut count_digits = [0u8; 11];
+    let positional = Positional {
+        name: script_path.unwrap_or(b"sh"),
+        args: &script_args[..argc],
+        count: format_status(argc as i32, &mut count_digits),
+    };
     // scriptのfileはmainの終わりまで開いておく。childへは渡さない。
     let script = match script_path {
         None => None,
@@ -453,7 +492,9 @@ fn main(args: Args) -> i32 {
         if read == 0 {
             // 改行のない最終行も1行として実行し、上限を超えていれば知らせる。
             match line.finish() {
-                Some(Ok(command)) => status = execute_line(command, status, &mut jobs),
+                Some(Ok(command)) => {
+                    status = execute_line(command, status, &mut jobs, positional);
+                }
                 Some(Err(LineTooLong)) => report_line_too_long(),
                 None => {}
             }
@@ -462,7 +503,9 @@ fn main(args: Args) -> i32 {
         }
         for &byte in &chunk[..read] {
             match line.push(byte) {
-                Some(Ok(command)) => status = execute_line(command, status, &mut jobs),
+                Some(Ok(command)) => {
+                    status = execute_line(command, status, &mut jobs, positional);
+                }
                 Some(Err(LineTooLong)) => report_line_too_long(),
                 None => {}
             }

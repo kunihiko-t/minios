@@ -2215,7 +2215,7 @@ const USER_SHELL_LAST_LINE_OVER_LIMIT: [u8; USER_SHELL_LINE_MAX + 1] =
 
 /// user-shell検査でshellへ送るscript。Stdin frame 1個ずつの中身で、
 /// 1 frameに2行を詰めた場合と、1行を2 frameへ分けた場合を含める。
-const USER_SHELL_SCRIPT: [&[u8]; 62] = [
+const USER_SHELL_SCRIPT: [&[u8]; 68] = [
     b"echo hello world\ncat HELLO.TXT\n",
     b"cat HELLO",
     b".TXT | wc\n",
@@ -2253,6 +2253,15 @@ const USER_SHELL_SCRIPT: [&[u8]; 62] = [
     b"sh f.sh; echo $?\n",
     b"rm f.sh\n",
     b"sh nosuch.sh\n",
+    // fileの後ろの引数は`$1`から`$9`、個数は`$#`、fileのpathは`$0`になる。引用符で
+    // 囲んだ語は外のshellでは置き換わらず、そのままscriptへ書かれる。
+    b"echo 'echo $0 $# $2 $3 $1' > a.sh\n",
+    b"sh a.sh x 'y z'\n",
+    b"echo 'echo hi > $1' > b.sh\n",
+    b"sh b.sh got.txt; cat got.txt\n",
+    // redirect先の`$1`が無ければ何も起動せず、ambiguous redirectで2を返す。
+    b"sh b.sh; echo $?\n",
+    b"rm a.sh b.sh got.txt\n",
     // 8.3へ正規化できない名前はLFNで作られ、同じ名前で読み戻せる。
     b"echo saved > notes.backup\n",
     b"cat notes.backup\n",
@@ -2448,6 +2457,26 @@ fn user_shell_expected_frames() -> Vec<Vec<u8>> {
             b"sh: nosuch.sh: cannot open (errno -2)\n",
         ),
         control_frame(FrameKind::Exit, &127u32.to_le_bytes()),
+        // echo 'echo $0 $# $2 $3 $1' > a.sh
+        exit(),
+        // sh a.sh x 'y z'：無い`$3`は語ごと消える。echoの後に子のshellがEOFで終わる。
+        stdout(b"a.sh 2 y z x\n"),
+        exit(),
+        exit(),
+        // echo 'echo hi > $1' > b.sh
+        exit(),
+        // sh b.sh got.txt; cat got.txt
+        exit(),
+        exit(),
+        stdout(b"hi\n"),
+        exit(),
+        // sh b.sh; echo $?
+        control_frame(FrameKind::Stderr, b"sh: ambiguous redirect\n"),
+        control_frame(FrameKind::Exit, &2u32.to_le_bytes()),
+        stdout(b"2\n"),
+        exit(),
+        // rm a.sh b.sh got.txt
+        exit(),
         // echo saved > notes.backup
         exit(),
         // cat notes.backup
