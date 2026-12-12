@@ -40,6 +40,7 @@ process名はargvを渡せば`argv[0]`、渡さなければpathのbasenameです
 ELFからprocessを組み立てるのは[`Process::spawn`](../../kernel/src/process/mod.rs)です。
 user imageの読み込み、kernel trap stackの確保、`argv`の書き込み、初期`UserContext`の構築を順に行い、途中で失敗すれば確保済みのframeをすべて返します。
 ELFとして受理できないfileは`SpawnError::Load`として`EINVAL`、frame不足などそれ以外の失敗は`ENOMEM`になります。
+組み立てたprocessは`Box`に入れて返し、tableへの登録から回収まで同じheap上の位置に置いたまま受け渡します。
 
 組み立てたprocessは[`ProcessTable::insert`](../../kernel/src/process/mod.rs)で登録され、ここで初めてpidが決まります。
 `insert`は`next_pid`を返してから1増やすだけで、終了したpidを再利用しません。

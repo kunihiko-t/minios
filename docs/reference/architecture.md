@@ -124,6 +124,7 @@ ELF loaderが返す`LoadedImage`は、実行前は**inactive**です。
 - `process/`（`mod.rs`、`open_file.rs`、host testは`tests/`）：再入可能な実行単位`Process`と、heap-backed `Vec`上のround-robin`ProcessTable`を定義します。
   各`Process`は`LoadedImage`（user address spaceとその所有frame）、guard page付きの専用kernel trap stack、前回中断時の`UserContext`、file descriptor table、採番されたpidを所有します。
   allocatorやframe memoryへの参照は保持しないため、生存中のprocess同士がborrowを共有しません。
+  `Process::spawn`は`Box`に入れたprocessを返し、`ProcessTable`は同じ`Box`を`insert`で受け取り`take`で返すため、1 KiBを超える本体はdebug buildのsyscall経路でも値で写されません。
   fd tableはprocess内に閉じるため他processのfdを構造的に参照できず、`take`されたprocessとともに死ぬので、終了時の明示的なclose処理は要りません。
   `spawn` syscallはcallerのfd tableのsnapshotをchildの初期tableとして渡すため、childはparentが開いたfileを同じfd番号で読み書きできます。
   fdのentryは`FdEntry` enumで、file fdは`ProcessTable`所有の`OpenFileTable`（`open_file.rs`）内のid、pipe端は同じく`PipeTable`内のpipe idと方向だけを持つため、snapshot継承や`dup2`の複製先は同じopen file descriptionやpipeを指します。open file descriptionの`FileDesc`とoffset、pipe本体のbufferは共有される一方、fd entry自体は各processのtableへ閉じるため、`close`は互いに影響しません。両tableのslotは参照計数を持たず、生死は全processのfd tableの走査から決まります。

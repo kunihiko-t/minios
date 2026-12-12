@@ -603,7 +603,8 @@ pub(crate) unsafe fn block_current_on_io() {
 /// # Safety
 ///
 /// trap handlerの実行窓からのみ呼ぶこと。返したprocessの所有権はcallerへ
-/// 移り、tableへのinsertかreclaimをcallerが行う。
+/// 移り、tableへのinsertかreclaimをcallerが行う。processは`Box`のまま
+/// 受け渡し、trap stack上へ本体を写さない。
 #[cfg(target_arch = "riscv64")]
 #[allow(clippy::deref_addrof)]
 pub(crate) unsafe fn spawn_process(
@@ -611,7 +612,7 @@ pub(crate) unsafe fn spawn_process(
     elf: impl minios_kernel::elf::ElfSource,
     arguments: &[&str],
 ) -> Result<
-    Process,
+    alloc::boxed::Box<Process>,
     minios_kernel::process::SpawnFailure<minios_kernel::vm::storage::IdentityFrameStoreError>,
 > {
     use minios_kernel::process::SpawnError;
@@ -656,8 +657,9 @@ pub(crate) unsafe fn spawn_process(
 /// trap handlerの実行窓からのみ呼ぶこと。
 #[cfg(target_arch = "riscv64")]
 #[allow(clippy::deref_addrof)]
-#[allow(clippy::result_large_err)]
-pub(crate) unsafe fn insert_spawned(process: Process) -> Result<usize, Process> {
+pub(crate) unsafe fn insert_spawned(
+    process: alloc::boxed::Box<Process>,
+) -> Result<usize, alloc::boxed::Box<Process>> {
     let table = unsafe { *&raw const PROC_TABLE_PTR };
     match unsafe { table.as_mut() } {
         Some(table) => table.insert(process),
