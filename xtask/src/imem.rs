@@ -110,7 +110,7 @@ fn inspect(elf: &[u8]) -> Result<Usage, String> {
         .checked_add(capacity)
         .ok_or("IMEM領域のアドレスが桁あふれしています")?;
     let mut high = origin;
-    let mut loads = 0;
+    let mut loaded = false;
     for index in 0..phcount {
         let at = (phoff + index * 32) as usize;
         if u32_at(at)? != 1 {
@@ -134,9 +134,9 @@ fn inspect(elf: &[u8]) -> Result<Usage, String> {
             ));
         }
         high = high.max(end);
-        loads += 1;
+        loaded = true;
     }
-    if loads == 0 {
+    if !loaded {
         return Err("IMEMにロードするPT_LOAD領域がありません".into());
     }
     Ok(Usage {
@@ -197,6 +197,15 @@ mod tests {
         put32(&mut elf, 336, 32);
         put16(&mut elf, 346, 0xfff1);
         elf
+    }
+    // `fixture`をそのまま調べたときの結果。
+    const FIXTURE_USAGE: Result<Usage, String> = Ok(Usage {
+        used: 16,
+        capacity: 32,
+    });
+    // 構造の検査に落ちたときの結果。
+    fn invalid() -> Result<Usage, String> {
+        Err("ELF32 little-endian RISC-V実行fileの構造が不正です".to_owned())
     }
     #[test]
     fn report_fails_below_the_remaining_floor_and_passes_above_it() {
@@ -277,6 +286,124 @@ mod tests {
         let mut elf = fixture();
         put32(&mut elf, 316, 999);
         assert!(inspect(&elf).is_err());
+    }
+    // Catches the identity checks being combined so that a single wrong field
+    // slips through: a wrong ELF class, file type or version alone is invalid.
+    #[test]
+    fn rejects_each_wrong_identity_field_alone() {
+        let mut elf = fixture();
+        elf[4] = 2; // ELFCLASS64
+        assert_eq!(inspect(&elf), invalid());
+        let mut elf = fixture();
+        put16(&mut elf, 16, 3); // ET_DYN
+        assert_eq!(inspect(&elf), invalid());
+        let mut elf = fixture();
+        put32(&mut elf, 20, 0);
+        assert_eq!(inspect(&elf), invalid());
+    }
+    // Catches the header table checks being combined: a wrong entry size or an
+    // empty table alone makes the file invalid, before any later check runs.
+    #[test]
+    fn rejects_each_wrong_table_header_field_alone() {
+        for (at, value) in [(42, 56), (46, 64), (44, 0), (48, 0)] {
+            let mut elf = fixture();
+            put16(&mut elf, at, value);
+            assert_eq!(inspect(&elf), invalid(), "offset {at}");
+        }
+    }
+    // Catches a header table checked by a shorter length than it has: a table
+    // cut by the end of the file is invalid even when the cut entry would be
+    // skipped. The same tables moved to the end and kept whole are accepted.
+    #[test]
+    fn rejects_header_tables_that_run_past_the_end_of_the_file() {
+        for kept in [32, 4] {
+            let mut elf = fixture();
+            let table = elf[52..52 + 3 * 32].to_vec();
+            let phoff = elf.len() as u32;
+            elf.extend_from_slice(&table);
+            // 4つ目のheaderはPT_NULLで、`kept` byteだけ残す。
+            elf.extend(vec![0; kept]);
+            put32(&mut elf, 28, phoff);
+            put16(&mut elf, 44, 4);
+            let expected = if kept == 32 { FIXTURE_USAGE } else { invalid() };
+            assert_eq!(inspect(&elf), expected, "program headers, {kept} bytes");
+        }
+        for kept in [40, 8] {
+            let mut elf = fixture();
+            let table = elf[160..280].to_vec();
+            let shoff = elf.len() as u32;
+            elf.extend_from_slice(&table);
+            // 4つ目のheaderはSHT_NULLで、`kept` byteだけ残す。
+            elf.extend(vec![0; kept]);
+            put32(&mut elf, 32, shoff);
+            put16(&mut elf, 48, 4);
+            let expected = if kept == 40 { FIXTURE_USAGE } else { invalid() };
+            assert_eq!(inspect(&elf), expected, "section headers, {kept} bytes");
+        }
+    }
+    // Catches the section loop reading the wrong header: the symbol table is
+    // found at the last index too.
+    #[test]
+    fn finds_the_symbol_table_at_the_last_section_index() {
+        let mut elf = fixture();
+        let symtab = elf[200..240].to_vec();
+        let strtab = elf[240..280].to_vec();
+        elf[200..240].copy_from_slice(&strtab);
+        elf[240..280].copy_from_slice(&symtab);
+        put32(&mut elf, 240 + 24, 1); // sh_linkを移したstrtabへ向ける。
+        assert_eq!(inspect(&elf), FIXTURE_USAGE);
+    }
+    // Catches the symbol table checks being combined: a wrong entry size, or a
+    // size that is not a whole number of entries, is invalid on its own.
+    #[test]
+    fn rejects_a_wrong_symbol_entry_size_or_a_partial_entry() {
+        let mut elf = fixture();
+        put32(&mut elf, 200 + 36, 24);
+        assert_eq!(inspect(&elf), invalid());
+        let mut elf = fixture();
+        put32(&mut elf, 200 + 20, 40);
+        assert_eq!(inspect(&elf), invalid());
+    }
+    // Catches the string table bounds coming from the wrong header: a name that
+    // runs past the end of its string table is invalid, even when the bytes
+    // after the table would complete it.
+    #[test]
+    fn rejects_a_symbol_name_that_runs_past_its_string_table() {
+        let mut elf = fixture();
+        put32(&mut elf, 240 + 20, 20);
+        assert_eq!(inspect(&elf), invalid());
+    }
+    // Catches a zero capacity being used as a real limit: it is reported as a
+    // missing or empty capacity symbol.
+    #[test]
+    fn rejects_a_zero_capacity_symbol() {
+        let mut elf = fixture();
+        put32(&mut elf, 336, 0);
+        assert_eq!(
+            inspect(&elf),
+            Err("リンカーの__imem_capacityシンボルがないか容量が0です".to_owned())
+        );
+    }
+    // Catches the program header loop reading the wrong header: a PT_LOAD
+    // counts wherever it sits in the table.
+    #[test]
+    fn counts_each_load_wherever_it_sits_in_the_table() {
+        let mut elf = fixture();
+        let text = elf[52..84].to_vec();
+        let data = elf[84..116].to_vec();
+        elf[52..84].copy_from_slice(&data);
+        elf[84..116].copy_from_slice(&text);
+        assert_eq!(inspect(&elf), FIXTURE_USAGE);
+    }
+    // Catches the size check rejecting a segment whose file and memory sizes
+    // match: only a file size larger than the memory size is invalid.
+    #[test]
+    fn accepts_equal_file_and_memory_sizes_and_rejects_a_larger_file_size() {
+        let mut elf = fixture();
+        put32(&mut elf, 52 + 20, 8); // textのp_memszをp_fileszと同じにする。
+        assert_eq!(inspect(&elf), FIXTURE_USAGE);
+        put32(&mut elf, 52 + 20, 7);
+        assert_eq!(inspect(&elf), invalid());
     }
     #[test]
     fn rejects_wrong_arch_and_load_address() {

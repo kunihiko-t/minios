@@ -413,7 +413,7 @@ mod tests {
 
     use super::{
         BOOT_HEADER_LEN, BUNDLE_MAX_LEN, BundleError, BundleProduct, BundleRequest, build_bundle,
-        render_manifest, sha256,
+        default_bundle_path, render_manifest, sha256,
     };
     use minios_abi::{
         boot::BootHeader,
@@ -575,6 +575,38 @@ mod tests {
             }
             other => panic!("expected a too-large error, got {other:?}"),
         }
+    }
+
+    // Catches the size limit rejecting a bundle of exactly the limit: only a
+    // bundle longer than BUNDLE_MAX_LEN is too large.
+    #[test]
+    fn a_bundle_of_exactly_the_size_limit_is_built() {
+        let manifest_end = BOOT_HEADER_LEN + MANIFEST.len();
+        let elf_offset = manifest_end + (8 - manifest_end % 8) % 8;
+        let mut elf = vec![0u8; BUNDLE_MAX_LEN as usize - elf_offset];
+
+        let bundle = build_bundle(MANIFEST, &elf).expect("a bundle of exactly the limit fits");
+        assert_eq!(bundle.bytes().len() as u64, BUNDLE_MAX_LEN);
+
+        elf.push(0);
+        match build_bundle(MANIFEST, &elf) {
+            Err(BundleError::TooLarge { total_len, max_len }) => {
+                assert_eq!((total_len, max_len), (BUNDLE_MAX_LEN + 1, BUNDLE_MAX_LEN));
+            }
+            other => panic!("expected a too-large error, got {other:?}"),
+        }
+    }
+
+    // Catches `cargo xtask bundle` writing somewhere other than the documented
+    // default, `target/minios-guest.mcb` under the workspace.
+    #[test]
+    fn the_default_bundle_path_is_under_the_workspace_target_directory() {
+        assert_eq!(
+            default_bundle_path(),
+            crate::workspace_root()
+                .join("target")
+                .join("minios-guest.mcb")
+        );
     }
 
     // Catches a builder output that the kernel two-stage parser rejects, or a

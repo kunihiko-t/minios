@@ -157,6 +157,43 @@ mod tests {
         assert!(stream.is_ready());
     }
 
+    // Catches a stream that claims readiness early: stdin must wait until the
+    // Ready frame has arrived, however much boot text came before it.
+    #[test]
+    fn the_stream_is_ready_only_after_the_ready_frame() {
+        let mut stream = FrameStream::new();
+        assert!(!stream.is_ready());
+        stream.push(b"OpenSBI v1.3\r\n");
+        assert!(!stream.is_ready());
+        stream.push(&ready());
+        assert!(stream.is_ready());
+    }
+
+    // Catches boot text held back too long, or emitted as empty events: before
+    // Ready, only the last four bytes, which could begin a Ready prefix, wait
+    // for the next chunk.
+    #[test]
+    fn text_before_ready_holds_back_only_a_possible_ready_prefix() {
+        let mut stream = FrameStream::new();
+        assert_eq!(stream.push(b"MCF1"), []);
+        assert_eq!(
+            stream.push(b"\r\nOpenSBI"),
+            [ConsoleEvent::Text(b"MCF1\r\nOpe".to_vec())]
+        );
+        assert_eq!(stream.push(b""), []);
+    }
+
+    // Catches an empty text event in front of a Ready frame that arrives
+    // first: nothing precedes it, so only the frame comes out.
+    #[test]
+    fn a_ready_frame_at_the_start_yields_no_text() {
+        let mut stream = FrameStream::new();
+        assert_eq!(
+            stream.push(&ready()),
+            [ConsoleEvent::Frame(FrameKind::Ready, vec![1, 0, 2, 0])]
+        );
+    }
+
     // Catches chunk boundaries splitting a frame or the Ready prefix: a
     // byte-at-a-time feed must yield the same events as one big push.
     #[test]

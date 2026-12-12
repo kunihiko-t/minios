@@ -82,16 +82,9 @@ pub fn run(args: &[&str]) -> Result<String, CargoError> {
     let command_name = format!("cargo {}", args.join(" "));
     let mut command = Command::new("cargo");
     command.current_dir(crate::workspace_root()).args(args);
-    let output = command.output().map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => CargoError::Spawn {
-            command: command_name.clone(),
-            error: "cargo is not installed".to_owned(),
-        },
-        _ => CargoError::Spawn {
-            command: command_name.clone(),
-            error: error.to_string(),
-        },
-    })?;
+    let output = command
+        .output()
+        .map_err(|error| spawn_error(command_name.clone(), &error))?;
     let output_text = combine_output(&output.stdout, &output.stderr);
     if !output.status.success() {
         return Err(CargoError::Failed {
@@ -101,6 +94,16 @@ pub fn run(args: &[&str]) -> Result<String, CargoError> {
         });
     }
     Ok(output_text)
+}
+
+/// cargoを起動できなかった理由を`CargoError::Spawn`へ写す。cargoが見つからない
+/// ときは導入を促す文言にし、それ以外はOSの理由をそのまま残す。
+fn spawn_error(command: String, error: &io::Error) -> CargoError {
+    let error = match error.kind() {
+        io::ErrorKind::NotFound => "cargo is not installed".to_owned(),
+        _ => error.to_string(),
+    };
+    CargoError::Spawn { command, error }
 }
 
 pub fn kernel_binary_path(workspace: &Path) -> PathBuf {
@@ -158,6 +161,38 @@ mod tests {
         let display = error.to_string();
         assert!(display.contains("stdout diagnostic"));
         assert!(display.contains("stderr diagnostic"));
+    }
+
+    // Catches a missing cargo being reported with the OS's terse reason, or
+    // other spawn failures losing theirs.
+    #[test]
+    fn spawn_errors_name_a_missing_cargo_and_keep_other_reasons() {
+        let missing = io::Error::from(io::ErrorKind::NotFound);
+        assert_eq!(
+            spawn_error("cargo build".to_owned(), &missing),
+            CargoError::Spawn {
+                command: "cargo build".to_owned(),
+                error: "cargo is not installed".to_owned(),
+            }
+        );
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            spawn_error("cargo build".to_owned(), &denied),
+            CargoError::Spawn {
+                command: "cargo build".to_owned(),
+                error: denied.to_string(),
+            }
+        );
+    }
+
+    // Catches the kernel path drifting from where `cargo build --target`
+    // writes the debug binary.
+    #[test]
+    fn kernel_binary_is_the_debug_build_for_the_kernel_target() {
+        assert_eq!(
+            kernel_binary_path(Path::new("/workspace")),
+            Path::new("/workspace/target/riscv64gc-unknown-none-elf/debug/minios-kernel")
+        );
     }
 
     #[test]
