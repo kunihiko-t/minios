@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, string::String, vec::Vec};
 
 mod case;
 mod dir;
+mod high;
 mod lfn;
 mod parse;
 mod read;
@@ -328,6 +329,64 @@ fn mounted_nested_fixture() -> Fat32<MemoryReader<5>> {
         (292, data),
     ]))
     .unwrap()
+}
+
+/// 1 clusterが2 sector（32 slot）のvolume。`fat_count=1`、`fat_sectors=1`で
+/// data領域はlba 33から始まり、cluster `n`はlba `33 + 2 * (n - 2)`からの
+/// 2 sectorである。rootはcluster 2（lba 33と34）の1 clusterだけを持つ。
+/// cluster 3（lba 35と36）はfreeで、最初に確保される。
+fn mounted_two_sector_cluster_fixture(
+    first: [u8; 512],
+    second: [u8; 512],
+) -> Fat32<MemoryReader<6>> {
+    let mut boot = valid_boot_sector();
+    boot[13] = 2;
+    boot[16] = 1;
+    write_u32(&mut boot, 36, 1);
+    write_u32(&mut boot, 32, 33 + 2 * 65_600);
+    let mut fat = [0; 512];
+    write_fat_entry(&mut fat, 2, 0x0fff_ffff);
+    Fat32::mount(MemoryReader::with_sectors([
+        (0, boot),
+        (32, fat),
+        (33, first),
+        (34, second),
+        (35, [0; 512]),
+        (36, [0; 512]),
+    ]))
+    .unwrap()
+}
+
+/// `count`個の8.3名（`E00.TXT`から）を`sector`のslot 0から並べる。
+fn short_entries(count: usize) -> [u8; 512] {
+    let mut sector = [0; 512];
+    for index in 0..count {
+        let mut name = *b"E00     TXT";
+        name[1] = b'0' + (index / 10) as u8;
+        name[2] = b'0' + (index % 10) as u8;
+        write_directory_entry(&mut sector, index, &name, 0x20, 0, 0);
+    }
+    sector
+}
+
+/// rootのcluster 2が次のclusterとして自分自身を指し、16個のrecordが
+/// すべて使われたvolume。終端印も空きslotも無いため、chainを歩くloopは
+/// volumeのcluster数の上限まで回る。
+fn mounted_cyclic_directory_fixture() -> Fat32<MemoryReader<3>> {
+    let mut fat = [0; 512];
+    write_fat_entry(&mut fat, 2, 2);
+    Fat32::mount(MemoryReader::with_sectors([
+        (0, valid_boot_sector()),
+        (32, fat),
+        (288, short_entries(16)),
+    ]))
+    .unwrap()
+}
+
+/// directory recordの`index`番目が持つfirst_cluster（上位と下位の16 bit）。
+fn record_cluster(sector: &[u8; 512], index: usize) -> u32 {
+    let offset = index * 32;
+    (u32::from(read_u16(sector, offset + 20)) << 16) | u32::from(read_u16(sector, offset + 26))
 }
 
 /// `short_name`に対するLFN checksum record列を`sector`の`index`以降へ

@@ -189,6 +189,114 @@ fn cyclic_chain_is_rejected_before_the_traversal_bound_is_exceeded() {
     );
 }
 
+// Catches read_root_file reporting success without streaming, and the
+// streaming loop asking for a sector past the end of a cluster: a file of
+// two clusters arrives whole, and the root-only lookup keeps its errors.
+#[test]
+fn the_root_file_reader_streams_every_cluster_of_a_file() {
+    let content: Vec<u8> = (0..1000).map(|index| index as u8).collect();
+    let mut volume = mounted_multicluster_file_fixture(&content);
+    let mut output = Vec::new();
+    volume
+        .read_root_file("hello.txt", |bytes| output.extend_from_slice(bytes))
+        .unwrap();
+    assert_eq!(output, content);
+    assert_eq!(
+        volume.read_root_file("MISSING.TXT", |_| {}),
+        Err(FatError::NotFound)
+    );
+    assert_eq!(
+        volume.read_root_file("SUB/HELLO.TXT", |_| {}),
+        Err(FatError::InvalidName)
+    );
+    assert_eq!(
+        mounted_directory_fixture().read_root_file("SUBDIR", |_| {}),
+        Err(FatError::IsDirectory)
+    );
+}
+
+// Catches read_range trusting a cyclic chain: a file whose size claims more
+// bytes than the volume holds must fail once the read has used as many
+// clusters as the volume has, rather than repeat one cluster until the
+// buffer is full. Only a buffer larger than the data area reaches the bound.
+#[test]
+fn read_range_rejects_a_cycle_once_it_has_read_every_cluster_of_the_volume() {
+    let mut volume = mounted_cyclic_file_fixture();
+    let file = volume.open_file("LOOP.BIN").unwrap();
+    // `valid_boot_sector`のdata clusterは69 712個で、1 clusterは512 byte。
+    let mut output = std::vec![0; (69_712 + 1) * 512];
+    assert_eq!(
+        volume.read_range(&file, 0, &mut output),
+        Err(FatError::CorruptChain)
+    );
+}
+
+// Catches a directory walk that never gives up on a cyclic chain: a root
+// whose only cluster points back to itself and holds no end marker must
+// fail once the walk has visited as many clusters as the volume has.
+#[test]
+fn a_cyclic_directory_chain_is_rejected() {
+    let mut volume = mounted_cyclic_directory_fixture();
+    let mut visited = 0u32;
+    assert_eq!(
+        volume.for_each_root_entry(|_| visited += 1),
+        Err(FatError::CorruptChain)
+    );
+    assert_eq!(visited, 69_712 * 16);
+}
+
+// Catches data_sector_lba accepting a sector past the end of its cluster,
+// or a cluster number below the data area, while the result still lies
+// inside the volume.
+#[test]
+fn data_sector_lba_rejects_sectors_outside_a_data_cluster() {
+    let volume = mounted_empty_file_fixture();
+    assert_eq!(volume.data_sector_lba(2, 0), Ok(288));
+    assert_eq!(volume.data_sector_lba(2, 1), Err(FatError::CorruptChain));
+    assert_eq!(volume.data_sector_lba(1, 0), Err(FatError::CorruptChain));
+}
+
+// Catches next_cluster reading past the FAT: a data cluster beyond what
+// the FAT describes makes the volume malformed, and the sector after the
+// FAT is not its entry.
+#[test]
+fn a_cluster_beyond_the_fat_is_an_invalid_filesystem() {
+    // 第1 FATの128 sectorは16 384 cluster分のentryしか持たないが、
+    // data clusterは69 713番まである。
+    let mut volume = mounted_empty_file_fixture();
+    let mut scratch = [0; 512];
+    assert_eq!(
+        volume.next_cluster(16_384, &mut scratch),
+        Err(FatError::InvalidFilesystem)
+    );
+}
+
+// Catches next_cluster refusing a chain that continues at cluster 2: the
+// lowest data cluster is a valid link (the root directory need not live
+// there), unlike the free and reserved values 0 and 1.
+#[test]
+fn a_chain_may_continue_at_cluster_2() {
+    let mut fat = [0; 512];
+    write_fat_entry(&mut fat, 4, 2);
+    write_fat_entry(&mut fat, 5, 1);
+    write_fat_entry(&mut fat, 6, 0);
+    let mut volume = Fat32::mount(MemoryReader::with_sectors([
+        (0, valid_boot_sector()),
+        (32, fat),
+    ]))
+    .unwrap();
+    let mut scratch = [0; 512];
+    assert_eq!(volume.next_cluster(4, &mut scratch), Ok(Some(2)));
+    assert_eq!(
+        volume.next_cluster(5, &mut scratch),
+        Err(FatError::CorruptChain)
+    );
+    assert_eq!(
+        volume.next_cluster(6, &mut scratch),
+        Err(FatError::CorruptChain)
+    );
+}
+
 #[test]
 fn root_listing_stops_at_the_directory_end_marker() {
     let mut volume = mounted_multicluster_file_fixture(b"contents");
@@ -568,6 +676,37 @@ fn the_fsinfo_sector_must_lie_inside_the_reserved_area() {
         let volume = Fat32::mount(MemoryReader::with_mbr_volume(2048, 70_000, boot)).unwrap();
         assert_eq!(volume.fsinfo_lba, expected, "FSInfo field {field}");
     }
+}
+
+// Catches an MBR FAT32 entry with a zero length being followed: a start
+// sector alone does not make a partition, so mount refuses it without
+// reading there. A zero start is refused the same way.
+#[test]
+fn an_mbr_fat32_entry_needs_a_nonzero_start_and_length() {
+    for (start, length) in [(2048, 0), (0, 70_000)] {
+        let mut mbr = [0; 512];
+        write_partition(&mut mbr, 0, 0x0c, start, length);
+        mbr[510..512].copy_from_slice(&[0x55, 0xaa]);
+        assert_eq!(
+            Fat32::mount(MemoryReader::with_sector(0, mbr)).err(),
+            Some(FatError::InvalidFilesystem),
+            "start {start}, length {length}"
+        );
+    }
+}
+
+// Catches an MBR that holds only partitions of other filesystems being
+// reported as a corrupt boot sector: the disk is partitioned, just not
+// with FAT32.
+#[test]
+fn an_mbr_without_a_fat32_partition_is_unsupported() {
+    let mut mbr = [0; 512];
+    write_partition(&mut mbr, 1, 0x83, 2048, 70_000);
+    mbr[510..512].copy_from_slice(&[0x55, 0xaa]);
+    assert_eq!(
+        Fat32::mount(MemoryReader::with_sector(0, mbr)).err(),
+        Some(FatError::Unsupported)
+    );
 }
 
 // Catches an extended partition being skipped over to a later FAT32 entry:

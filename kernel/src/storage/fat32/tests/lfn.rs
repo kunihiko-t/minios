@@ -377,41 +377,6 @@ fn an_append_that_fills_a_cluster_clears_the_next_cluster() {
     assert!(sector_of(&fs, 34).iter().all(|&byte| byte == 0));
 }
 
-/// 1 clusterが2 sector（32 slot）のvolume。`fat_count=1`、`fat_sectors=1`で
-/// data領域はlba 33から始まり、cluster `n`はlba `33 + 2 * (n - 2)`からの
-/// 2 sectorである。rootはcluster 2（lba 33と34）の1 clusterだけを持つ。
-fn mounted_two_sector_cluster_fixture(
-    first: [u8; 512],
-    second: [u8; 512],
-) -> Fat32<MemoryReader<4>> {
-    let mut boot = valid_boot_sector();
-    boot[13] = 2;
-    boot[16] = 1;
-    write_u32(&mut boot, 36, 1);
-    write_u32(&mut boot, 32, 33 + 2 * 65_600);
-    let mut fat = [0; 512];
-    write_fat_entry(&mut fat, 2, 0x0fff_ffff);
-    Fat32::mount(MemoryReader::with_sectors([
-        (0, boot),
-        (32, fat),
-        (33, first),
-        (34, second),
-    ]))
-    .unwrap()
-}
-
-/// `count`個の8.3名（`E00.TXT`から）を`sector`のslot 0から並べる。
-fn short_entries(count: usize) -> [u8; 512] {
-    let mut sector = [0; 512];
-    for index in 0..count {
-        let mut name = *b"E00     TXT";
-        name[1] = b'0' + (index / 10) as u8;
-        name[2] = b'0' + (index % 10) as u8;
-        write_directory_entry(&mut sector, index, &name, 0x20, 0, 0);
-    }
-    sector
-}
-
 // Catches the end marker being kept in the wrong place when records end at
 // a sector boundary inside a cluster: the next sector of the same cluster
 // becomes the end of the directory and is cleared, and the sector that
@@ -442,4 +407,43 @@ fn an_end_marker_in_a_later_sector_of_the_cluster_is_found_by_its_slot() {
     assert_eq!(listed.len(), 17);
     assert_eq!(listed[0], "E00.TXT");
     assert_eq!(listed.last().map(String::as_str), Some("long name"));
+}
+
+// Catches the LFN run of an unlinked entry reaching back across a deleted
+// record: an LFN record before the deleted one belongs to no entry (the
+// listing does not attach it either), so unlinking leaves it alone.
+#[test]
+fn unlinking_stops_the_lfn_run_at_a_deleted_record() {
+    let mut fat = [0; 512];
+    write_fat_entry(&mut fat, 2, 0x0fff_ffff);
+    let mut root = [0; 512];
+    write_lfn_records(&mut root, 0, "orphan", b"ORPHAN  TXT");
+    // record 1は削除済みのLFN chunk、record 2が消すentry。
+    root[32] = 0xe5;
+    root[32 + 11] = 0x0f;
+    write_directory_entry(&mut root, 2, b"FILE    TXT", 0x20, 0, 0);
+    let mut fs = Fat32::mount(MemoryReader::with_sectors([
+        (0, valid_boot_sector()),
+        (32, fat),
+        (288, root),
+    ]))
+    .unwrap();
+    fs.unlink_file("FILE.TXT").unwrap();
+    let root = sector_of(&fs, 288);
+    assert_eq!([root[0], root[64]], [0x41, 0xe5]);
+}
+
+// Catches the record index of an entry and its LFN records in the second
+// sector of a cluster being computed as if they were in the first: unlink
+// must find and delete exactly those three records.
+#[test]
+fn unlinking_an_entry_in_the_second_sector_of_its_cluster() {
+    let mut second = [0; 512];
+    write_lfn_records(&mut second, 0, "late file name", b"LATEFI~1TXT");
+    write_directory_entry(&mut second, 2, b"LATEFI~1TXT", 0x20, 0, 0);
+    let mut fs = mounted_two_sector_cluster_fixture(short_entries(16), second);
+    fs.unlink_file("late file name").unwrap();
+    let second = sector_of(&fs, 34);
+    assert_eq!([second[0], second[32], second[64]], [0xe5; 3]);
+    assert_eq!(names(&mut fs, "").len(), 16);
 }
