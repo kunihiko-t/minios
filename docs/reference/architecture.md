@@ -234,7 +234,7 @@ IMEM契約は実効32 KiBであり、RV32 buildは`opt-level=z`で収めます�
 
 ## QEMU storage
 
-- `storage/virtio_blk.rs`：virtio-mmio v2のblock driverであり、feature negotiation、単一queue、3-desc chainによるsector読み取りと書き込み、used ringのpollを行います。
+- `storage/virtio_blk.rs`：virtio-mmio（modern interface）のblock driverであり、feature negotiation、単一queue、3-desc chainによるsector読み取りと書き込み、used ringのpollを行います。
 - `drivers/virtio_mmio.rs`：register fileへのvolatile 32-bitアクセスと、config空間の8-bit fieldを読むvolatile 8-bitアクセスを`virtio::Mmio` traitとして実装し、host testはfake deviceへ差し替えます。
 - `MachineSpec::virtio_mmio`：FDTの`virtio,mmio` nodeからMMIOベースを発見し、`with_device_pages`でS-modeの`R+W`へ写像します。
 - `cargo xtask test virtio`：FAT32 disk imageを`virtio-blk-device`として接続し、`HELLO.TXT`のmount・列挙・読み取りをQEMU上で検証します。
@@ -250,7 +250,7 @@ queueとrequest bufferはframe poolが払い出した1 pageを`VirtioRegion`と�
 
 ## QEMU network
 
-- `virtio.rs`：virtio-mmio v2のregister offset、`Mmio` trait、desc/avail/used ringとfeature/statusの定数、`begin_init`と`setup_queue`の共通手順、`ConfigGeneration`を前後で比べてconfig空間を読み直す`read_config`を置くshared moduleであり、`virtio_blk`と`virtio_net`の両driverが使います。
+- `virtio.rs`：virtio-mmio（Version 2と3）のregister offset、`Mmio` trait、desc/avail/used ringとfeature/statusの定数、`begin_init`と`setup_queue`の共通手順、`ConfigGeneration`を前後で比べてconfig空間を読み直す`read_config`を置くshared moduleであり、`virtio_blk`と`virtio_net`の両driverが使います。
 - `net/virtio_net.rs`：virtio-mmioのnetwork device driverであり、`VIRTIO_NET_F_MAC`と`VIRTIO_F_VERSION_1`だけをnegotiateし、rx(queue 0)・tx(queue 1)の二つのqueueでethernet frameを送受します。
   rx bufferはMTU+headerを収めるpageを常時deviceへpostしておき（初期化ではDRIVER_OKを立ててからrx queueへnotifyします）、usedの完了を`drain_rx`がframeとして引き渡してから同じdescへ再postします。txは1件ずつsubmitし、used完了をboundedに待ちます。
   virtio_net_hdrは、VERSION_1のdeviceが`VIRTIO_NET_F_MRG_RXBUF`の有無によらず使う12 byte layoutであり、QEMUがTX/RX両方向で同じ長さを仮定することを`net-arp`検査で確認しています。

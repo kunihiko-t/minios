@@ -1,4 +1,4 @@
-//! virtio-mmio network device (modern interface v2)。rx(queue 0)と
+//! virtio-mmio network device (modern interface)。rx(queue 0)と
 //! tx(queue 1)の2 queueでethernet frameを送受する。rx bufferは初期化
 //! 時にすべてdeviceへpostし、完了(used)を`drain_rx`が回収して再post
 //! する。txは1件ずつboundedに完了を待つ。PLICを必要としない
@@ -128,7 +128,7 @@ pub struct VirtioNet<
 impl<M: Mmio, R: DerefMut<Target = NetQueueRegion>, B: DerefMut<Target = NetRxBufPage>>
     VirtioNet<M, R, B>
 {
-    /// virtio v2の初期化手順を実行し、rx queueへ全bufferを積んでから
+    /// virtioの初期化手順を実行し、rx queueへ全bufferを積んでから
     /// DRIVER_OKを立て、rx queueをnotifyする。失敗時は`region`と
     /// `rx_pages`をdropし、呼び出し側の所有権型 (frame wrapper等) が
     /// 供給元へ返す。
@@ -729,7 +729,15 @@ mod tests {
                     self.device_addr[self.queue_sel] =
                         (self.device_addr[self.queue_sel] & 0xffff_ffff) | (value as usize) << 32;
                 }
-                reg::QUEUE_NUM => self.queue_num[self.queue_sel] = value as usize,
+                reg::QUEUE_NUM => {
+                    // split virtqueueの長さは2の冪で、deviceの最大以下である。
+                    assert!(
+                        value.is_power_of_two() && value <= self.queue_num_max,
+                        "queue length {value} for a device maximum of {}",
+                        self.queue_num_max
+                    );
+                    self.queue_num[self.queue_sel] = value as usize;
+                }
                 reg::QUEUE_READY => {}
                 reg::INTERRUPT_ACK => self.regs[reg::INTERRUPT_STATUS / 4] &= !value,
                 reg::QUEUE_NOTIFY => {
