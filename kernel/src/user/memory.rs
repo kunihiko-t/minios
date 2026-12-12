@@ -155,7 +155,9 @@ mod tests {
     use super::{UserMemoryError, check_user_writable_range, copy_from_user, copy_to_user};
     use crate::{
         memory::frame::{FrameAllocator, PAGE_SIZE},
-        vm::{AddressSpaceBuilder, FrameStore, PageFlags, PhysAddr, VirtPage},
+        vm::{
+            AddressSpace, AddressSpaceBuilder, FrameStore, PageFlags, PhysAddr, VirtAddr, VirtPage,
+        },
     };
 
     const FIRST_USER_PAGE: u64 = 0x0010_0000;
@@ -488,6 +490,84 @@ mod tests {
         assert_eq!(
             write_fixture(u64::MAX - 1, b"wxyz"),
             Err(UserMemoryError::AddressOverflow)
+        );
+    }
+
+    // Catches a page walk that re-checks the first page instead of moving on,
+    // so a range that runs off the last mapped page passes.
+    #[test]
+    fn ranges_that_run_off_the_mapped_pages_are_rejected() {
+        // 2枚目のuser pageの末尾2 byteから始まり、未mapの次pageへ2 byteはみ出す。
+        let tail = USER_PAGE_END + PAGE_SIZE as u64 - 2;
+        assert_eq!(check_fixture(tail, 4), Err(UserMemoryError::Unmapped));
+        assert_eq!(copy_fixture(tail, 4), Err(UserMemoryError::Unmapped));
+        assert_eq!(write_fixture(tail, b"wxyz"), Err(UserMemoryError::Unmapped));
+    }
+
+    // 1枚のuser RW pageだけを持つ空間と、そのpage tableとframeを持つstoreを返す。
+    // storeからframeを抜き、読み書きの失敗を起こすために使う。
+    fn one_page_space() -> (AddressSpace, TestFrameStore) {
+        let mut allocator = unsafe { FrameAllocator::<8>::new(0x1000, 0x21_000) }.unwrap();
+        let mut memory = TestFrameStore::default();
+        let mut builder = AddressSpaceBuilder::new(&mut allocator, &mut memory).unwrap();
+        builder
+            .map_new_zeroed(
+                VirtPage::from_start(FIRST_USER_PAGE).unwrap(),
+                PageFlags::new(true, true, false, true).unwrap(),
+            )
+            .unwrap();
+        let space = builder.finish();
+        (space, memory)
+    }
+
+    // Catches reporting a frame store that fails during the page walk as an
+    // unmapped page, which would hide a kernel fault behind EFAULT.
+    #[test]
+    fn page_table_read_failures_are_store_errors() {
+        let (space, mut memory) = one_page_space();
+        // root page tableも消えるため、page walkの最初の読み出しで失敗する。
+        memory.frames.clear();
+        let missing = Err(UserMemoryError::Store(TestStoreError::MissingFrame));
+
+        assert_eq!(
+            check_user_writable_range(&space, &memory, FIRST_USER_PAGE, 1),
+            missing
+        );
+        let mut output = [0u8; 1];
+        assert_eq!(
+            copy_from_user(&space, &memory, FIRST_USER_PAGE, &mut output),
+            missing
+        );
+        assert_eq!(
+            copy_to_user(&space, &mut memory, FIRST_USER_PAGE, b"x"),
+            missing
+        );
+    }
+
+    // Catches losing frame store errors from the data copy itself, and a
+    // writable check that touches page contents instead of only the tables.
+    #[test]
+    fn data_frame_failures_are_store_errors_for_copies_only() {
+        let (space, mut memory) = one_page_space();
+        let (physical, _) = space
+            .translate(&memory, VirtAddr::try_new(FIRST_USER_PAGE).unwrap())
+            .unwrap();
+        // page tableは残し、user pageのframeだけを消す。
+        memory.frames.remove(&(physical.as_u64() as usize));
+        let missing = Err(UserMemoryError::Store(TestStoreError::MissingFrame));
+
+        assert_eq!(
+            check_user_writable_range(&space, &memory, FIRST_USER_PAGE, 1),
+            Ok(())
+        );
+        let mut output = [0u8; 1];
+        assert_eq!(
+            copy_from_user(&space, &memory, FIRST_USER_PAGE, &mut output),
+            missing
+        );
+        assert_eq!(
+            copy_to_user(&space, &mut memory, FIRST_USER_PAGE, b"x"),
+            missing
         );
     }
 }
