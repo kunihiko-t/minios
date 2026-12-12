@@ -514,3 +514,85 @@ fn every_fd_slot_of_every_process_can_hold_its_own_description() {
     assert_eq!(live, MAX_PROCS * FD_TABLE_LEN);
     assert_eq!(opened as usize, live);
 }
+
+// Catches a cloexec update that rewrites the other slots' marks: opening,
+// closing, or revoking one fd must leave every other fd's mark as it was.
+#[test]
+fn changing_one_fd_keeps_the_other_cloexec_marks() {
+    let mut fixture = SpawnFixture::new();
+    let mut table = ProcessTable::new();
+    let pid = table.insert(fixture.spawn("cloexec-keep")).expect("insert");
+    let marked = open(&mut table, pid, FileDesc::for_test(5, 0), false);
+    let plain = open(&mut table, pid, FileDesc::for_test(5, 1), false);
+    let process = table.get_mut(pid).unwrap();
+    process.set_cloexec(marked, true).expect("mark fd");
+    let marks = |table: &ProcessTable| {
+        let process = table.get(pid).unwrap();
+        (process.cloexec(marked), process.cloexec(plain))
+    };
+
+    // 新しいfdの割り当ては、ほかのfdの印に触れない。
+    let opened = open(&mut table, pid, FileDesc::for_test(6, 0), false);
+    assert_eq!(marks(&table), (Ok(true), Ok(false)));
+    // closeとrevokeも、閉じたfdの印だけを消す。
+    assert!(table.get_mut(pid).unwrap().close_fd(opened));
+    assert_eq!(marks(&table), (Ok(true), Ok(false)));
+    open(&mut table, pid, FileDesc::for_test(7, 0), false);
+    table.revoke_file_fds(7, 0);
+    assert_eq!(marks(&table), (Ok(true), Ok(false)));
+}
+
+// Catches an FdEntry accessor answering for another kind: each accessor
+// must return its own kind's value and None for the other two kinds.
+#[test]
+fn fd_entry_accessors_answer_only_for_their_own_kind() {
+    let console = FdEntry::Console(ConsoleFd::Stderr);
+    let file = FdEntry::File { id: 4 };
+    let pipe = FdEntry::Pipe { id: 3, write: true };
+
+    assert_eq!(
+        [console.console(), file.console(), pipe.console()],
+        [Some(ConsoleFd::Stderr), None, None]
+    );
+    assert_eq!(
+        [console.file_id(), file.file_id(), pipe.file_id()],
+        [None, Some(4), None]
+    );
+    assert_eq!(
+        [console.pipe_id(), file.pipe_id(), pipe.pipe_id()],
+        [None, None, Some(3)]
+    );
+}
+
+// Catches fd_mut lending nothing or the wrong slot: the control layer
+// reads every fd's entry through it, so it must lend the entry the slot
+// holds and None only for a closed or out-of-range fd.
+#[test]
+fn fd_mut_lends_the_entry_the_slot_holds() {
+    use minios_abi::syscall::STDERR;
+
+    let mut fixture = SpawnFixture::new();
+    let mut table = ProcessTable::new();
+    let pid = table.insert(fixture.spawn("fd-mut")).expect("insert");
+    let id = table.pipe_alloc().expect("slot is free");
+    let file = open(&mut table, pid, FileDesc::for_test(9, 0), false);
+    let file_id = file_id(&table, pid, file);
+    let process = table.get_mut(pid).unwrap();
+    let write = process.alloc_pipe_fd(id, true).expect("write end");
+
+    assert_eq!(
+        process.fd_mut(STDERR).and_then(|entry| entry.console()),
+        Some(ConsoleFd::Stderr)
+    );
+    assert_eq!(
+        process.fd_mut(file).and_then(|entry| entry.file_id()),
+        Some(file_id)
+    );
+    assert_eq!(
+        process.fd_mut(write).and_then(|entry| entry.pipe_id()),
+        Some(id)
+    );
+    assert!(process.close_fd(write));
+    assert!(process.fd_mut(write).is_none());
+    assert!(process.fd_mut(FD_TABLE_LEN).is_none());
+}

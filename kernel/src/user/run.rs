@@ -456,11 +456,11 @@ fn build_failure<E>(
 mod tests {
     extern crate std;
 
-    use std::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
+    use std::{boxed::Box, collections::BTreeMap, format, vec, vec::Vec};
 
     use super::{
-        KERNEL_STACK_PAGES, KernelStack, RunBuildError, RunCompletion, RunError, RunOutcome,
-        UserRun, kernel_stack_guard_contains,
+        KERNEL_STACK_BUDGET, KERNEL_STACK_PAGES, KernelStack, RunBuildError, RunCompletion,
+        RunError, RunOutcome, UserRun, kernel_stack_guard_contains,
     };
     use crate::{
         elf::{fixture::valid_riscv64_elf, load_image, load_image_with_kernel_mappings},
@@ -977,5 +977,81 @@ mod tests {
             )
         );
         assert_eq!(run.user_satp() & (0xf << 60), 8 << 60);
+    }
+
+    // Catches a budget that is not three quarters of the trap stack: the
+    // debug payload compares each reclaimed stack's high-water mark with
+    // it, so it must sit below the whole stack to trip before the guard.
+    #[test]
+    fn kernel_stack_budget_is_three_quarters_of_the_stack() {
+        let stack = KERNEL_STACK_PAGES * PAGE_SIZE;
+
+        assert_eq!(KERNEL_STACK_BUDGET * 4, stack * 3);
+        assert!(KERNEL_STACK_BUDGET < stack);
+    }
+
+    // Catches the U-mode entry receiving values other than the run's own:
+    // the launch handed to `enter` must carry the run's user and kernel
+    // satp and the top of its trap stack.
+    #[test]
+    fn execute_hands_the_run_s_satps_and_stack_top_to_the_entry() {
+        let mut fixture = RunFixture::new();
+        let mut run = fixture.build_run();
+        let expected = (run.user_satp(), run.kernel_satp(), run.kernel_stack_top());
+        let mut launched = None;
+
+        let completion = run.execute(&mut FakeSink::default(), |launch| {
+            launched = Some((
+                launch.user_satp(),
+                launch.kernel_satp(),
+                launch.kernel_stack_top(),
+            ));
+            RunOutcome::Fatal
+        });
+
+        assert_eq!(completion, Ok(RunCompletion::Fatal));
+        assert_eq!(launched, Some(expected));
+    }
+
+    // Catches Debug forms that drop what a panic message needs: a failed
+    // build must name its error and whether it kept the image, and a run
+    // must show both satp values without dumping the image.
+    #[test]
+    fn debug_forms_show_the_error_the_kept_image_and_the_satps() {
+        let mut fixture = RunFixture::new();
+        let bytes = valid_riscv64_elf();
+        let image = load_image(&bytes, &mut fixture.frames, &mut fixture.memory).unwrap();
+        let mut wrong_allocator = unsafe { FrameAllocator::<16>::new(0x1000, 0x181_000) }.unwrap();
+        let kernel_root = PhysPageNum::from_start(SYNTHETIC_KERNEL_ROOT).unwrap();
+        let failure = UserRun::new(
+            image,
+            &mut wrong_allocator,
+            &mut fixture.memory,
+            kernel_root,
+        )
+        .unwrap_err();
+        assert_eq!(
+            format!("{failure:?}"),
+            "RunBuildFailure { error: WrongAllocator, retains_image: true }"
+        );
+        let (_, image) = failure.into_parts();
+        image
+            .expect("wrong allocator failure retains the image")
+            .destroy(&mut fixture.frames)
+            .unwrap();
+
+        let mut run = fixture.build_run();
+        let text = format!("{run:?}");
+        assert!(
+            text.starts_with("UserRun { kernel_stack: KernelStack {"),
+            "{text}"
+        );
+        let satps = format!(
+            ", user_satp: {}, kernel_satp: {}, .. }}",
+            run.user_satp(),
+            run.kernel_satp()
+        );
+        assert!(text.ends_with(&satps), "{text}");
+        run.reclaim().unwrap();
     }
 }

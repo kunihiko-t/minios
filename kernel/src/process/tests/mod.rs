@@ -231,7 +231,7 @@ fn reclaim_releases_all_owned_frames() {
 // Catches exec leaking or swapping before the new image is complete: a
 // successful exec must keep pid and kernel stack, retire the old image
 // without freeing it, and hand back a context that starts at the new
-// entry on a fresh user stack.
+// entry on a fresh user stack whose break is back at the image end.
 #[test]
 fn exec_swaps_the_image_and_defers_the_old_one() {
     let mut fixture = SpawnFixture::new();
@@ -246,6 +246,11 @@ fn exec_swaps_the_image_and_defers_the_old_one() {
     process
         .sbrk(16, &mut fixture.frames, &mut fixture.memory)
         .unwrap();
+    // exec前のbreakは確かに動いている。そうでないと下の比較が意味を持たない。
+    assert_eq!(
+        process.sbrk(0, &mut fixture.frames, &mut fixture.memory),
+        Ok(heap_start + 16)
+    );
     let bytes = valid_riscv64_elf();
 
     let context = process
@@ -284,7 +289,8 @@ fn exec_swaps_the_image_and_defers_the_old_one() {
 
 // Catches exec installing a new image that still identity-maps the guard
 // page below the kept kernel stack, so an overflow during a later syscall
-// would silently write into the guard frame again.
+// would silently write into the guard frame again. The guard checked here
+// must be the page directly below the stack bottom.
 #[test]
 fn spawn_and_exec_hide_the_kernel_stack_guard_page() {
     const RAM: core::ops::Range<usize> = 0x8000_0000..0x8018_0000;
@@ -311,6 +317,7 @@ fn spawn_and_exec_hide_the_kernel_stack_guard_page() {
     )
     .unwrap_or_else(|error| panic!("fixture process must spawn: {error:?}"));
     let guard = process.kernel_stack.guard_page();
+    assert_eq!(guard + PAGE_SIZE, process.kernel_stack.bottom());
     let guard_address = VirtAddr::try_new(guard as u64).unwrap();
     let bottom = VirtAddr::try_new(process.kernel_stack.bottom() as u64).unwrap();
 
@@ -384,4 +391,137 @@ fn reclaim_releases_the_retired_image_too() {
         .unwrap_or_else(|error| panic!("reclaim must succeed: {error:?}"));
 
     assert_eq!(fixture.baseline(), before);
+}
+
+// Catches a block that leaves the process runnable or reports the wrong
+// wait: every block must take a runnable process out of the rotation into
+// its own state, name only the pid or pipe it waits on, and wake must make
+// it runnable again.
+#[test]
+fn each_block_records_its_own_wait_until_woken() {
+    /// blockする操作、移った先の状態、`waiting_on`と`waiting_on_pipe`の値。
+    type BlockCase = (fn(&mut Process), ProcessState, Option<usize>, Option<usize>);
+
+    let mut fixture = SpawnFixture::new();
+    let mut process = fixture.spawn("blocker");
+    let cases: [BlockCase; 5] = [
+        (
+            Process::block_on_stdin,
+            ProcessState::BlockedOnStdin,
+            None,
+            None,
+        ),
+        (Process::block_on_io, ProcessState::BlockedOnIo, None, None),
+        (
+            |process| process.block_on_pid(2),
+            ProcessState::BlockedOnPid(2),
+            Some(2),
+            None,
+        ),
+        (
+            |process| process.block_on_pipe(3),
+            ProcessState::BlockedOnPipe(3),
+            None,
+            Some(3),
+        ),
+        (
+            |process| process.block_until(9),
+            ProcessState::BlockedUntil(9),
+            None,
+            None,
+        ),
+    ];
+
+    assert_eq!(
+        (process.waiting_on(), process.waiting_on_pipe()),
+        (None, None)
+    );
+    for (block, state, pid, pipe) in cases {
+        block(&mut process);
+        assert_eq!(process.state, state);
+        assert!(!process.is_runnable());
+        assert_eq!(
+            (process.waiting_on(), process.waiting_on_pipe()),
+            (pid, pipe)
+        );
+        process.wake();
+        assert!(process.is_runnable());
+    }
+}
+
+// Catches cwd or on-CPU accessors that ignore their setters: a spawned
+// process starts at the root (the empty FAT32 path) on no hart, and each
+// accessor must report what its setter last stored, since spawn copies
+// the cwd into the child and the kill path reads the on-CPU flag.
+#[test]
+fn cwd_and_on_cpu_report_what_their_setters_stored() {
+    let mut fixture = SpawnFixture::new();
+    let mut process = fixture.spawn("accessors");
+
+    assert_eq!(process.cwd(), "");
+    process.set_cwd(String::from("bin/tools"));
+    assert_eq!(process.cwd(), "bin/tools");
+
+    assert!(!process.is_on_cpu());
+    process.set_on_cpu(true);
+    assert!(process.is_on_cpu());
+    process.set_on_cpu(false);
+    assert!(!process.is_on_cpu());
+}
+
+// Catches the run loop entering with addresses that are not the
+// process's own: the stack top must be the trap stack's, the context
+// pointer must point at the process's saved context, and the high-water
+// mark must count the words written below the top.
+#[test]
+fn trap_stack_and_context_accessors_point_into_the_process() {
+    let mut fixture = SpawnFixture::new();
+    let mut process = fixture.spawn("entry");
+
+    assert_eq!(process.kernel_stack_top(), process.kernel_stack.top());
+    let context = process.context_ptr();
+    assert!(core::ptr::eq(context, &process.context));
+
+    // 新しいstackは模様のままで、上端の語を書くと8 byte使ったことになる。
+    assert_eq!(process.kernel_stack_high_water(&fixture.memory), Ok(0));
+    fixture
+        .memory
+        .write_u64(
+            process.kernel_stack_top() - PAGE_SIZE,
+            PAGE_SIZE / 8 - 1,
+            0x1234,
+        )
+        .unwrap();
+    assert_eq!(process.kernel_stack_high_water(&fixture.memory), Ok(8));
+}
+
+// Catches Debug forms that drop what a panic message needs: a failed
+// spawn must say whether it kept the image, and a process must show its
+// name and satp without dumping its image.
+#[test]
+fn debug_forms_name_the_process_and_the_kept_image() {
+    let mut fixture = SpawnFixture::new();
+    let failure = Process::spawn(
+        "not-elf",
+        b"not an elf",
+        &[],
+        FileFdTable::new(),
+        &mut fixture.frames,
+        &mut fixture.memory,
+        core::iter::empty(),
+    )
+    .expect_err("a non-ELF payload must fail spawn");
+    assert_eq!(
+        std::format!("{failure:?}"),
+        "SpawnFailure { image_retained: false, .. }"
+    );
+
+    let process = fixture.spawn("shown");
+    let text = std::format!("{process:?}");
+    assert!(
+        text.starts_with("Process { name: \"shown\", kernel_stack: KernelStack {"),
+        "{text}"
+    );
+    let satp = std::format!(", user_satp: {}, .. }}", process.user_satp());
+    assert!(text.ends_with(&satp), "{text}");
 }
