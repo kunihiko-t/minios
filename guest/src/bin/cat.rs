@@ -2,11 +2,13 @@
 //!
 //! file引数があれば順に開いてstdoutへ写し、なければstdinをEOFまで写す。
 //! 開けないfileはstderrへ1行出して次へ進み、最後に1で終了する。
+//! pipelineの読み手が先に終わると、次の書き込みで`EPIPE`を受け取り、
+//! 何も出さずに`BROKEN_PIPE_EXIT`（141）で終了する（`head`の前段など）。
 
 #![no_std]
 #![no_main]
 
-use minios_abi::syscall::{STDIN, STDOUT};
+use minios_abi::syscall::STDIN;
 use minios_guest::{Args, Errno, eprintln, fs::File, io};
 
 const CHUNK_LEN: usize = 512;
@@ -19,7 +21,7 @@ fn copy(fd: usize) -> Result<(), Errno> {
         if read == 0 {
             return Ok(());
         }
-        io::write_all(STDOUT, &chunk[..read])?;
+        io::write_stdout(&chunk[..read])?;
     }
 }
 

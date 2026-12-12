@@ -26,10 +26,20 @@ mod sh_syntax;
 #[path = "bin/wc/count.rs"]
 mod wc_count;
 
+// `head`（`HEAD.ELF`）の引数の読み方と行の切り出し方。binの`mod lines`をhost上で検査する。
+#[cfg(test)]
+#[path = "bin/head/lines.rs"]
+mod head_lines;
+
 use core::{ffi::CStr, iter::FusedIterator};
 
 /// panic時の終了code。全sample guestが失敗時に使う値と同じ。
 pub const FAILURE_EXIT: i32 = 70;
+
+/// 書き込み先のpipeから読み手がいなくなった（`EPIPE`）ときの終了code。
+/// `print!`系macroと`io::write_stdout`は、panicせずにこの値で静かに終了する。
+/// Unixのshellが`SIGPIPE`で終わったprocessへ付ける128+13と同じ値である。
+pub const BROKEN_PIPE_EXIT: i32 = 141;
 
 /// syscallが返した負のerrno（`minios_abi::syscall::E*`の値）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

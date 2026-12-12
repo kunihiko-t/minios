@@ -31,6 +31,16 @@ pub const NOTE_TXT: &[u8] = b"note inside docs\n";
 /// `ls`の長い名前表示と`cat`のLFN解決を検査する。
 pub const LFN_TXT: &[u8] = b"long file contents\n";
 
+/// user shellのdiskへ`DOCS/LINES.TXT`として置く`line 001`から`line 100`までの
+/// 100行（900 byte）。2 clusterにまたがる。pipeの容量（256 byte）と、`head`が
+/// 1回のreadでpipeから受け取れる量（同じく256 byte）の和より長いため、
+/// `cat DOCS/LINES.TXT | head -n 2`の`cat`は書き終える前に必ず`EPIPE`を受け取る。
+pub fn lines_txt() -> Vec<u8> {
+    (1..=100)
+        .flat_map(|line| format!("line {line:03}\n").into_bytes())
+        .collect()
+}
+
 const SECTOR: usize = 512;
 /// fixtureのentryが持つFATの日付（1980-01-01）。年は1980年からの7 bit、
 /// 月は4 bit、日は5 bitで、`(0 << 9) | (1 << 5) | 1`である。
