@@ -290,25 +290,19 @@ impl<R: SectorReader + SectorWriter> Fat32<R> {
                 break;
             }
             clusters_read += 1;
-            match self.next_cluster(cluster, scratch)? {
-                Some(next) => cluster = next,
+            cluster = match self.next_cluster(cluster, scratch)? {
+                Some(next) => next,
+                // chainの末尾まで足りなければzero-fill済みのclusterを繋ぐ。
+                // 次の周回が既存のclusterと同じく、その終端slotか全slotを
+                // 一度だけ数える。
                 None => {
                     let new = self.alloc_cluster(scratch)?;
                     self.set_fat_entry(cluster, new, scratch)?;
-                    if start.is_none() {
-                        start = Some((new, 0));
-                        available = slots_per_cluster as usize;
-                    } else {
-                        available += slots_per_cluster as usize;
-                    }
-                    cluster = new;
-                    if available >= count {
-                        break;
-                    }
+                    new
                 }
-            }
+            };
         }
-        Ok(start.expect("a terminator or a new cluster was found"))
+        Ok(start.expect("the loop ends only after finding a terminator"))
     }
 
     /// `start`から`records`を連続slotへ書き、最後のrecordの位置を返す。
