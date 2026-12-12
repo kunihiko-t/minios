@@ -264,6 +264,13 @@ bench = false
 doctest = false
 
 [[bin]]
+name = "minios-guest-uniq"
+path = "src/bin/uniq/main.rs"
+test = false
+bench = false
+doctest = false
+
+[[bin]]
 name = "minios-guest-grep"
 path = "src/bin/grep/main.rs"
 test = false

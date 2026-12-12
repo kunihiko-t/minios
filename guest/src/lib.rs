@@ -50,6 +50,11 @@ mod tail_lines;
 #[path = "bin/sort/lines.rs"]
 mod sort_lines;
 
+// `uniq`（`UNIQ.ELF`）の引数の読み方と続く同じ行のまとめ方。binの`mod lines`をhost上で検査する。
+#[cfg(test)]
+#[path = "bin/uniq/lines.rs"]
+mod uniq_lines;
+
 // `grep`（`GREP.ELF`）の引数の読み方と行の組み立て方、選び方。binの`mod select`をhost上で検査する。
 #[cfg(test)]
 #[path = "bin/grep/select.rs"]
