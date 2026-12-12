@@ -27,9 +27,15 @@ impl<R: SectorReader + SectorWriter> Fat32<R> {
     }
 
     /// `path`が示すfileを作成またはwritableに開く。fileが既にあれば
-    /// 内容を保ったまま記述子を返す。無ければ親directoryへentryを追加し、
-    /// 空のfileとして返す。最終要素が8.3へ正規化できれば8.3 entryだけを
-    /// 作り（小文字は大文字化）、できなければLFN record列と8.3 aliasを作る。
+    /// POSIXの`creat`と同じく長さ0へ切り詰め、cluster chainを解放してから
+    /// 記述子を返す。無ければ親directoryへentryを追加し、空のfileとして
+    /// 返す。最終要素が8.3へ正規化できれば8.3 entryだけを作り（小文字は
+    /// 大文字化）、できなければLFN record列と8.3 aliasを作る。
+    ///
+    /// 既存fileの切り詰めは`unlink_file`と同じ規約で、chainが破損して
+    /// いればentryもFATも触らずに`CorruptChain`で失敗する。callerは同じ
+    /// entryを指す他のfdを長さ0へ揃えること（解放したclusterを指したまま
+    /// にしない）。
     pub fn create_file(&mut self, path: &str) -> Result<FileDesc, FatError<R::Error>> {
         for part in path.split('/') {
             if !is_valid_component(part) {
@@ -69,12 +75,24 @@ impl<R: SectorReader + SectorWriter> Fat32<R> {
             if entry.directory {
                 return Err(FatError::IsDirectory);
             }
-            return Ok(FileDesc {
-                first_cluster: entry.first_cluster,
-                size: entry.size,
+            // chainが破損しているなら、entryもFATも触らずに失敗する。
+            if entry.first_cluster != 0 {
+                if !self.is_data_cluster(entry.first_cluster) {
+                    return Err(FatError::CorruptChain);
+                }
+                self.chain_tail(entry.first_cluster, &mut scratch)?;
+            }
+            let file = FileDesc {
+                first_cluster: 0,
+                size: 0,
                 dir_cluster: loc.cluster,
                 dir_index: loc.index,
-            });
+            };
+            // entryを空にしてからchainを解放する。間で止まってもentryが
+            // 解放済みclusterを指すことはなく、clusterが漏れるだけで済む。
+            self.sync_dir_entry(&file, &mut scratch)?;
+            self.free_chain(entry.first_cluster, &mut scratch)?;
+            return Ok(file);
         }
 
         let (cluster, index) = self.place_new_entry(dir_cluster, new, &mut scratch, |record| {

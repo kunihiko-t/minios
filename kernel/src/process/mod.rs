@@ -401,6 +401,22 @@ impl FileFdTable {
         }
     }
 
+    /// `dir_location`が指すentryを開いているfdを、長さ0のfileとして
+    /// 扱わせる。`create`が既存fileを切り詰めるとcluster chainは解放される
+    /// ため、古い`first_cluster`と`size`を残すと解放済みclusterを読み書き
+    /// し得る。offsetは保つので、以後の`read`はEOFを返し、0を超えるoffset
+    /// への`write`は穴あきとして拒否される。pipe端はdir entryを指さない
+    /// ため対象外である。
+    fn truncate_fd_at(&mut self, dir_cluster: u32, dir_index: u32) {
+        for entry in self.slots.iter_mut().flatten() {
+            if let FdEntry::File(file) = entry
+                && file.desc.dir_location() == (dir_cluster, dir_index)
+            {
+                file.desc.truncate();
+            }
+        }
+    }
+
     /// `(old_cluster, old_index)`を指すfdのwrite-back先を
     /// `(new_cluster, new_index)`へ書き換える。cross-directory moveで
     /// entryが別dirのslotへ移った際、開いているfile fdを追従させる。
@@ -805,6 +821,13 @@ impl Process {
     #[cfg(not(target_arch = "riscv32"))]
     pub fn revoke_fd_at(&mut self, dir_cluster: u32, dir_index: u32) {
         self.file_fds.revoke_fd_at(dir_cluster, dir_index);
+    }
+
+    /// `(dir_cluster, dir_index)`のdir entryを指すfdを長さ0へ揃える。
+    /// `create`が既存fileを切り詰めた後にtable経由で呼ばれる。
+    #[cfg(not(target_arch = "riscv32"))]
+    pub fn truncate_fd_at(&mut self, dir_cluster: u32, dir_index: u32) {
+        self.file_fds.truncate_fd_at(dir_cluster, dir_index);
     }
 
     /// `(old_cluster, old_index)`を指すfdのwrite-back先を
@@ -1369,6 +1392,18 @@ impl ProcessTable {
     pub fn revoke_file_fds(&mut self, dir_cluster: u32, dir_index: u32) {
         for process in self.procs.iter_mut() {
             process.revoke_fd_at(dir_cluster, dir_index);
+        }
+    }
+
+    /// `(dir_cluster, dir_index)`のdir entryを指すfdを全processで長さ0の
+    /// fileとして扱わせる。`create`が既存fileを切り詰めるとcluster chainは
+    /// 解放されるため、fdを閉じずに記述子だけを空へ揃える。fd番号は
+    /// 変わらないので、保持しているfdが別のfileを指すことはない。呼び出し
+    /// process自身のfdも対象になる。trap窓からのみ呼ばれる。
+    #[cfg(not(target_arch = "riscv32"))]
+    pub fn truncate_file_fds(&mut self, dir_cluster: u32, dir_index: u32) {
+        for process in self.procs.iter_mut() {
+            process.truncate_fd_at(dir_cluster, dir_index);
         }
     }
 

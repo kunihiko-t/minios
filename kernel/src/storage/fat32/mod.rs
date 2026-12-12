@@ -148,6 +148,14 @@ impl FileDesc {
         self.size
     }
 
+    /// 長さ0の空fileとして扱わせる。`create_file`が同じentryを切り詰めて
+    /// cluster chainを解放した後、他のfdが解放済みclusterを読み書きしない
+    /// よう、記述子の`first_cluster`と`size`を空へ揃える。
+    pub fn truncate(&mut self) {
+        self.first_cluster = 0;
+        self.size = 0;
+    }
+
     /// host testが任意のdir位置を持つ記述子を組み立てるための構築子。
     /// fd失効の照合だけを検査する用途なので内容値は検証しない。
     #[cfg(test)]
@@ -157,6 +165,17 @@ impl FileDesc {
             size: 0,
             dir_cluster,
             dir_index,
+        }
+    }
+
+    /// `for_test`の記述子へ内容のclusterとsizeを持たせる。切り詰めの照合を
+    /// host testで検査する用途であり、clusterの実在は検証しない。
+    #[cfg(test)]
+    pub(crate) const fn with_content_for_test(self, first_cluster: u32, size: u32) -> Self {
+        Self {
+            first_cluster,
+            size,
+            ..self
         }
     }
 }

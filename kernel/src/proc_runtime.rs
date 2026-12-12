@@ -481,6 +481,22 @@ pub(crate) unsafe fn revoke_file_fds(dir_cluster: u32, dir_index: u32) {
     }
 }
 
+/// `(dir_cluster, dir_index)`のdir entryを指すfdを全processで長さ0の
+/// fileとして扱わせる。`create`が既存fileを切り詰めるとcluster chainは
+/// 解放されるため、古い記述子のまま解放済みclusterを読み書きさせない。
+///
+/// # Safety
+///
+/// trap handlerの実行窓からのみ呼び、借用をtrapの外へ持ち出さないこと。
+#[cfg(target_arch = "riscv64")]
+#[allow(clippy::deref_addrof)]
+pub(crate) unsafe fn truncate_file_fds(dir_cluster: u32, dir_index: u32) {
+    let table = unsafe { *&raw const PROC_TABLE_PTR };
+    if let Some(table) = unsafe { table.as_mut() } {
+        table.truncate_file_fds(dir_cluster, dir_index);
+    }
+}
+
 /// `(old_cluster, old_index)`のdir entryを指すfdを全processで
 /// `(new_cluster, new_index)`へ追従させる。cross-directory moveで
 /// entryの物理位置が変わってもopen file fdを有効に保つ。

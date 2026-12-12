@@ -630,11 +630,23 @@ fn create_own_entries(fs: &mut Volume<'_>, steps: &mut Steps, payload: &[u8]) {
         );
     }
     // 8.3名は大文字と小文字を区別しないため、既存のfileを開き直す。
+    // `create`は既存fileを長さ0へ切り詰めてchainを解放するので、同じ
+    // payloadを書き直す。解放を漏らせばfsck.fatが未参照のclusterを見つける。
+    let reopened = fs.create_file("new.txt");
     steps.expect(
-        "reopen new.txt",
-        fs.create_file("new.txt")
-            .is_ok_and(|file| file.size() as usize == PAYLOAD_LEN),
+        "truncate new.txt",
+        reopened.as_ref().is_ok_and(|file| file.size() == 0),
     );
+    if let Ok(mut file) = reopened {
+        steps.expect(
+            "rewrite NEW.TXT",
+            fs.write_range(&mut file, 0, payload).is_ok(),
+        );
+        steps.expect(
+            "overwrite a whole sector of the rewritten NEW.TXT",
+            fs.write_range(&mut file, 512, &payload[..512]).is_ok(),
+        );
+    }
     let long = fs.create_file("A long file name.txt");
     steps.expect("create a long name", long.is_ok());
     if let Ok(mut file) = long {

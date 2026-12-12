@@ -92,8 +92,9 @@ pub trait ControlSource {
         Err(ENOSYS)
     }
 
-    /// `path`のfileを作成またはwritableに開き、割り当てたfdを返す。
-    /// `Err`はそのまま`a0`へ返すerrnoである。default実装は`ENOSYS`。
+    /// `path`のfileを作成するか長さ0へ切り詰めてwritableに開き、
+    /// 割り当てたfdを返す。`Err`はそのまま`a0`へ返すerrnoである。
+    /// default実装は`ENOSYS`。
     fn create_file(&mut self, path: &str) -> Result<usize, isize> {
         let _ = path;
         Err(ENOSYS)

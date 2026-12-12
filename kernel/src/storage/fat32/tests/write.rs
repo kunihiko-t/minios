@@ -54,6 +54,70 @@ fn create_file_writes_entry_and_reuses_existing() {
     ));
 }
 
+// Catches create_file keeping an existing file's bytes: like POSIX
+// `creat`, it must empty the entry (size 0, no first cluster) and return
+// every cluster of the old chain to the FAT, so a shorter rewrite leaves
+// no stale tail behind.
+#[test]
+fn create_file_truncates_an_existing_file_and_frees_its_chain() {
+    let mut fs = mounted_writable_fixture();
+    let mut desc = fs.create_file("NEW.TXT").unwrap();
+    // 1 cluster（512 byte）を越える600 byteで、chainを2 clusterにする。
+    assert_eq!(fs.write_range(&mut desc, 0, &[b'x'; 600]).unwrap(), 600);
+    assert_eq!((desc.first_cluster, desc.size), (3, 600));
+    let second = read_u32(sector_of(&fs, 32), 3 * 4) & 0x0fff_ffff;
+    assert!(
+        (6..0x0fff_fff8).contains(&second),
+        "second cluster {second}"
+    );
+
+    // 大小文字の違う名前でも同じentryを開き、長さ0へ切り詰める。
+    let mut again = fs.create_file("new.txt").unwrap();
+    assert_eq!((again.first_cluster, again.size), (0, 0));
+    assert_eq!((again.dir_cluster, again.dir_index), (2, 2));
+    // dir entryも空になり、chainの2 clusterはどちらもfreeへ戻る。
+    let root = sector_of(&fs, 33);
+    assert_eq!(read_u32(root, 64 + 28), 0);
+    assert_eq!(read_u16(root, 64 + 26), 0);
+    assert_eq!(read_u16(root, 64 + 20), 0);
+    let fat = sector_of(&fs, 32);
+    assert_eq!(read_u32(fat, 3 * 4) & 0x0fff_ffff, 0);
+    assert_eq!(read_u32(fat, second as usize * 4) & 0x0fff_ffff, 0);
+
+    // 短い内容で書き直すと、前の内容の続きは残らない。
+    assert_eq!(fs.write_range(&mut again, 0, b"hi").unwrap(), 2);
+    let reopened = fs.open_file("NEW.TXT").unwrap();
+    assert_eq!(reopened.size(), 2);
+    let mut buf = [0; 8];
+    assert_eq!(fs.read_range(&reopened, 0, &mut buf).unwrap(), 2);
+    assert_eq!(&buf[..2], b"hi");
+}
+
+// Catches create_file truncating through a corrupt chain: like
+// unlink_file it must refuse with CorruptChain before touching the entry
+// or the FAT.
+#[test]
+fn create_file_refuses_to_truncate_a_corrupt_chain() {
+    let mut fat = writable_fat();
+    write_fat_entry(&mut fat, 4, 4);
+    let mut root = [0; 512];
+    write_directory_entry(&mut root, 0, b"LOOP    TXT", 0x20, 4, 5);
+    let mut fs = Fat32::mount(MemoryReader::with_sectors([
+        (0, writable_boot_sector()),
+        (32, fat),
+        (33, root),
+    ]))
+    .unwrap();
+    assert!(matches!(
+        fs.create_file("LOOP.TXT"),
+        Err(FatError::CorruptChain)
+    ));
+    let root = sector_of(&fs, 33);
+    assert_eq!(read_u32(root, 28), 5);
+    assert_eq!(read_u16(root, 26), 4);
+    assert_eq!(read_u32(sector_of(&fs, 32), 4 * 4) & 0x0fff_ffff, 4);
+}
+
 // Catches write_range skipping cluster allocation, writing the wrong
 // LBA, or forgetting the dir entry write-back.
 #[test]
@@ -108,7 +172,6 @@ fn write_range_extends_across_clusters_and_rejects_sparse_offsets() {
     assert_eq!(buf, data);
 
     // sizeを越えるoffsetは穴あきwriteになるため拒否する。
-    let mut desc = fs.create_file("NEW.TXT").unwrap();
     assert!(matches!(
         fs.write_range(&mut desc, 701, b"x"),
         Err(FatError::InvalidOffset)

@@ -215,7 +215,8 @@ optionは`--smp`と`--repeat`のどちらもtest名の前後どちらにも置�
 `file`ではfile_read guestのimageをpayload loaderとvirtio-blk diskの両方とともに起動し、guestが`read_file` syscallで`DOCS/NOTE.TXT`を読んで内容を標準出力へ出し、終了コード42を返すことを要求します。
 `file-fd`ではfile_fd guestが同じfileを`open`して分割`read`でoffsetを進め、EOF、二重`close`と未割り当てfdの`EBADF`、存在しないfileの`ENOENT`を確かめてから終了コード42を返すことを要求します。
 `file-write`ではfile_write guestが`GUEST.TXT`を`create`して内容を`write`し、閉じてから`open`で読み直して内容を往復させます。
-writable fdへの`read`とread-only fdへの`write`の`EBADF`、directoryへの`create`の`EISDIR`も確かめてから、書いた内容を標準出力へ出し終了コード42を返すことを要求します。
+writable fdへの`read`とread-only fdへの`write`の`EBADF`、directoryへの`create`の`EISDIR`も確かめます。
+既存の`GUEST.TXT`への`create`が長さ0へ切り詰め、先に開いていたfdの`read`が0を返すこと、短い内容で書き直すと古い内容の後半が残らないことも確かめてから、最初に書いた内容を標準出力へ出し終了コード42を返すことを要求します。
 `file-unlink`ではfile_unlink guestが`UNLINK.TXT`を作成して`unlink`し、削除したentryを指すfdが`EBADF`で失効すること、再`open`と再`unlink`が`ENOENT`、directoryへの`unlink`が`EISDIR`を返すことを確かめます。
 その後、同名で作り直して新しい内容を読み戻し、標準出力へ出して終了コード42を返すことを要求します。
 `file-seek`ではfile_seek guestが`pread`/`pwrite`がfdのoffsetを動かさないこと、`lseek`のSET/CUR/ENDとEOF越えseek、負になる結果や未知のwhenceの`EINVAL`、方向性fdへの`pread`/`pwrite`の`EBADF`、consoleを指すfdへの`lseek`の`ESPIPE`を確かめます。

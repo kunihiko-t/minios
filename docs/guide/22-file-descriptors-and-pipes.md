@@ -5,7 +5,7 @@
 processごとのfd tableが、console、file fd、pipe端を同じslot配列で管理する構造を説明できるようになります。
 `open`、`read`、`close`、`create`、`write`、`lseek`、`pread`、`pwrite`が、fdのoffsetと方向をどう扱うかを追います。
 `stat`、`fstat`、`readdir`がmetadataを固定layoutでuser bufferへ返す規約を確認します。
-`unlink`と`rename`が全processのfdを失効または追従させる理由を確認します。
+`unlink`、`rename`、既存fileへの`create`が、全processのfdを失効、追従、切り詰めさせる理由を確認します。
 kernel所有のring bufferであるpipeについて、block、EOF、`EPIPE`、`ESPIPE`の規約を確認します。
 `dup2`でfd 1をpipeへ差し替え、childの標準出力を受け取る仕組みを説明できるようになります。
 
@@ -68,14 +68,21 @@ file fdの`size`は`FileDesc`が持つ値ですが、`mtime`は`Fat32::modified_
 `a1`=0は作業directory（既定はroot）を指す`readdir`固有の規約で、indexが末尾を越えると0を返します。
 どの経路もout bufferの`EFAULT`をsourceの呼び出しより先に確定し、成功時は`ReadComplete`経由でscratchからuser memoryへcopyします。
 
-### unlinkとrenameによるfdの失効と追従
+### unlink、rename、createによるfdの失効、追従、切り詰め
 
 `unlink`は`unlink_file`で削除したentryの`(dir_cluster, dir_index)`を受け取り、[`kernel/src/main.rs`](../../kernel/src/main.rs)の`revoke_file_fds`を呼びます。
 `ProcessTable::revoke_file_fds`は全processのtableを走査し、同じdir entryを指す`FdEntry::File`を`None`にします。
 FAT32はclusterを即座に解放するため、fdを残すと再利用されたclusterへの読み書きで別fileを壊すからです。
 呼び出しprocess自身のfdも失効し、以後の操作は`EBADF`になります。
 `rename`は`RenameOutcome`を返し、`moved`があれば`relocate_file_fds`で開いたfdのwrite-back先を新しいdir entryへ書き換え、`replaced`があれば置き換えられたtargetのfdを失効させます。
-pipe端はdir entryを指さないため、どちらの走査でも対象外です。
+既存fileへの`create`は、fdを失効させずに切り詰めを伝えます。
+`create`は切り詰めたentryの`(dir_cluster, dir_index)`で`truncate_file_fds`を呼び、`ProcessTable::truncate_file_fds`が全processで同じdir entryを指す`FdEntry::File`の`FileDesc`を長さ0にします。
+伝えないと、他のfdの`FileDesc`は解放した旧chainを指したまま残り、`unlink`と同じく再利用されたclusterを読み書きしてしまいます。
+entryは残るため、fdとそのoffsetは保ちます。
+失効させると、空いたslotを`create`自身の新しいfdが再利用するため、古いfdを閉じるつもりの`close`が新しいfdを閉じてしまいます。
+長さ0になったfdの`read`は0を返し、offsetが0より大きいwritable fdの`write`は穴あき書き込みとして`EINVAL`になります。
+各fdは自分の`FileDesc`を持つため、切り詰めた後に別のfdで書いた内容は、これらのfdからは見えません。
+pipe端はdir entryを指さないため、どの走査でも対象外です。
 
 ### pipe
 
@@ -189,6 +196,7 @@ childのExitが`spawn-child`より先に来るのは、childの出力がconsole�
 - 同じfdで読みと書きを混ぜる：`open`のfdはread専用、`create`のfdはwrite専用であり、逆方向の操作は`EBADF`です。
 - `pread`の後に`read`が続きから読むと期待する：`pread`と`pwrite`はfdのoffsetを動かさず、`read`は`lseek`か直前の`read`で決まった位置から進みます。
 - `unlink`後もfdが使えると考える：削除したentryを指すfdは全processで失効し、呼び出し側自身の`read`や`close`も`EBADF`になります。
+- 切り詰める前に開いたfdで書き直した内容を読めると考える：既存fileへの`create`は同じfileを指す他のfdを長さ0にし、各fdは自分の`FileDesc`を持つため、新しい内容は開き直したfdから読みます。
 - pipeの`write`が常に全量を書くと考える：空きが`PIPE_CAPACITY`未満なら書けた分だけを返すため、guestは戻り値を見て残りを書き直します。
 - write端を閉じ忘れたまま`read`でEOFを待つ：childへ継承したwrite端も数えるため、全processのwrite端が0になるまで`read`はblockし続けます。
 - `dup2`の後に元のwrite端を閉じ忘れる：fd 1へ複製したwrite端と元のwrite端は別々に数えるため、両方を閉じないとreaderはEOFを受け取れません。
