@@ -281,3 +281,51 @@ fn lfn_names_that_are_not_path_components_fall_back_to_the_alias() {
         assert_eq!(fs.stat(alias).unwrap().size, size, "{alias}");
     }
 }
+
+/// rootの残りを2 slotにする。HELLO.TXTとSUBDIRの後へ8.3名のfileを12個
+/// 置き、index 14と15だけを空ける。
+fn leave_two_root_slots<const N: usize>(fs: &mut Fat32<MemoryReader<N>>, skip: &str) {
+    for name in ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"] {
+        let name = std::format!("{name}.TXT");
+        if name != skip {
+            fs.create_file(&name).unwrap();
+        }
+    }
+}
+
+// Catches the directory tail being reserved one cluster short when a long
+// name needs two new clusters: a newly linked cluster was counted twice, so
+// the write ran off the chain with CorruptChain after leaving orphan LFN
+// records. 21 slots must fit 2 in root, 16 in cluster 3 and 3 in cluster 6.
+#[test]
+fn a_long_name_that_needs_two_new_clusters_is_written_whole() {
+    let mut fs = mounted_writable_fixture();
+    leave_two_root_slots(&mut fs, "");
+    let name = "n".repeat(255);
+    let desc = fs.create_file(&name).unwrap();
+    assert_eq!((desc.dir_cluster, desc.dir_index), (6, 2));
+    assert_eq!(sector_of(&fs, 37)[3 * 32], 0x00);
+    let listed = names(&mut fs, "");
+    assert_eq!(listed.len(), 15);
+    assert_eq!(listed.last(), Some(&name));
+    assert_eq!(fs.open_file(&name).unwrap().dir_cluster, 6);
+}
+
+// Catches a rename losing the file when the destination needs two new
+// directory clusters: the source entry is removed only after the space is
+// reserved, so the renamed file must keep its data under the new name.
+#[test]
+fn renaming_to_a_long_name_that_needs_two_new_clusters_keeps_the_file() {
+    let mut fs = mounted_writable_fixture();
+    let mut desc = fs.create_file("A.TXT").unwrap();
+    assert_eq!(fs.write_range(&mut desc, 0, b"keep me"), Ok(7));
+    leave_two_root_slots(&mut fs, "A.TXT");
+    let name = "n".repeat(255);
+    fs.rename("A.TXT", &name).unwrap();
+    assert!(matches!(fs.open_file("A.TXT"), Err(FatError::NotFound)));
+    let renamed = fs.open_file(&name).unwrap();
+    assert_eq!(renamed.size, 7);
+    let mut data = [0; 7];
+    assert_eq!(fs.read_range(&renamed, 0, &mut data), Ok(7));
+    assert_eq!(&data, b"keep me");
+}
