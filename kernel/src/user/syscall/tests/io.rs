@@ -154,6 +154,31 @@ fn write_reports_oversized_lengths_with_einval() {
     assert!(sink.frames.is_empty());
 }
 
+// Catches the write length check rejecting the documented maximum: a
+// write of exactly MAX_WRITE_LEN bytes must reach the console in one frame.
+#[test]
+fn write_accepts_exactly_max_write_len() {
+    let mut sink = FakeSink::default();
+    let mut source = FakeSource::scripted(b"");
+    let (context, flow) = dispatch_fixture(
+        WRITE_NUMBER,
+        STDOUT,
+        MESSAGE_PAGE,
+        MAX_WRITE_LEN,
+        &mut sink,
+        &mut source,
+        &mut scratch(),
+    );
+
+    assert_eq!(flow, SyscallFlow::Resume);
+    assert_eq!(context.register(10), MAX_WRITE_LEN);
+    // MESSAGE page 1枚がそのまま1 frameになる。先頭は`MESSAGE`である。
+    assert_eq!(sink.frames.len(), 1);
+    assert_eq!(sink.frames[0].0, FrameKind::Stdout);
+    assert_eq!(sink.frames[0].1.len(), MAX_WRITE_LEN);
+    assert!(sink.frames[0].1.starts_with(MESSAGE));
+}
+
 // Catches dereferencing an unmapped guest pointer or copying before the
 // page walk completes.
 #[test]
@@ -401,6 +426,26 @@ fn read_reports_oversized_lengths_with_einval() {
     assert_eq!(context.register(10), EINVAL as usize);
     assert_eq!(source.reads, 0);
     assert!(sink.frames.is_empty());
+}
+
+// Catches the read length check rejecting the documented maximum: a read
+// of exactly MAX_READ_LEN bytes must reach stdin.
+#[test]
+fn read_accepts_exactly_max_read_len() {
+    let mut sink = FakeSink::default();
+    let mut source = FakeSource::scripted(b"hello");
+    let (_, flow) = dispatch_fixture(
+        READ_NUMBER,
+        STDIN,
+        MESSAGE_PAGE,
+        MAX_READ_LEN,
+        &mut sink,
+        &mut source,
+        &mut scratch(),
+    );
+
+    assert_eq!(read_completion(flow), (MESSAGE_PAGE as u64, 5));
+    assert_eq!(source.reads, 1);
 }
 
 // Catches consuming stdin before the destination range is validated.
@@ -668,6 +713,52 @@ fn read_file_rejects_bad_arguments_before_touching_the_source() {
     assert_eq!(flow, SyscallFlow::Resume);
     assert_eq!(context.register(10), 0);
     assert_eq!(source.reads, 0);
+}
+
+// Catches read_file's length checks rejecting the documented maxima: a
+// MAX_PATH_LEN-byte path and a MAX_READ_LEN-byte buffer must both be
+// accepted.
+#[test]
+fn read_file_accepts_the_longest_path_and_buffer() {
+    let mut sink = FakeSink::default();
+    let mut source = FileSource::serving(b"file data");
+    let path = [b'A'; MAX_PATH_LEN];
+    // bufferはpage全体を指す。pathはsourceを呼ぶ前にcopy済みのため、
+    // 同じpageに重なっていてよい。
+    let (_, flow) = dispatch_file_fixture(
+        MESSAGE_PAGE,
+        MAX_PATH_LEN,
+        MESSAGE_PAGE,
+        MAX_READ_LEN,
+        &path,
+        &mut sink,
+        &mut source,
+        &mut scratch(),
+    );
+
+    assert_eq!(read_completion(flow), (MESSAGE_PAGE as u64, 9));
+    assert_eq!(source.seen_path.as_deref(), Some(path.as_slice()));
+}
+
+// Catches complete_read dropping the received bytes or the count: the
+// first `len` bytes of the data must land in the guest buffer with `len`
+// in a0, and an unwritable destination must leave EFAULT in a0 instead.
+#[test]
+fn complete_read_copies_into_the_guest_and_reports_the_count() {
+    use crate::user::{memory::copy_from_user, syscall::complete_read};
+
+    let (space, mut memory) = message_space(b"");
+    let mut context = syscall_context(READ_NUMBER, STDIN, MESSAGE_PAGE, 16);
+
+    let start = MESSAGE_PAGE as u64 + 4;
+    complete_read(&mut context, &space, &mut memory, start, 5, b"hello, world");
+    assert_eq!(context.register(10), 5);
+    let mut guest = [0xffu8; 12];
+    copy_from_user(&space, &memory, MESSAGE_PAGE as u64, &mut guest).unwrap();
+    assert_eq!(&guest, b"\0\0\0\0hello\0\0\0");
+
+    complete_read(&mut context, &space, &mut memory, 0x40_000, 5, b"hello");
+    assert_eq!(context.register(10), EFAULT as usize);
 }
 
 // Catches EFAULT not being reported for an unreadable path pointer or an

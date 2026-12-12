@@ -67,6 +67,30 @@ fn open_returns_the_allocated_fd_and_validates_the_path() {
     assert_eq!(context.register(10), ENOENT as usize);
 }
 
+// Catches the shared path copy rejecting the documented maximum: a path
+// of exactly MAX_PATH_LEN bytes must reach the source whole.
+#[test]
+fn open_accepts_a_path_of_exactly_max_path_len() {
+    let mut sink = FakeSink::default();
+    let mut source = FileSource::serving(b"");
+    let path = [b'A'; MAX_PATH_LEN];
+    let (context, flow) = dispatch_numbered_file_fixture(
+        OPEN_NUMBER,
+        MESSAGE_PAGE,
+        MAX_PATH_LEN,
+        0,
+        0,
+        &path,
+        &mut sink,
+        &mut source,
+        &mut scratch(),
+    );
+
+    assert_eq!(flow, SyscallFlow::Resume);
+    assert_eq!(context.register(10), FIRST_FILE_FD);
+    assert_eq!(source.seen_path.as_deref(), Some(path.as_slice()));
+}
+
 // Catches read on a file fd not reaching read_fd, not truncating at the
 // buffer, or swallowing source errno.
 #[test]
@@ -647,4 +671,62 @@ fn getcwd_copies_the_absolute_path_and_checks_the_buffer() {
         assert_eq!(flow, SyscallFlow::Resume);
         assert_eq!(context.register(10), errno as usize);
     }
+}
+
+/// cwdとして、guestへ見せる中で最長の絶対pathを返すsource。cwdは
+/// `MAX_PATH_LEN` byte以内で、`path::display`が先頭に`/`を足す。
+struct LongestCwdSource;
+
+impl LongestCwdSource {
+    fn cwd() -> Vec<u8> {
+        let mut cwd = vec![b'A'; MAX_PATH_LEN + 1];
+        cwd[0] = b'/';
+        cwd
+    }
+}
+
+impl ControlSource for LongestCwdSource {
+    type Error = SinkError;
+
+    fn read_stdin(&mut self, _output: &mut [u8]) -> Result<Option<usize>, Self::Error> {
+        Ok(None)
+    }
+
+    fn getcwd(&mut self, output: &mut [u8]) -> Result<usize, isize> {
+        // control層と同じく、収まらないbufferは`EINVAL`である。
+        let cwd = Self::cwd();
+        output
+            .get_mut(..cwd.len())
+            .ok_or(EINVAL)?
+            .copy_from_slice(&cwd);
+        Ok(cwd.len())
+    }
+}
+
+// Catches getcwd capping the buffer below the longest absolute path, or
+// checking more of the caller's buffer than it can fill: a request longer
+// than MAX_PATH_LEN + 1 bytes is cut to that length, so a buffer that ends
+// at the page boundary still receives the longest cwd.
+#[test]
+fn getcwd_fits_the_longest_cwd_and_caps_longer_requests() {
+    let mut sink = FakeSink::default();
+    let mut source = LongestCwdSource;
+    let mut scratch_buf = scratch();
+    let cwd = LongestCwdSource::cwd();
+    // pageの残りがちょうど最長cwdの長さになる位置から、page 1枚分を要求する。
+    let start = MESSAGE_PAGE + PAGE_SIZE - cwd.len();
+    let (_, flow) = dispatch_numbered_file_fixture(
+        GETCWD_NUMBER,
+        start,
+        PAGE_SIZE,
+        0,
+        0,
+        b"",
+        &mut sink,
+        &mut source,
+        &mut scratch_buf,
+    );
+
+    assert_eq!(read_completion(flow), (start as u64, cwd.len()));
+    assert_eq!(&scratch_buf[..cwd.len()], cwd.as_slice());
 }

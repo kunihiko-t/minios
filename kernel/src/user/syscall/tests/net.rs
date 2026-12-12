@@ -2,6 +2,8 @@
 //! 検証、`SockAddr`のLE変換、`RecvComplete`の二領域copy layout、
 //! 未受信時の`Blocked`巻き戻しをfixtureで確かめる。
 
+use minios_abi::syscall::SOCKADDR_LEN;
+
 use super::*;
 
 const SOCKET_NUMBER: usize = SyscallNumber::Socket as usize;
@@ -240,4 +242,121 @@ fn recvfrom_bad_socket_maps_badf() {
     );
     assert_eq!(flow, SyscallFlow::Resume);
     assert_eq!(context.register(10) as isize, EBADF);
+}
+
+// Catches sendto's length check drifting from MAX_READ_LEN: a payload of
+// exactly MAX_READ_LEN bytes must reach the source, and one byte more must
+// be EINVAL before anything is copied or sent.
+#[test]
+fn sendto_accepts_max_read_len_and_rejects_one_more() {
+    for (len, a0, sent_len) in [
+        (MAX_READ_LEN, MAX_READ_LEN, Some(MAX_READ_LEN)),
+        (MAX_READ_LEN + 1, EINVAL as usize, None),
+    ] {
+        let mut sink = FakeSink::default();
+        let mut source = NetSource {
+            send_result: Ok(MAX_READ_LEN),
+            ..NetSource::default()
+        };
+        let (context, flow) = net_fixture(
+            SENDTO_NUMBER,
+            3,
+            MESSAGE_PAGE,
+            len,
+            MESSAGE_PAGE + ADDR_OFFSET,
+            &mut sink,
+            &mut source,
+            &mut scratch(),
+        );
+        assert_eq!(flow, SyscallFlow::Resume, "len {len}");
+        assert_eq!(context.register(10), a0, "len {len}");
+        assert_eq!(
+            source.sent.map(|(_, data, _, _)| data.len()),
+            sent_len,
+            "len {len}"
+        );
+    }
+}
+
+// Catches recvfrom's length check drifting: the sockaddr is staged right
+// after the payload in the MAX_READ_LEN-byte scratch, so MAX_READ_LEN -
+// SOCKADDR_LEN bytes is the longest buffer it accepts, and one byte more
+// must be EINVAL before the source is asked.
+#[test]
+fn recvfrom_accepts_the_longest_buffer_and_rejects_one_more() {
+    let longest = MAX_READ_LEN - SOCKADDR_LEN;
+    let mut sink = FakeSink::default();
+    let mut source = NetSource {
+        recv_result: Ok(Some(([10, 0, 2, 99], 7777, longest))),
+        ..NetSource::default()
+    };
+    let mut scratch_buf = scratch();
+    let (_, flow) = net_fixture(
+        RECVFROM_NUMBER,
+        0,
+        MESSAGE_PAGE,
+        longest,
+        MESSAGE_PAGE + ADDR_OFFSET,
+        &mut sink,
+        &mut source,
+        &mut scratch_buf,
+    );
+    assert_eq!(
+        flow,
+        SyscallFlow::RecvComplete {
+            start: MESSAGE_PAGE as u64,
+            len: longest,
+            addr_start: (MESSAGE_PAGE + ADDR_OFFSET) as u64,
+        }
+    );
+    // sockaddrはscratchの末尾`SOCKADDR_LEN` byteに収まる。
+    assert_eq!(
+        scratch_buf[longest..longest + 4],
+        0x0A00_0263u32.to_le_bytes()
+    );
+
+    let mut source = NetSource {
+        recv_result: Ok(Some(([10, 0, 2, 99], 7777, longest + 1))),
+        ..NetSource::default()
+    };
+    let (context, flow) = net_fixture(
+        RECVFROM_NUMBER,
+        0,
+        MESSAGE_PAGE,
+        longest + 1,
+        MESSAGE_PAGE + ADDR_OFFSET,
+        &mut sink,
+        &mut source,
+        &mut scratch(),
+    );
+    assert_eq!(flow, SyscallFlow::Resume);
+    assert_eq!(context.register(10), EINVAL as usize);
+    assert_eq!(source.recv_sock, None);
+}
+
+// Catches recvfrom checking only one of its two output ranges: an
+// unwritable buffer or an unwritable sockaddr alone must be EFAULT before
+// the source is asked.
+#[test]
+fn recvfrom_rejects_an_unwritable_buffer_or_sockaddr() {
+    for (buf, addr) in [(0x5000, MESSAGE_PAGE + ADDR_OFFSET), (MESSAGE_PAGE, 0x5000)] {
+        let mut sink = FakeSink::default();
+        let mut source = NetSource {
+            recv_result: Ok(Some(([10, 0, 2, 99], 7777, 5))),
+            ..NetSource::default()
+        };
+        let (context, flow) = net_fixture(
+            RECVFROM_NUMBER,
+            0,
+            buf,
+            64,
+            addr,
+            &mut sink,
+            &mut source,
+            &mut scratch(),
+        );
+        assert_eq!(flow, SyscallFlow::Resume, "buf {buf:#x}, addr {addr:#x}");
+        assert_eq!(context.register(10) as isize, EFAULT);
+        assert_eq!(source.recv_sock, None);
+    }
 }

@@ -449,6 +449,37 @@ fn spawn_rejects_invalid_argv_before_the_source() {
     assert_eq!(source.spawns, 0);
 }
 
+// Catches the argv copy reserving less than the worst case up front: the
+// copy would then grow `strings` with an infallible allocation, so a full
+// kernel heap would abort the kernel instead of failing spawn with ENOMEM.
+#[test]
+fn spawn_argv_reserves_the_worst_case_before_copying() {
+    use super::super::dispatch::copy_spawn_argv;
+
+    let base = MESSAGE_PAGE as u64;
+    let page = spawn_page(
+        &[(base + 1024, 1), (base + 1040, 2)],
+        &[(1024, b"a"), (1040, b"bc")],
+    );
+    let (space, memory) = message_space(&page);
+    let mut context = syscall_context(SPAWN_NUMBER, MESSAGE_PAGE, 9, MESSAGE_PAGE + SPAWN_TABLE);
+    context.set_register(13, 2);
+    let mut strings = Vec::new();
+    let mut ends = [0; SPAWN_MAX_ARGC];
+
+    let argc = copy_spawn_argv(&context, &space, &memory, &mut strings, &mut ends);
+
+    assert_eq!(argc, Ok(2));
+    assert_eq!(strings, b"abc");
+    assert_eq!(ends[..2], [1, 3]);
+    // 実際の文字列は3 byteでも、確保は最初の1回でargc個の最大長ぶん済ませる。
+    assert!(
+        strings.capacity() >= 2 * ARG_MAX_LEN,
+        "capacity {}",
+        strings.capacity()
+    );
+}
+
 // Catches waitpid dropping the reaped code or the waited pid: a
 // recorded exit must land in a0 after one source call with a0's pid.
 #[test]
