@@ -198,7 +198,7 @@ pub(crate) fn guest_bytes() -> &'static [u8] {
 mod tests {
     extern crate std;
 
-    use super::{GUEST_ENTRY, guest_bytes};
+    use super::{GUEST_ENTRY, GuestError, guest_bytes};
     use minios_kernel::elf::{ElfImage, LoadPlan, USER_GUARD_BOTTOM, USER_START};
 
     // kernel本体のparserとload planでguestを検査する。
@@ -229,6 +229,33 @@ mod tests {
                 "segment must stay below the guard page"
             );
         }
+    }
+
+    // Catches build and I/O failures losing their status, cargo log or reason
+    // when printed. The cargo log starts on its own line.
+    #[test]
+    fn guest_errors_print_their_status_log_and_reason() {
+        let build = GuestError::Build {
+            status: Some(101),
+            log: "\nerror[E0425]: cannot find value\n".into(),
+        };
+        assert_eq!(
+            std::string::ToString::to_string(&build),
+            "guest build failed with status 101:\nerror[E0425]: cannot find value\n"
+        );
+        let signalled = GuestError::Build {
+            status: None,
+            log: "\n".into(),
+        };
+        assert_eq!(
+            std::string::ToString::to_string(&signalled),
+            "guest build failed with status unknown:\n"
+        );
+        let io = GuestError::Io("permission denied".into());
+        assert_eq!(
+            std::string::ToString::to_string(&io),
+            "guest io failed: permission denied"
+        );
     }
 
     // entryが実行可能segmentの先頭pageに乗っていることはparser契約

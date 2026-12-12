@@ -211,9 +211,7 @@ pub fn check_setup() -> Result<(), ToolError> {
     println!("Rust: {}", first_line(&rustc)?);
 
     let targets = run_command("rustup", &["target", "list", "--installed"])?;
-    if !targets.lines().any(|target| target == RISCV_TARGET) {
-        return Err(ToolError::MissingRustTarget);
-    }
+    require_riscv_target(&targets)?;
     println!("Rust target: {RISCV_TARGET}");
 
     let qemu = run_command("qemu-system-riscv64", &["--version"])?;
@@ -227,6 +225,15 @@ pub fn check_setup() -> Result<(), ToolError> {
     println!("fsck.fat: {}", fsck.display());
 
     Ok(())
+}
+
+/// `rustup target list --installed`の出力に`RISCV_TARGET`の行がなければ失敗する。
+fn require_riscv_target(installed: &str) -> Result<(), ToolError> {
+    if installed.lines().any(|target| target == RISCV_TARGET) {
+        Ok(())
+    } else {
+        Err(ToolError::MissingRustTarget)
+    }
 }
 
 fn minimum_qemu_version() -> Version {
@@ -376,6 +383,89 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "Rust 1.98.0-nightly is not supported; exact Rust 1.98.0 stable is required"
+        );
+    }
+
+    // Catches the platform-neutral entry point losing the install hint: it
+    // gives the message for the platform the tests run on.
+    #[test]
+    fn gives_the_fsck_message_for_the_current_platform() {
+        assert_eq!(
+            missing_fsck_message(),
+            missing_fsck_message_for(HostPlatform::current())
+        );
+    }
+
+    // Catches the channel suffix check: a dotted pre-release suffix is an
+    // unsupported channel, while other punctuation makes the output malformed.
+    #[test]
+    fn reads_dotted_rustc_suffixes_and_rejects_other_punctuation() {
+        assert_eq!(
+            parse_rustc_version("rustc 1.98.0-beta.1 (88d9e12ae 2026-08-01)\n"),
+            Err(ToolError::UnsupportedRustcVersion(
+                "1.98.0-beta.1".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_rustc_version("rustc 1.98.0-beta_1 (88d9e12ae 2026-08-01)\n"),
+            Err(ToolError::MalformedRustcVersion)
+        );
+    }
+
+    // Catches `setup` accepting a toolchain without the kernel target, or a
+    // target that only shares its prefix: the target must be a whole line.
+    #[test]
+    fn requires_the_riscv_target_as_a_whole_installed_line() {
+        assert_eq!(
+            require_riscv_target(&format!("x86_64-unknown-linux-gnu\n{RISCV_TARGET}\n")),
+            Ok(())
+        );
+        for installed in [
+            String::new(),
+            "x86_64-unknown-linux-gnu\n".to_owned(),
+            format!("{RISCV_TARGET}-extra\n"),
+        ] {
+            assert_eq!(
+                require_riscv_target(&installed),
+                Err(ToolError::MissingRustTarget),
+                "{installed:?}"
+            );
+        }
+    }
+
+    // Catches `setup` printing something other than the compiler's own first
+    // line, or accepting empty output.
+    #[test]
+    fn first_line_keeps_only_the_first_line_and_rejects_empty_output() {
+        assert_eq!(
+            first_line("rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\n"),
+            Ok("rustc 1.98.0 (88d9e12ae 2026-08-18)")
+        );
+        assert_eq!(first_line(""), Err(ToolError::MalformedRustcVersion));
+    }
+
+    // Catches command results being swapped or dropped: stdout comes back on
+    // success, a failing status keeps its code and stderr, and a missing
+    // program is reported as unavailable rather than as a failure.
+    #[test]
+    fn run_command_reports_output_failure_and_missing_programs() {
+        assert_eq!(
+            run_command("sh", &["-c", "printf out; printf err >&2"]),
+            Ok("out".to_owned())
+        );
+        assert_eq!(
+            run_command("sh", &["-c", "printf err >&2; exit 3"]),
+            Err(ToolError::CommandFailed {
+                command: "sh",
+                status: Some(3),
+                stderr: "err".to_owned(),
+            })
+        );
+        assert_eq!(
+            run_command("minios-xtask-missing-command", &[]),
+            Err(ToolError::CommandUnavailable(
+                "minios-xtask-missing-command"
+            ))
         );
     }
 
