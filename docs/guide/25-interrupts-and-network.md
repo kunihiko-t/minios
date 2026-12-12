@@ -133,6 +133,9 @@ boot hartがU-modeでprocessを実行中に外部割り込みが入ると、`Tra
 reset、ACK、DRIVERまでの共通手順は、第20章のvirtio-blkと同じ`virtio::begin_init`を使います。
 feature negotiationで受け取るのは、`VIRTIO_F_VERSION_1`と`VIRTIO_NET_F_MAC`（bit 5）の二つだけです。
 MACのfeatureがあれば、device configの先頭6 byteからMAC addressを読めます。
+MACは8-bit fieldの並びなので、`Mmio::read8`で1 byteずつ8-bit幅で読みます。
+virtio仕様（4.2.2.2）はconfig空間のfieldをその幅のaccessで読むよう定めており、32-bit loadで代用すると後続の`status` fieldまで読んでしまいます。
+6 byteの読み取りは原子的ではないため、第20章の容量と同じく`virtio::read_config`で前後の`ConfigGeneration`を比べ、途中で変わっていれば読み直します。
 deviceが示すほかのfeatureは断ります。
 
 各frameの前には`virtio_net_hdr`が付きます。
@@ -251,7 +254,9 @@ phase 1/1 passed (elapsed: ...)
 summary: PASSED all 1 phases (elapsed: ...)
 ```
 
-`52:54:00:12:34:56`はQEMUがNICへ割り当てる既定のMACです。
+`52:54:00:12:34:56`はQEMUがNICへ割り当てる既定のMACで、xtaskは`mac=`でこの値を明示し、kernelが報告した値と照合します。
+xtaskはこのdeviceを`status=off`で作り、config空間をMACの6 byteだけにします。
+MACを32-bit loadで読むdriverは末尾2 byteが範囲外になって`ff`と読み、照合で失敗します。
 gatewayの`52:55:0a:00:02:02`はslirpの仮想MACで、末尾4 byteがIP address `10.0.2.2`の各byteになっています。
 replyを受け取った後、kernelはnet deviceのsourceのclaim回数が1以上であることも確かめ、used-buffer割り込みがPLICを通って届いたことを示します。
 
@@ -329,6 +334,7 @@ markerの`irq-uart: ok`は、kernelがUARTの受信割り込みを1回以上clai
 - PLICのthresholdを開かない：OpenSBIはS-mode contextのthresholdを7で渡すため、優先度1のsourceは全て閾値以下で配送されません。
 - UDPのchecksumをdatagramだけで計算する：pseudo headerを含めないと値が合いません。slirpは0でないchecksumを検証するため、送ったdatagramを黙って捨て、`net-udp`はechoを待ったまま時間切れになります。
 - subnetの外の宛先をARPで直接問う：slirpはgatewayとDNSのaddressにしかARPで答えないため、replyが来ないまま`resolve`が上限まで`poll`し、`sendto`は`EIO`で失敗します。frameはgatewayのMACへ送り、IP headerの宛先だけを最終的な宛先にします。
+- MACを32-bit loadで読む：`status=off`のdeviceではconfig空間が6 byteしかなく、QEMUは範囲外の読み取りに全bit 1を返すため、MACの末尾2 byteが`ff`になります。slirpはARP requestに書かれたMACへreplyを返し、QEMUのvirtio-netは既定で宛先MACによる選り分けをしないため、MACの照合が無いと`net-arp`は誤ったMACのまま通ってしまいます。
 - `virtio_net_hdr`を10 byteとして扱う：deviceは12 byteのheaderを書くため、ethernet frameが2 byteずれ、EtherTypeもaddressも読めなくなります。
 - 受信bufferをavail ringへ戻し忘れる：postした8個を使い切った時点で、deviceはframeを書く場所を失い、受信が止まります。
 - `drain_rx`のclosureの中で応答を送ろうとする：deviceを二重に借用することになり、Rustではcompileが通りません。stagingへ写してから処理します。

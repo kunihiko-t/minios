@@ -37,6 +37,13 @@ const HEAP_MARKER: &str = "[MINIOS_TEST] heap: ok";
 const VIRTIO_MARKER: &str = "[MINIOS_TEST] virtio: ok";
 const NET_ARP_MARKER: &str = "[MINIOS_TEST] net-arp: ok";
 const NET_PING_MARKER: &str = "[MINIOS_TEST] net-ping: ok";
+/// net-arp/net-pingでQEMUがvirtio-netへ与えるMAC。QEMUが最初のNICへ
+/// 割り当てる既定値と同じだが、kernelが読んだ値と照合するため明示する。
+const NET_GUEST_MAC: &str = "52:54:00:12:34:56";
+/// net deviceをprobeしたkernelが表示する行。`<base>`はslotのaddressで、
+/// 照合では前後の固定部分だけを比べる。
+const NET_GUEST_MAC_LINE: &str =
+    "[MINIOS_TEST] net: virtio-net at <base> mac=[52, 54, 00, 12, 34, 56]";
 const SMP_BOOT_MARKER: &str = "[MINIOS_TEST] smp-boot: ok";
 const SMP_TIMER_MARKER: &str = "[MINIOS_TEST] smp-timer: ok";
 const SMP_IPI_MARKER: &str = "[MINIOS_TEST] smp-ipi: ok";
@@ -4981,6 +4988,9 @@ fn qemu_command_with_payload_and_disk(
 /// QEMU user-mode networking (`-netdev user`) を持つvirtio-net deviceを
 /// 1台だけ載せた構成。guestからのframeはgateway 10.0.2.2を持つ仮想
 /// network stackが処理するので、外部host無しでARP replyを受け取れる。
+/// `status=off`はconfig空間をMACの6 byteだけにする。driverがMACを8-bit幅
+/// で読まずに32-bit loadで代用すると末尾2 byteが範囲外になって`0xff`と
+/// 読まれ、`NET_GUEST_MAC_LINE`の照合で失敗する。
 fn qemu_command_with_net(kernel: &Path, harts: usize) -> (Command, String) {
     let mut args = qemu_args(kernel, harts);
     args.push("-global".to_owned());
@@ -4988,7 +4998,9 @@ fn qemu_command_with_net(kernel: &Path, harts: usize) -> (Command, String) {
     args.push("-netdev".to_owned());
     args.push("user,id=net0".to_owned());
     args.push("-device".to_owned());
-    args.push("virtio-net-device,netdev=net0,bus=virtio-mmio-bus.0".to_owned());
+    args.push(format!(
+        "virtio-net-device,netdev=net0,bus=virtio-mmio-bus.0,mac={NET_GUEST_MAC},status=off"
+    ));
     let command_line = render_command(QEMU_PROGRAM, &args);
     let mut command = Command::new(QEMU_PROGRAM);
     command.args(&args);
@@ -5213,7 +5225,24 @@ fn verify_test_result(
     if kind == TestKind::UserExit {
         verify_user_exit_control_frames(command, output)?;
     }
+    if matches!(kind, TestKind::NetArp | TestKind::NetPing)
+        && !normalized.lines().any(reports_net_guest_mac)
+    {
+        return Err(QemuError::MissingMarker {
+            command: command.to_owned(),
+            expected: NET_GUEST_MAC_LINE,
+            output: output_text(output),
+        });
+    }
     Ok(output_text(output))
+}
+
+/// `line`が`NET_GUEST_MAC_LINE`の形で、QEMUへ与えたMACを報告しているか。
+fn reports_net_guest_mac(line: &str) -> bool {
+    let (prefix, suffix) = NET_GUEST_MAC_LINE
+        .split_once("<base>")
+        .expect("NET_GUEST_MAC_LINE has a <base> placeholder");
+    line.len() > prefix.len() + suffix.len() && line.starts_with(prefix) && line.ends_with(suffix)
 }
 
 fn verify_user_exit_control_frames(command: &str, output: &[u8]) -> Result<(), QemuError> {
@@ -5701,6 +5730,61 @@ mod tests {
                 complete.as_bytes()
             ),
             Ok(complete.to_owned())
+        );
+    }
+
+    // Catches a net test that passes while the guest misreads its MAC: QEMU's
+    // ARP reply goes to whatever address the guest sent, so the address the
+    // kernel reports is checked against the one QEMU was given.
+    #[test]
+    fn net_tests_require_the_mac_given_to_qemu() {
+        for (kind, marker) in [
+            (TestKind::NetArp, NET_ARP_MARKER),
+            (TestKind::NetPing, NET_PING_MARKER),
+        ] {
+            let reported = format!(
+                "OpenSBI\r\n[MINIOS_TEST] net: virtio-net at 0x10001000 mac=[52, 54, 00, 12, 34, 56]\r\n{marker}\r\n"
+            );
+            assert_eq!(
+                verify_test_result(TEST_COMMAND, kind, Some(0), reported.as_bytes()),
+                Ok(reported.clone())
+            );
+
+            for wrong in [
+                // 32-bit loadで読み、status=offの範囲外を0xffと読んだMAC。
+                "[MINIOS_TEST] net: virtio-net at 0x10001000 mac=[52, 54, 00, 12, ff, ff]",
+                "[MINIOS_TEST] net: virtio-net at  mac=[52, 54, 00, 12, 34, 56]",
+                "[MINIOS_TEST] net: virtio-net at 0x10001000 mac=[52, 54, 00, 12, 34, 56] extra",
+            ] {
+                let output = format!("{wrong}\r\n{marker}\r\n");
+                assert_eq!(
+                    verify_test_result(TEST_COMMAND, kind, Some(0), output.as_bytes()),
+                    Err(QemuError::MissingMarker {
+                        command: TEST_COMMAND.to_owned(),
+                        expected: NET_GUEST_MAC_LINE,
+                        output: output.clone(),
+                    }),
+                    "{wrong}"
+                );
+            }
+        }
+    }
+
+    // Catches the MAC line and the QEMU device drifting apart, or the net
+    // device losing the status=off that shrinks its config space to the MAC.
+    #[test]
+    fn net_device_is_given_the_mac_the_marker_line_expects() {
+        let bytes: Vec<u8> = NET_GUEST_MAC
+            .split(':')
+            .map(|byte| u8::from_str_radix(byte, 16).expect("hex MAC byte"))
+            .collect();
+        assert_eq!(bytes.len(), 6);
+        assert!(NET_GUEST_MAC_LINE.ends_with(&format!(" mac={bytes:02x?}")));
+
+        let (_, line) = qemu_command_with_net(Path::new("kernel.elf"), 1);
+        assert!(
+            line.contains(&format!("mac={NET_GUEST_MAC},status=off")),
+            "{line}"
         );
     }
 

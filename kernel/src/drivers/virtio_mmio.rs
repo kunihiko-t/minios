@@ -25,6 +25,10 @@ impl Mmio for MmioRegs {
     fn write32(&mut self, offset: usize, value: u32) {
         unsafe { ((self.base + offset) as *mut u32).write_volatile(value) }
     }
+
+    fn read8(&self, offset: usize) -> u8 {
+        unsafe { ((self.base + offset) as *const u8).read_volatile() }
+    }
 }
 
 /// source番号に対応するvirtio deviceのinterrupt lineをackする。

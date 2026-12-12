@@ -88,7 +88,8 @@ pub enum VirtioError {
     MisalignedRegion,
     /// requestしたsectorがdeviceの容量を超えた。
     BadLba,
-    /// used ringが`POLL_LIMIT`回のpoll内に進まなかった。
+    /// deviceが上限回数のpoll内に応じなかった。resetの完了、used ringの
+    /// 前進、config読み取りの`ConfigGeneration`の一致のいずれかである。
     Timeout,
     /// requestをqueueへ投入済みだが短期の完了待機でusedが進まなかった。
     /// process実行窓だけが返し、callerは同じsyscallを再試行する。
@@ -178,9 +179,12 @@ impl<M: Mmio, R: DerefMut<Target = VirtioRegion>> VirtioBlk<M, R> {
         )
         .ok_or(VirtioError::QueueTooSmall)?;
 
-        // block config: capacity (sectors) が先頭8 byte。
-        let capacity =
-            mmio.read32(reg::CONFIG) as u64 | (mmio.read32(reg::CONFIG + 4) as u64) << 32;
+        // block config: capacity (sectors) が先頭8 byte。64-bit fieldは
+        // 32-bit幅で2回に分けて読むため、間のresizeを`read_config`で弾く。
+        let capacity = crate::virtio::read_config(&mmio, |mmio| {
+            mmio.read32(reg::CONFIG) as u64 | (mmio.read32(reg::CONFIG + 4) as u64) << 32
+        })
+        .ok_or(VirtioError::Timeout)?;
 
         mmio.write32(
             reg::STATUS,
@@ -519,7 +523,16 @@ mod tests {
     /// guestのdesc chainを解釈し、data/statusを書き戻してused ringを進める。
     struct FakeDevice {
         regs: [u32; 64],
-        config: [u32; 64],
+        /// config空間先頭のcapacity (sector数)。driverが読むfieldはこれだけ。
+        capacity: Cell<u64>,
+        /// `ConfigGeneration`の値。capacityを書き換えるたびに進める。
+        config_generation: Cell<u32>,
+        /// `Some(new)`なら、次にcapacityの上位wordが読まれる直前に
+        /// capacityを`new`へ変える (QEMUの`block_resize`に相当)。
+        resize_on_hi_read: Cell<Option<u64>>,
+        /// `ConfigGeneration`を読むたびに値を変え、configが落ち着かない
+        /// deviceを真似る。
+        unstable_generation: bool,
         magic: u32,
         version: u32,
         device_id: u32,
@@ -539,9 +552,12 @@ mod tests {
 
     impl FakeDevice {
         fn new(capacity: u64) -> Self {
-            let mut device = Self {
+            Self {
                 regs: [0; 64],
-                config: [0; 64],
+                capacity: Cell::new(capacity),
+                config_generation: Cell::new(0),
+                resize_on_hi_read: Cell::new(None),
+                unstable_generation: false,
                 magic: super::MMIO_MAGIC,
                 version: super::MMIO_VERSION,
                 device_id: super::DEVICE_ID_BLOCK,
@@ -557,10 +573,7 @@ mod tests {
                 result_status: 0,
                 used_id: 0,
                 never_complete: false,
-            };
-            device.config[0] = capacity as u32;
-            device.config[1] = (capacity >> 32) as u32;
-            device
+            }
         }
 
         /// QUEUE_NOTIFYを受けたdevice。driverは1本のdesc chainを使い回す
@@ -642,9 +655,30 @@ mod tests {
                 reg::QUEUE_NUM_MAX => self.queue_num_max,
                 reg::STATUS => self.regs[reg::STATUS / 4],
                 reg::INTERRUPT_STATUS => self.regs[reg::INTERRUPT_STATUS / 4],
-                o if o >= reg::CONFIG => self.config[(o - reg::CONFIG) / 4],
+                reg::CONFIG_GENERATION => {
+                    let generation = self.config_generation.get();
+                    if self.unstable_generation {
+                        self.config_generation.set(generation.wrapping_add(1));
+                    }
+                    generation
+                }
+                reg::CONFIG => self.capacity.get() as u32,
+                o if o == reg::CONFIG + 4 => {
+                    if let Some(capacity) = self.resize_on_hi_read.take() {
+                        self.capacity.set(capacity);
+                        self.config_generation
+                            .set(self.config_generation.get().wrapping_add(1));
+                    }
+                    (self.capacity.get() >> 32) as u32
+                }
+                // capacity以外のfieldはfeatureに依存し、driverは交渉しない。
+                o if o > reg::CONFIG => panic!("read of unnegotiated config field {o:#x}"),
                 _ => 0,
             }
+        }
+
+        fn read8(&self, offset: usize) -> u8 {
+            panic!("8-bit read at {offset:#x}: virtio-blk reads only the 64-bit capacity");
         }
 
         fn write32(&mut self, offset: usize, value: u32) {
@@ -780,6 +814,35 @@ mod tests {
         assert_eq!(
             VirtioBlk::init(device, region).err().unwrap(),
             VirtioError::QueueTooSmall
+        );
+    }
+
+    // Catches dropping either word of the 64-bit capacity or reading the high
+    // word from the wrong offset.
+    #[test]
+    fn init_reads_both_words_of_a_64_bit_capacity() {
+        let blk = VirtioBlk::init(FakeDevice::new(0x2_0000_0010), TestRegion::new()).unwrap();
+        assert_eq!(blk.capacity_sectors(), 0x2_0000_0010);
+    }
+
+    // Catches reading the capacity's two words without checking
+    // ConfigGeneration: a resize between them yields a size the disk never had.
+    #[test]
+    fn init_rereads_a_capacity_resized_between_its_two_words() {
+        let device = FakeDevice::new(0xffff_ffff);
+        device.resize_on_hi_read.set(Some(0x1_0000_0000));
+        let blk = VirtioBlk::init(device, TestRegion::new()).unwrap();
+        assert_eq!(blk.capacity_sectors(), 0x1_0000_0000);
+    }
+
+    // Catches retrying forever when the device keeps changing its config.
+    #[test]
+    fn init_times_out_when_the_config_generation_never_settles() {
+        let (mut device, region) = device_and_region();
+        device.unstable_generation = true;
+        assert_eq!(
+            VirtioBlk::init(device, region).err().unwrap(),
+            VirtioError::Timeout
         );
     }
 

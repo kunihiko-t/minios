@@ -30,6 +30,8 @@ pub mod reg {
     pub const QUEUE_DRIVER_HI: usize = 0x94;
     pub const QUEUE_DEVICE_LO: usize = 0xa0;
     pub const QUEUE_DEVICE_HI: usize = 0xa4;
+    /// device config領域の版。deviceがconfigを書き換えるたびに値が変わる。
+    pub const CONFIG_GENERATION: usize = 0xfc;
     /// device config領域の起点。以降のlayoutはdevice種別ごとに異なる。
     pub const CONFIG: usize = 0x100;
 }
@@ -55,17 +57,21 @@ pub const DESC_WRITE: u16 = 2;
 /// device故障時の暴走防止である。
 pub const POLL_LIMIT: u32 = 5_000_000;
 
+/// `read_config`が読み直す上限。`ConfigGeneration`はdeviceがconfigを
+/// 書き換えたときだけ変わるため、続けて食い違うのはdevice故障である。
+pub const CONFIG_READ_ATTEMPTS: u32 = 64;
+
 /// device MMIO register fileへのアクセスを抽象化する。実機側はvolatile
-/// 32-bit load/store、host testはregister配列+queue消化を真似る。
+/// load/store (control registerは32-bit、config空間はfieldの幅)、host
+/// testはregister配列+queue消化を真似る。
 pub trait Mmio {
     fn read32(&self, offset: usize) -> u32;
     fn write32(&mut self, offset: usize, value: u32);
 
-    /// config spaceのbyte読み取り。既定は整列した32-bit loadから該当
-    /// byteを取り出す。MAC address等の8-bit fieldを読むために使う。
-    fn read8(&self, offset: usize) -> u8 {
-        (self.read32(offset & !3) >> ((offset & 3) * 8)) as u8
-    }
+    /// config spaceのbyte読み取り。MAC address等の8-bit fieldは、virtio
+    /// spec (4.2.2.2) どおり8-bit幅のaccessで読む。32-bit loadで代用すると
+    /// 隣のfieldまで読み、fieldがconfig空間の末尾にあれば範囲外になる。
+    fn read8(&self, offset: usize) -> u8;
 
     /// deviceが立てたused-buffer割り込みをackする。割り込みを使う経路
     /// (PLIC claim) だけが呼び、polling経路では不要である。
@@ -186,4 +192,123 @@ pub fn begin_init<M: Mmio>(mmio: &mut M, expected_device_id: u32) -> Result<(), 
     mmio.write32(reg::STATUS, STATUS_ACK);
     mmio.write32(reg::STATUS, STATUS_ACK | STATUS_DRIVER);
     Ok(())
+}
+
+/// device config領域を`read`で読み、前後の`ConfigGeneration`が一致した
+/// ときだけ結果を返す。64-bit fieldや複数fieldの読み取りは原子的では
+/// ないため、spec (2.5.1) の手順どおり、間にdeviceがconfigを書き換えたら
+/// 読み直す。`CONFIG_READ_ATTEMPTS`回続けて食い違えば`None`を返す。
+pub fn read_config<M: Mmio, T>(mmio: &M, mut read: impl FnMut(&M) -> T) -> Option<T> {
+    for _ in 0..CONFIG_READ_ATTEMPTS {
+        let before = mmio.read32(reg::CONFIG_GENERATION);
+        let value = read(mmio);
+        if mmio.read32(reg::CONFIG_GENERATION) == before {
+            return Some(value);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use core::cell::{Cell, RefCell};
+    use std::vec::Vec;
+
+    use super::{CONFIG_READ_ATTEMPTS, Mmio, read_config, reg};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Access {
+        Word(usize),
+        Byte(usize),
+    }
+
+    /// accessを順に記録するregister file。`generation`はn回目 (0起点) の
+    /// `ConfigGeneration`読み取りが返す値を決める。
+    struct Registers {
+        generation: fn(u32) -> u32,
+        generation_reads: Cell<u32>,
+        config: [u8; 8],
+        log: RefCell<Vec<Access>>,
+    }
+
+    impl Registers {
+        fn new(generation: fn(u32) -> u32) -> Self {
+            Self {
+                generation,
+                generation_reads: Cell::new(0),
+                config: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+                log: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Mmio for Registers {
+        fn read32(&self, offset: usize) -> u32 {
+            self.log.borrow_mut().push(Access::Word(offset));
+            match offset {
+                reg::CONFIG_GENERATION => {
+                    let n = self.generation_reads.get();
+                    self.generation_reads.set(n + 1);
+                    (self.generation)(n)
+                }
+                _ => panic!("unexpected 32-bit read at {offset:#x}"),
+            }
+        }
+
+        fn write32(&mut self, offset: usize, value: u32) {
+            panic!("unexpected write of {value:#x} at {offset:#x}");
+        }
+
+        fn read8(&self, offset: usize) -> u8 {
+            self.log.borrow_mut().push(Access::Byte(offset));
+            self.config[offset - reg::CONFIG]
+        }
+    }
+
+    // Catches skipping the generation check, or reading the generation only
+    // before or only after the fields.
+    #[test]
+    fn read_config_brackets_a_stable_read_with_two_generation_reads() {
+        let registers = Registers::new(|_| 7);
+        let value = read_config(&registers, |regs| {
+            [regs.read8(reg::CONFIG + 1), regs.read8(reg::CONFIG + 2)]
+        });
+        assert_eq!(value, Some([0x22, 0x33]));
+        assert_eq!(
+            *registers.log.borrow(),
+            [
+                Access::Word(reg::CONFIG_GENERATION),
+                Access::Byte(reg::CONFIG + 1),
+                Access::Byte(reg::CONFIG + 2),
+                Access::Word(reg::CONFIG_GENERATION),
+            ]
+        );
+    }
+
+    // Catches returning fields read across a configuration change: the first
+    // attempt straddles a generation bump, so only the second one counts.
+    #[test]
+    fn read_config_repeats_a_read_that_straddled_a_generation_change() {
+        let registers = Registers::new(|n| u32::from(n > 0));
+        let mut attempts = 0;
+        let value = read_config(&registers, |_| {
+            attempts += 1;
+            attempts
+        });
+        assert_eq!(value, Some(2));
+        assert_eq!(registers.generation_reads.get(), 4);
+    }
+
+    // Catches an unbounded retry loop: a device whose generation never
+    // settles is given up on after CONFIG_READ_ATTEMPTS attempts.
+    #[test]
+    fn read_config_gives_up_when_the_generation_never_settles() {
+        let registers = Registers::new(|n| n);
+        let mut attempts = 0;
+        assert_eq!(read_config(&registers, |_| attempts += 1), None);
+        assert_eq!(attempts, CONFIG_READ_ATTEMPTS);
+        assert_eq!(registers.generation_reads.get(), 2 * CONFIG_READ_ATTEMPTS);
+    }
 }
