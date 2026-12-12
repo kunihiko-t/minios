@@ -251,9 +251,9 @@ queueとrequest bufferはframe poolが払い出した1 pageを`VirtioRegion`と�
 ## QEMU network
 
 - `virtio.rs`：virtio-mmio v2のregister offset、`Mmio` trait、desc/avail/used ringとfeature/statusの定数、`begin_init`と`setup_queue`の共通手順を置くshared moduleであり、`virtio_blk`と`virtio_net`の両driverが使います。
-- `net/virtio_net.rs`：virtio-mmioのnetwork device driverであり、`VIRTIO_NET_F_MAC`+`VIRTIO_NET_F_MRG_RXBUF`+`VIRTIO_F_VERSION_1`をnegotiateし、rx(queue 0)・tx(queue 1)の二つのqueueでethernet frameを送受します。
-  rx bufferはMTU+headerを収めるpageを常時deviceへpostしておき、usedの完了を`drain_rx`がframeとして引き渡してから同じdescへ再postします。txは1件ずつsubmitし、used完了をboundedに待ちます。
-  virtio_net_hdrはmergeableでnegotiateした12 byte layoutであり、QEMUがTX/RX両方向で同じ長さを仮定することを`net-arp`検査で確認しています。
+- `net/virtio_net.rs`：virtio-mmioのnetwork device driverであり、`VIRTIO_NET_F_MAC`と`VIRTIO_F_VERSION_1`だけをnegotiateし、rx(queue 0)・tx(queue 1)の二つのqueueでethernet frameを送受します。
+  rx bufferはMTU+headerを収めるpageを常時deviceへpostしておき（初期化ではDRIVER_OKを立ててからrx queueへnotifyします）、usedの完了を`drain_rx`がframeとして引き渡してから同じdescへ再postします。txは1件ずつsubmitし、used完了をboundedに待ちます。
+  virtio_net_hdrは、VERSION_1のdeviceが`VIRTIO_NET_F_MRG_RXBUF`の有無によらず使う12 byte layoutであり、QEMUがTX/RX両方向で同じ長さを仮定することを`net-arp`検査で確認しています。
 - `net/arp.rs`：ARP request/replyのcodecであり、requestへの応答組み立ても含みます。
 - `net/ipv4.rs`・`net/icmp.rs`・`net/udp.rs`：IPv4 header（checksum付き）、ICMP echo、UDP datagramのcodec。TCPは対象外です。UDPはpseudo headerを含むchecksumを計算して送り、受信時に0でないchecksumを検証します（RFC 768/1122）。`net/ipv4.rs`の`Ipv4Config`はaddress・netmask・gatewayを持ち、`next_hop`が宛先からnext hop（同じsubnetなら宛先自身、外ならgateway）を選び、wireへ出せるunicastでない宛先を拒否します。
 - `net/stack.rs`：`Link` traitでframeの送受を抽象化した最小network stackです。ARP cacheと自分宛ARP requestへのreply、ICMP echoへのreply、socket table（4個、各4 datagram queue）を持ち、`poll`がrxをdrainしてsocket queueへdemuxします。送信ではnext hopのMACをARPで解決し、IP headerの宛先は元の宛先のままethernet frameをnext hopへ送ります。大きなstaging bufferはheapへ置き、`Stack`自体のby-value構築は小さいためsyscall経路でもkernel stackを溢れさせません。
