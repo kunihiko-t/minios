@@ -6,6 +6,10 @@
 
 #![cfg_attr(not(test), no_std)]
 
+// test buildだけで読み込むbinのmoduleには`alloc::vec::Vec`を使うものがある。
+#[cfg(test)]
+extern crate alloc;
+
 pub mod fs;
 pub mod heap;
 pub mod io;
@@ -26,10 +30,20 @@ mod sh_syntax;
 #[path = "bin/wc/count.rs"]
 mod wc_count;
 
-// `head`（`HEAD.ELF`）の引数の読み方と行の切り出し方。binの`mod lines`をhost上で検査する。
+// `head`（`HEAD.ELF`）の行の切り出し方。binの`mod lines`をhost上で検査する。
 #[cfg(test)]
 #[path = "bin/head/lines.rs"]
 mod head_lines;
+
+// `head`と`tail`が共有する引数の読み方。両方のbinの`mod options`をhost上で検査する。
+#[cfg(test)]
+#[path = "bin/head/options.rs"]
+mod head_options;
+
+// `tail`（`TAIL.ELF`）の末尾の行の残し方。binの`mod lines`をhost上で検査する。
+#[cfg(test)]
+#[path = "bin/tail/lines.rs"]
+mod tail_lines;
 
 // `grep`（`GREP.ELF`）の引数の読み方と行の組み立て方、選び方。binの`mod select`をhost上で検査する。
 #[cfg(test)]

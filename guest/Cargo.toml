@@ -250,6 +250,13 @@ bench = false
 doctest = false
 
 [[bin]]
+name = "minios-guest-tail"
+path = "src/bin/tail/main.rs"
+test = false
+bench = false
+doctest = false
+
+[[bin]]
 name = "minios-guest-grep"
 path = "src/bin/grep/main.rs"
 test = false
