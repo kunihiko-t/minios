@@ -159,6 +159,24 @@ fn exhaust_kernel_stack(depth: usize) -> usize {
     exhaust_kernel_stack(depth + 1) + usize::from(frame[0])
 }
 
+/// stack-budget検査が`exit`の中で使うtrap stackの深さ。予算より1 page深く、
+/// guard pageまでは3 pageを残す。
+#[cfg(all(target_arch = "riscv64", feature = "qemu-test-stack-budget"))]
+const STACK_BUDGET_PROBE_DEPTH: usize = minios_kernel::user::run::KERNEL_STACK_BUDGET + PAGE_SIZE;
+
+/// trap stackを、`floor`以下に届くframeができるまで再帰で使ってから戻る。
+/// 一段ごとに`black_box`へ渡す配列が、塗られたstackを書き換える。
+#[cfg(all(target_arch = "riscv64", feature = "qemu-test-stack-budget"))]
+#[inline(never)]
+fn consume_kernel_stack_to(floor: usize) -> usize {
+    let mut frame = [0u8; 256];
+    core::hint::black_box(&mut frame);
+    if frame.as_ptr() as usize <= floor {
+        return usize::from(frame[0]);
+    }
+    consume_kernel_stack_to(floor) + usize::from(frame[0])
+}
+
 /// user trapをBKLの内側で処理する。`Resume`ではU-modeへ戻る前にBKLを
 /// 手放し、`ReturnToKernel`では持ったまま`__run_user`の呼び出し元へ返す。
 /// 呼び出し元（dispatch loopやprobe）は、trap窓で記録された状態を他の
@@ -300,6 +318,13 @@ fn user_trap_system_call(context: &mut UserContext) -> RunExit {
     #[cfg(feature = "qemu-test-smp-stack")]
     if context.register(17) == minios_abi::syscall::SyscallNumber::Exit as usize {
         core::hint::black_box(exhaust_kernel_stack(0));
+    }
+    // stack-budget検査は、`exit`の中でtrap stackを予算より深く使ってから戻り、
+    // 溢れないまま回収時の走査で見つかることを確かめる。
+    #[cfg(feature = "qemu-test-stack-budget")]
+    if context.register(17) == minios_abi::syscall::SyscallNumber::Exit as usize {
+        let floor = hart::current().kernel_stack_top() - STACK_BUDGET_PROBE_DEPTH;
+        core::hint::black_box(consume_kernel_stack_to(floor));
     }
     // Safety: runnerが`__run_user`の直前にこのhartへ設定した参照である。
     // handlerの実行中はrunnerがassembly内で待機しているため、同時にaliasしない。

@@ -53,6 +53,9 @@ qemu-test-smp-stack = []
 # 次のtickより先にそのhartをkernelへ戻したことを、payloadの終わりに
 # markerで報告する。
 qemu-test-smp-kill = []
+# payloadの`exit`でsyscall中のtrap stackを予算（3/4）より深く使い、guard pageへ
+# 届かない使い過ぎもdebug buildの回収時の走査が見つけることを確かめる。
+qemu-test-stack-budget = []
 qemu-test-fdt = []
 qemu-test-heap = []
 qemu-test-virtio = []

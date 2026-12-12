@@ -86,7 +86,7 @@ impl TestRequest {
 pub const MAX_TEST_REPEAT: usize = 1000;
 
 /// `cargo xtask test`が受け付けるtest名。helpの一覧と同じ順に並べる。
-pub(crate) const TEST_NAMES: [(&str, TestFilter); 58] = [
+pub(crate) const TEST_NAMES: [(&str, TestFilter); 59] = [
     ("all", TestFilter::All),
     ("boot", TestFilter::Boot),
     ("trap", TestFilter::Trap),
@@ -135,6 +135,7 @@ pub(crate) const TEST_NAMES: [(&str, TestFilter); 58] = [
     ("net-sock", TestFilter::NetSock),
     ("proc-fault", TestFilter::ProcFault),
     ("proc-kill", TestFilter::ProcKill),
+    ("stack-budget", TestFilter::StackBudget),
     ("shell", TestFilter::Shell),
     ("smp-boot", TestFilter::SmpBoot),
     ("smp-timer", TestFilter::SmpTimer),
@@ -197,6 +198,7 @@ pub enum TestFilter {
     NetSock,
     ProcFault,
     ProcKill,
+    StackBudget,
     Shell,
     SmpBoot,
     SmpTimer,
@@ -227,7 +229,7 @@ pub fn help() -> &'static str {
   cargo xtask sh [--disk <path>] [--smp <1|2>]\n\
   cargo xtask bundle [--name <name>] [--arg <value>]... [--output <path>]\n\
   cargo xtask bundle --image <guest-bin> [--image <guest-bin>]... [--output <path>]\n\
-  cargo xtask test [--smp <1|2>] [--repeat <n>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill]\n\
+  cargo xtask test [--smp <1|2>] [--repeat <n>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|stack-budget|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill]\n\
   cargo xtask check\n\
   cargo xtask fuzz --target <fat32|elf|boot-payload|net|fdt|fat32-write> [--seed <n>] [--iters <n>] [--max-bytes <n>] [--input-timeout <secs>] [--time-limit <secs>] [--alloc-cap <n>] [--corpus <dir>] [--output <dir>]\n\
   cargo xtask fuzz --target <fat32|elf|boot-payload|net|fdt|fat32-write> --input <file>"
@@ -671,6 +673,7 @@ mod tests {
             (vec!["test", "net-sock"], TestFilter::NetSock),
             (vec!["test", "proc-fault"], TestFilter::ProcFault),
             (vec!["test", "proc-kill"], TestFilter::ProcKill),
+            (vec!["test", "stack-budget"], TestFilter::StackBudget),
             (vec!["test", "shell"], TestFilter::Shell),
             (vec!["test", "smp-boot"], TestFilter::SmpBoot),
             (vec!["test", "smp-timer"], TestFilter::SmpTimer),
@@ -778,7 +781,7 @@ mod tests {
             "cargo xtask run",
             "cargo xtask bundle [--name <name>] [--arg <value>]... [--output <path>]",
             "cargo xtask bundle --image <guest-bin> [--image <guest-bin>]... [--output <path>]",
-            "cargo xtask test [--smp <1|2>] [--repeat <n>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill]",
+            "cargo xtask test [--smp <1|2>] [--repeat <n>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|stack-budget|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill]",
             "cargo xtask check",
         ] {
             assert!(help.contains(command), "missing help entry: {command}");
