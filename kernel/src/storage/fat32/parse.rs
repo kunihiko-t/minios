@@ -16,6 +16,14 @@ pub(super) const CASE_LOWER_BASE: u8 = 0x08;
 /// `NTRes`のうち、拡張子を小文字で見せる印。
 pub(super) const CASE_LOWER_EXT: u8 = 0x10;
 
+/// driverが扱うdata cluster数の上限。FAT32のentryは28 bitで、
+/// `0x0fff_fff0`以上は予約値、bad cluster、EOCに使われる。chainへ書ける
+/// cluster番号は`0x0fff_ffef`までなので、data clusterは2番から
+/// `0x0fff_ffef`番までの`0x0fff_ffee`個に限る。これより多いvolumeでは、
+/// 確保したclusterをchainへ繋げなかったり、28 bitへ切り詰めた番号が別の
+/// clusterを指したりする。
+const MAX_DATA_CLUSTERS: u32 = 0x0fff_ffee;
+
 pub(super) fn uppercase_ascii(byte: u8) -> u8 {
     if byte.is_ascii_lowercase() {
         byte - b'a' + b'A'
@@ -493,7 +501,7 @@ pub(super) fn parse_boot_sector(
         .checked_sub(data_start_relative)
         .ok_or(ParseError::InvalidFilesystem)?;
     let data_cluster_count = data_sectors / sectors_per_cluster as u32;
-    if data_cluster_count < 65_525 {
+    if !(65_525..=MAX_DATA_CLUSTERS).contains(&data_cluster_count) {
         return Err(ParseError::Unsupported);
     }
     let data_span = data_cluster_count

@@ -522,6 +522,22 @@ fn accepts_bpb_values_at_their_limits() {
     assert!(matches!(mount(boot), Err(FatError::InvalidFilesystem)));
 }
 
+// Catches a volume with more data clusters than FAT32 chains can name being
+// mounted: cluster numbers from 0x0fff_fff0 up are reserved, bad-cluster
+// and end-of-chain values, so the last usable data cluster is 0x0fff_ffef.
+#[test]
+fn a_volume_with_more_clusters_than_fat32_chains_can_name_is_unsupported() {
+    let mount = |boot: [u8; 512]| Fat32::mount(MemoryReader::with_sector(0, boot));
+
+    // data領域はLBA 160から。cluster 2..=0x0fff_ffefまでなら扱える。
+    let volume = mount(synthetic_boot_sector(128, 0x0fff_ffee)).unwrap();
+    assert_eq!(volume.data_cluster_count, 0x0fff_ffee);
+    assert!(matches!(
+        mount(synthetic_boot_sector(128, 0x0fff_ffef)),
+        Err(FatError::Unsupported)
+    ));
+}
+
 // Catches a FAT that ends exactly at the volume end being reported as a
 // corrupt layout: it fits, but leaves no data clusters, so the volume is
 // too small for FAT32. One sector more no longer fits.

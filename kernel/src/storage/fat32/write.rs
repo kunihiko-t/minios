@@ -451,11 +451,18 @@ impl<R: SectorReader + SectorWriter> Fat32<R> {
 
     /// freeなclusterを1つ割り当て、EOCを印してzero-fillして返す。
     /// FAT sector単位で走査し、cluster単位の読み直しを避ける。
+    ///
+    /// 走査するのは、data cluster（2番から`data_cluster_count + 1`番）の
+    /// entryを持つFAT sectorまでである。FATがそれより大きくても、残りの
+    /// entryはどのclusterも表さない。満杯のvolumeでそこまで読み続けると、
+    /// 2^25 sectorを超えるFATでは`fat_offset * 128`がu32を溢れ、小さな
+    /// 番号へ折り返したclusterを（使用中のrootでも）割り当ててしまう。
     pub(super) fn alloc_cluster(
         &mut self,
         scratch: &mut [u8; 512],
     ) -> Result<u32, FatError<R::Error>> {
-        for fat_offset in 0..self.fat_sectors {
+        let last_data_sector = (self.data_cluster_count + 1) / 128;
+        for fat_offset in 0..self.fat_sectors.min(last_data_sector + 1) {
             let lba = self
                 .fat_start
                 .checked_add(fat_offset)

@@ -747,3 +747,54 @@ fn fat_cache_reads_each_sector_once_and_follows_fat_writes() {
         0x0fff_ffff
     );
 }
+
+/// data clusterが65 535個（2..=65 536番）のvolume。最後の65 536番の
+/// entryはFAT sector 512の先頭にあるが、FATは1 024 sectorある。
+fn mounted_synthetic_volume(fat_entry: fn(u32) -> u32) -> Fat32<SyntheticDisk> {
+    let mut fs = Fat32::mount(SyntheticDisk::new(
+        synthetic_boot_sector(1024, 65_535),
+        fat_entry,
+    ))
+    .unwrap();
+    fs.reader.reads.clear();
+    fs
+}
+
+// Catches the free-cluster scan reading the FAT past its last data cluster:
+// on a full volume it must report NoSpace after FAT sector 512, not read the
+// remaining 511 sectors (or, with a FAT of 2^25 sectors, overflow the
+// cluster number and wrap around to a cluster in use).
+#[test]
+fn a_full_volume_stops_the_free_cluster_scan_at_the_last_data_cluster() {
+    let mut fs = mounted_synthetic_volume(|_| 0x0fff_ffff);
+    let mut scratch = [0; 512];
+    assert_eq!(fs.alloc_cluster(&mut scratch), Err(FatError::NoSpace));
+    let expected: Vec<u32> = (32..=32 + 512).collect();
+    assert_eq!(fs.reader.reads, expected);
+    assert!(fs.reader.written.is_empty());
+}
+
+// Catches the scan bound leaving out the FAT sector of the last data
+// cluster: when that cluster is the only free one, it is still allocated,
+// marked as end of chain and zero-filled.
+#[test]
+fn the_last_data_cluster_is_allocated_when_it_is_the_only_free_one() {
+    let mut fs =
+        mounted_synthetic_volume(|cluster| if cluster == 65_536 { 0 } else { 0x0fff_ffff });
+    let mut scratch = [0; 512];
+    assert_eq!(fs.alloc_cluster(&mut scratch), Ok(65_536));
+    assert_eq!(read_u32(&fs.reader.written[&(32 + 512)], 0), 0x0fff_ffff);
+    // cluster 65 536はLBA 1 056 + 65 534にある。
+    assert_eq!(fs.reader.written[&(1056 + 65_534)], [0; 512]);
+}
+
+// Catches the cluster number of a FAT entry being computed wrongly past
+// the first FAT sector: with clusters 2..=127 in use, the first free
+// cluster is 128, the first entry of FAT sector 1.
+#[test]
+fn allocation_continues_past_a_full_first_fat_sector() {
+    let mut fs = mounted_synthetic_volume(|cluster| if cluster < 128 { 0x0fff_ffff } else { 0 });
+    let mut scratch = [0; 512];
+    assert_eq!(fs.alloc_cluster(&mut scratch), Ok(128));
+    assert_eq!(read_u32(&fs.reader.written[&33], 0), 0x0fff_ffff);
+}
