@@ -285,7 +285,9 @@ const fn ranges_overlap(
 
 #[cfg(test)]
 mod tests {
-    use super::{ElfError, LoadPlan, MAX_USER_IMAGE_PAGES, USER_GUARD_BOTTOM, USER_STACK_BOTTOM};
+    use super::{
+        ElfError, LoadPlan, MAX_USER_IMAGE_PAGES, USER_END, USER_GUARD_BOTTOM, USER_STACK_BOTTOM,
+    };
     use crate::elf::{ElfImage, fixture};
 
     const FIRST_HEADER: usize = 64;
@@ -298,6 +300,7 @@ mod tests {
         let plan = LoadPlan::new(&image).unwrap();
 
         assert_eq!(plan.len(), 2);
+        assert!(!plan.is_empty());
         assert_eq!(plan.entry().as_u64(), 0x0010_0000);
         assert_eq!(plan.total_user_pages(), 2);
         let text = plan.segments().next().unwrap();
@@ -419,6 +422,39 @@ mod tests {
         let mut bytes = fixture::valid_riscv64_elf();
         set_ph_u32(&mut bytes, SECOND_HEADER, 4, 0);
         assert_plan_error(&bytes, ElfError::InvalidPermissions);
+    }
+
+    #[test]
+    fn records_where_an_unaligned_segment_starts_in_its_first_page() {
+        let mut bytes = fixture::valid_riscv64_elf();
+        // 0x10 bytes into the page, with a file offset congruent to it.
+        set_ph_u64(&mut bytes, SECOND_HEADER, 8, 0x1010);
+        set_ph_u64(&mut bytes, SECOND_HEADER, 16, 0x0020_0010);
+        let plan = plan(&bytes).unwrap();
+        let data = plan.segments().nth(1).unwrap();
+        assert_eq!(data.virtual_start().as_u64(), 0x0020_0010);
+        assert_eq!(data.first_page().start().as_u64(), 0x0020_0000);
+        assert_eq!(data.page_offset(), 0x10);
+        // 0x1000 bytes from 0x10 into a page reach into a second page.
+        assert_eq!(data.page_count(), 2);
+        assert_eq!(plan.total_user_pages(), 3);
+    }
+
+    #[test]
+    fn rejects_a_segment_that_runs_past_the_end_of_the_user_range() {
+        let mut bytes = fixture::valid_riscv64_elf();
+        set_ph_u64(&mut bytes, SECOND_HEADER, 16, USER_END - 0x1000);
+        set_ph_u64(&mut bytes, SECOND_HEADER, 40, 0x2000);
+        assert_plan_error(&bytes, ElfError::OutsideUserRange);
+    }
+
+    #[test]
+    fn a_segment_ending_exactly_at_the_user_range_end_still_hits_the_stack() {
+        // The range end is exclusive, so this segment is inside the user
+        // range, and it is the stack check that rejects it.
+        let mut bytes = fixture::valid_riscv64_elf();
+        set_ph_u64(&mut bytes, SECOND_HEADER, 16, USER_END - 0x1000);
+        assert_plan_error(&bytes, ElfError::StackCollision);
     }
 
     #[test]

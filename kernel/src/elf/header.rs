@@ -362,7 +362,9 @@ fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], El
 
 #[cfg(test)]
 mod tests {
-    use super::{ElfError, ElfImage, ProgramHeaders};
+    use super::{
+        ELF_HEADER_LEN, ElfError, ElfHeader, ElfImage, MAX_PROGRAM_HEADERS, ProgramHeaders,
+    };
     use crate::elf::fixture;
 
     #[test]
@@ -535,6 +537,52 @@ mod tests {
         let mut bytes = [0u8; 176];
         bytes[..176].copy_from_slice(&fixture[..176]);
         assert_eq!(ElfImage::parse(&bytes).unwrap().program_header_count(), 2);
+    }
+
+    // The streaming loader reads the first 64 bytes and passes the file
+    // length separately, so the header checks must hold for that length too.
+    #[test]
+    fn rejects_a_file_shorter_than_the_header_it_was_read_from() {
+        let bytes = fixture::valid_riscv64_elf();
+        assert_eq!(
+            ElfHeader::parse(&bytes[..ELF_HEADER_LEN], ELF_HEADER_LEN - 1),
+            Err(ElfError::HeaderSize)
+        );
+    }
+
+    #[test]
+    fn accepts_a_file_that_is_only_a_header_with_no_program_headers() {
+        let mut bytes = fixture::valid_riscv64_elf();
+        put_u16(&mut bytes, 56, 0);
+        let header = ElfHeader::parse(&bytes[..ELF_HEADER_LEN], ELF_HEADER_LEN).unwrap();
+        assert_eq!(header.program_header_table_len(), 0);
+    }
+
+    #[test]
+    fn checks_the_program_header_table_end_against_the_file_length() {
+        // Two 56-byte headers from offset 64 end at byte 176.
+        let bytes = fixture::valid_riscv64_elf();
+        let header = ElfHeader::parse(&bytes[..ELF_HEADER_LEN], 176).unwrap();
+        assert_eq!(header.program_header_offset(), 64);
+        assert_eq!(header.program_header_table_len(), 112);
+        assert_eq!(
+            ElfHeader::parse(&bytes[..ELF_HEADER_LEN], 175),
+            Err(ElfError::ProgramHeaderTableOutOfBounds)
+        );
+    }
+
+    #[test]
+    fn accepts_exactly_the_maximum_number_of_program_headers() {
+        let mut bytes = fixture::valid_riscv64_elf();
+        let table_end = 64 + MAX_PROGRAM_HEADERS * 56;
+        put_u16(&mut bytes, 56, MAX_PROGRAM_HEADERS as u16);
+        let header = ElfHeader::parse(&bytes[..ELF_HEADER_LEN], table_end).unwrap();
+        assert_eq!(header.program_header_table_len(), MAX_PROGRAM_HEADERS * 56);
+        put_u16(&mut bytes, 56, MAX_PROGRAM_HEADERS as u16 + 1);
+        assert_eq!(
+            ElfHeader::parse(&bytes[..ELF_HEADER_LEN], table_end + 56),
+            Err(ElfError::TooManyProgramHeaders)
+        );
     }
 
     #[test]
