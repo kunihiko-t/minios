@@ -45,6 +45,11 @@ mod head_options;
 #[path = "bin/tail/lines.rs"]
 mod tail_lines;
 
+// `sort`（`SORT.ELF`）の引数の読み方と行の並べ方。binの`mod lines`をhost上で検査する。
+#[cfg(test)]
+#[path = "bin/sort/lines.rs"]
+mod sort_lines;
+
 // `grep`（`GREP.ELF`）の引数の読み方と行の組み立て方、選び方。binの`mod select`をhost上で検査する。
 #[cfg(test)]
 #[path = "bin/grep/select.rs"]

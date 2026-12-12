@@ -2246,7 +2246,7 @@ const USER_SHELL_LAST_LINE_OVER_LIMIT: [u8; USER_SHELL_LINE_MAX + 1] =
 
 /// user-shell検査でshellへ送るscript。Stdin frame 1個ずつの中身で、
 /// 1 frameに2行を詰めた場合と、1行を2 frameへ分けた場合を含める。
-const USER_SHELL_SCRIPT: [&[u8]; 91] = [
+const USER_SHELL_SCRIPT: [&[u8]; 97] = [
     b"echo hello world\ncat HELLO.TXT\n",
     b"cat HELLO",
     b".TXT | wc\n",
@@ -2293,6 +2293,17 @@ const USER_SHELL_SCRIPT: [&[u8]; 91] = [
     b"grep 05 DOCS/LINES.TXT | wc\n",
     b"grep x nosuch.txt; echo $?\n",
     b"grep\n",
+    // `sort`は全fileの行をつないでbyte順に並べ、`-r`は逆順にし、`-u`は同じ行を1行に
+    // まとめる。並べるには全ての行が要るため、EOFまで読んでから1回で書く。
+    // 900 byteの出力は、`ls -l DOCS BIN | head -n 1`と同じく`head`の後に`EPIPE`を受け取る。
+    b"sort DOCS/NOTE.TXT HELLO.TXT; sort -r HELLO.TXT DOCS/NOTE.TXT\n",
+    b"cat DOCS/NOTE.TXT HELLO.TXT DOCS/NOTE.TXT | sort -u\n",
+    b"sort -ru DOCS/LINES.TXT DOCS/LINES.TXT | head -n 2\n",
+    // 入力の合計は64 KiBまで。7,200 byteの`big.txt`を10回つなぐと超え、開けないfileと
+    // 同じく何も出さずに2で終わる。
+    b"cat DOCS/LINES.TXT DOCS/LINES.TXT DOCS/LINES.TXT DOCS/LINES.TXT DOCS/LINES.TXT DOCS/LINES.TXT DOCS/LINES.TXT DOCS/LINES.TXT > big.txt\n",
+    b"sort big.txt big.txt big.txt big.txt big.txt big.txt big.txt big.txt big.txt big.txt; echo $?\n",
+    b"sort HELLO.TXT nosuch.txt; echo $?; rm big.txt; sort -x\n",
     // `2> file`はそのcommandのstderrだけをfileへ、`2>&1`はstdoutの行き先（ここでは
     // 次段へのpipe）へ、`>&2`はstdoutをstderrへ向ける。redirectは左から順に効くため、
     // `2>&1 > file`のstderrは元のstdout（console）へ出る。
@@ -2561,6 +2572,41 @@ fn user_shell_expected_frames() -> Vec<Vec<u8>> {
         exit(),
         // grep：patternが無ければ使い方を出して2で終わる。
         control_frame(FrameKind::Stderr, b"usage: grep [-v] pattern [file...]\n"),
+        control_frame(FrameKind::Exit, &2u32.to_le_bytes()),
+        // sort DOCS/NOTE.TXT HELLO.TXT; sort -r HELLO.TXT DOCS/NOTE.TXT：fileの順に
+        // 関係なく、行の順に並べる。
+        stdout(b"hello from virtio\nnote inside docs\n"),
+        exit(),
+        stdout(b"note inside docs\nhello from virtio\n"),
+        exit(),
+        // cat DOCS/NOTE.TXT HELLO.TXT DOCS/NOTE.TXT | sort -u：`sort`はEOFを待って書くため、
+        // `cat`のExitが先に届く。
+        exit(),
+        stdout(b"hello from virtio\nnote inside docs\n"),
+        exit(),
+        // sort -ru DOCS/LINES.TXT DOCS/LINES.TXT | head -n 2：重なった200行を100行に
+        // まとめて逆順に出す。`head`が先に終わり、`sort`は141で終わる。
+        stdout(b"line 100\nline 099\n"),
+        exit(),
+        control_frame(FrameKind::Exit, &141u32.to_le_bytes()),
+        // cat DOCS/LINES.TXT ×8 > big.txt
+        exit(),
+        // sort big.txt ×10; echo $?：72,000 byteの入力は上限を超える。
+        control_frame(FrameKind::Stderr, b"sort: input exceeds 65536 bytes\n"),
+        control_frame(FrameKind::Exit, &2u32.to_le_bytes()),
+        stdout(b"2\n"),
+        exit(),
+        // sort HELLO.TXT nosuch.txt; echo $?; rm big.txt; sort -x：開けないfileがあれば
+        // 何も出さずに2で終わる。読めない引数は使い方を出して2で終わる。
+        control_frame(
+            FrameKind::Stderr,
+            b"sort: nosuch.txt: cannot open (errno -2)\n",
+        ),
+        control_frame(FrameKind::Exit, &2u32.to_le_bytes()),
+        stdout(b"2\n"),
+        exit(),
+        exit(),
+        control_frame(FrameKind::Stderr, b"usage: sort [-r] [-u] [file...]\n"),
         control_frame(FrameKind::Exit, &2u32.to_le_bytes()),
         // grep x nosuch.txt 2> err.txt | wc; cat err.txt：`grep`のerrorはfileへ入り、
         // pipeには何も流れない。
