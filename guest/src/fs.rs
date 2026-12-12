@@ -5,7 +5,10 @@
 
 use core::mem::ManuallyDrop;
 
-use minios_abi::syscall::{DIRENT_LEN, DirEnt, EIO, SEEK_CUR, SEEK_END, SEEK_SET, STAT_LEN, Stat};
+use minios_abi::syscall::{
+    DIRENT_LEN, DirEnt, EIO, MAX_READ_LEN, MAX_WRITE_LEN, SEEK_CUR, SEEK_END, SEEK_SET, STAT_LEN,
+    Stat,
+};
 
 use crate::{Errno, Result, check, sys};
 
@@ -60,14 +63,24 @@ impl File {
         crate::process::cloexec(self.fd)
     }
 
-    /// 最大`buf.len()` byteを読む。0はEOF。
+    /// 最大`buf.len()` byteを読む。0はEOF。kernelの上限に合わせ、1回に読むのは
+    /// [`MAX_READ_LEN`] byteまでである。
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        check(sys::sys_read(self.fd, buf.as_mut_ptr(), buf.len()))
+        check(sys::sys_read(
+            self.fd,
+            buf.as_mut_ptr(),
+            buf.len().min(MAX_READ_LEN),
+        ))
     }
 
-    /// 書いたbyte数を返す。
+    /// 書いたbyte数を返す。kernelの上限に合わせ、1回に書くのは
+    /// [`MAX_WRITE_LEN`] byteまでで、それより長い`buf`は先頭だけを書く。
     pub fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        check(sys::sys_write(self.fd, buf.as_ptr(), buf.len()))
+        check(sys::sys_write(
+            self.fd,
+            buf.as_ptr(),
+            buf.len().min(MAX_WRITE_LEN),
+        ))
     }
 
     /// fdのoffsetを動かし、新しいoffsetを返す。
@@ -80,14 +93,17 @@ impl File {
         check(sys::sys_lseek(self.fd, offset, whence)).map(|offset| offset as u64)
     }
 
-    /// fdのoffsetを動かさず`offset`から読む。
+    /// fdのoffsetを動かさず`offset`から読む。1回に読むのは[`MAX_READ_LEN`] byteまで。
     pub fn pread(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
-        check(sys::sys_pread(self.fd, buf.as_mut_ptr(), buf.len(), offset))
+        let len = buf.len().min(MAX_READ_LEN);
+        check(sys::sys_pread(self.fd, buf.as_mut_ptr(), len, offset))
     }
 
-    /// fdのoffsetを動かさず`offset`へ書く。
+    /// fdのoffsetを動かさず`offset`へ書き、書いたbyte数を返す。1回に書くのは
+    /// [`MAX_WRITE_LEN`] byteまでで、それより長い`buf`は先頭だけを書く。
     pub fn pwrite(&self, buf: &[u8], offset: u64) -> Result<usize> {
-        check(sys::sys_pwrite(self.fd, buf.as_ptr(), buf.len(), offset))
+        let len = buf.len().min(MAX_WRITE_LEN);
+        check(sys::sys_pwrite(self.fd, buf.as_ptr(), len, offset))
     }
 
     /// `fstat`でmetadataを読む。

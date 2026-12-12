@@ -2246,7 +2246,7 @@ const USER_SHELL_LAST_LINE_OVER_LIMIT: [u8; USER_SHELL_LINE_MAX + 1] =
 
 /// user-shell検査でshellへ送るscript。Stdin frame 1個ずつの中身で、
 /// 1 frameに2行を詰めた場合と、1行を2 frameへ分けた場合を含める。
-const USER_SHELL_SCRIPT: [&[u8]; 90] = [
+const USER_SHELL_SCRIPT: [&[u8]; 91] = [
     b"echo hello world\ncat HELLO.TXT\n",
     b"cat HELLO",
     b".TXT | wc\n",
@@ -2281,6 +2281,9 @@ const USER_SHELL_SCRIPT: [&[u8]; 90] = [
     b"tail DOCS/LINES.TXT; cat DOCS/LINES.TXT | tail -n 2\n",
     b"tail -n 1 DOCS/LINES.TXT DOCS/NOTE.TXT nosuch.txt; echo $?\n",
     b"tail -n 0 HELLO.TXT; tail -n\n",
+    // 4,500 byteの最後の500行は、kernelが1回の`write`で受け取る4,096 byteを超える。
+    // `tail`はそれを分けて書き、`wc`が全部を数える。
+    b"cat DOCS/LINES.TXT DOCS/LINES.TXT DOCS/LINES.TXT DOCS/LINES.TXT DOCS/LINES.TXT | tail -n 500 | wc\n",
     // `grep`はpatternを含む行を出す。複数fileなら`名前:`を付け、`-v`は含まない行を選ぶ。
     // 1行ずつ書くため、前段の終了とframeの順が揺れないよう`grep`をpipelineの先頭に置く。
     b"grep note DOCS/NOTE.TXT\n",
@@ -2525,6 +2528,11 @@ fn user_shell_expected_frames() -> Vec<Vec<u8>> {
         // tail -n：行数が無ければ使い方を出して2で終わる。
         control_frame(FrameKind::Stderr, b"usage: tail [-n lines] [file...]\n"),
         control_frame(FrameKind::Exit, &2u32.to_le_bytes()),
+        // cat ×5 | tail -n 500 | wc：`tail`はEOFの後に書き、`wc`は`tail`の終了後にEOFを読む。
+        exit(),
+        exit(),
+        stdout(b"500 1000 4500\n"),
+        exit(),
         // grep note DOCS/NOTE.TXT
         stdout(crate::disk::NOTE_TXT),
         exit(),

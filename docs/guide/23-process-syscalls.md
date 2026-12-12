@@ -368,6 +368,7 @@ head -n x
 tail DOCS/LINES.TXT; cat DOCS/LINES.TXT | tail -n 2
 tail -n 1 DOCS/LINES.TXT DOCS/NOTE.TXT nosuch.txt; echo $?
 tail -n 0 HELLO.TXT; tail -n
+cat DOCS/LINES.TXT DOCS/LINES.TXT DOCS/LINES.TXT DOCS/LINES.TXT DOCS/LINES.TXT | tail -n 500 | wc
 grep note DOCS/NOTE.TXT
 grep vir < HELLO.TXT
 grep o HELLO.TXT DOCS/NOTE.TXT
@@ -444,6 +445,7 @@ x…x（xを257個並べ、改行のないままEOFになる最終行）
 続いて`head`が出す`line 001`と`line 002`、`hello from virtio`、見出しを付けた`hello from virtio`と`note inside docs`、pipelineの`head`が出す`line 001`と`line 002`、`echo $?`の`0`、`ls -l DOCS BIN`の1行目が届きます。
 `tail`は`line 091`から`line 100`までの10行、pipelineの`tail -n 2`が出す`line 099`と`line 100`、見出しを付けた`line 100`と`note inside docs`を出し、開けないfileがあった後の`echo $?`は`1`を出します。
 出す行が無い`tail -n 0`は、長さ0のStdout frameも書かずに終わります。
+`LINES.TXT`を5回つないだ入力から最後の500行を出す`tail -n 500`は、kernelが1回の`write`で受け取る4,096 byteを超える4,500 byteを分けて書き、後段の`wc`が`500 1000 4500`を出します。
 `grep`は`note inside docs`、stdinから選んだ`hello from virtio`、名前を付けた`HELLO.TXT:hello from virtio`と`DOCS/NOTE.TXT:note inside docs`を出し、1行も選ばない`grep -v line`の後の`echo $?`は`1`を出します。
 `grep 05 DOCS/LINES.TXT | wc`は、`line 005`と`line 050`から`line 059`までの11行を数えた`11 22 99`を出します。
 `2> err.txt`を付けた`grep`のerrorはfileへ入るためpipeには何も流れず、`wc`の`0 0 0`の後に`cat err.txt`がそのerrorの行を出します。
