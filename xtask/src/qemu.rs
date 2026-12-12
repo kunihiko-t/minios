@@ -2246,7 +2246,7 @@ const USER_SHELL_LAST_LINE_OVER_LIMIT: [u8; USER_SHELL_LINE_MAX + 1] =
 
 /// user-shell検査でshellへ送るscript。Stdin frame 1個ずつの中身で、
 /// 1 frameに2行を詰めた場合と、1行を2 frameへ分けた場合を含める。
-const USER_SHELL_SCRIPT: [&[u8]; 84] = [
+const USER_SHELL_SCRIPT: [&[u8]; 87] = [
     b"echo hello world\ncat HELLO.TXT\n",
     b"cat HELLO",
     b".TXT | wc\n",
@@ -2290,6 +2290,13 @@ const USER_SHELL_SCRIPT: [&[u8]; 84] = [
     b"grep x nosuch.txt 2>&1 | wc\n",
     b"echo to stderr >&2\n",
     b"grep x nosuch.txt 2>&1 > out2.txt; cat out2.txt; rm err.txt out2.txt\n",
+    // 引用符で囲まない語の`*`（0文字以上）と`?`（1文字）は、最後の要素に合う名前を
+    // 名前順に並べた語へ展開される。大文字と小文字は区別せず、空白を含む名前も1語のまま渡る。
+    b"ls *.txt; echo DOCS/*.TXT; cat DOCS/N?TE.TXT\n",
+    // 引用符で囲んだ語と、合う名前の無い語はそのまま残る。built-inの引数も展開される。
+    b"echo '*.TXT' *.xyz; cd D*; pwd; cd /\n",
+    // 展開でcommandの語が上限（17個）を超えれば、何も起動せずに2を返す。
+    b"echo /BIN/* /BIN/*; echo $?\n",
     // 引用符の外で語の先頭にある`#`から行末まではcomment。語の途中の`#`は文字のまま残る。
     b"# comment only\n",
     b"echo a#b # trailing comment\n",
@@ -2531,6 +2538,27 @@ fn user_shell_expected_frames() -> Vec<Vec<u8>> {
         stdout(b"grep: nosuch.txt: cannot open (errno -2)\n"),
         control_frame(FrameKind::Exit, &2u32.to_le_bytes()),
         exit(),
+        exit(),
+        // ls *.txt; echo DOCS/*.TXT; cat DOCS/N?TE.TXT：`*.txt`は大文字の`HELLO.TXT`と
+        // 空白を含む`Long File Name.txt`にも合い、`ls`は3個の引数を1行ずつ書く。
+        stdout(b"HELLO.TXT\n"),
+        stdout(b"Long File Name.txt\n"),
+        stdout(b"out.txt\n"),
+        exit(),
+        stdout(b"DOCS/LINES.TXT DOCS/NOTE.TXT\n"),
+        exit(),
+        stdout(crate::disk::NOTE_TXT),
+        exit(),
+        // echo '*.TXT' *.xyz; cd D*; pwd; cd /：`cd D*`は`cd DOCS`になる。
+        stdout(b"*.TXT *.xyz\n"),
+        exit(),
+        stdout(b"/DOCS\n"),
+        // echo /BIN/* /BIN/*; echo $?：`/BIN/*`は`BIN`の全toolの名前になり、2個で上限を超える。
+        control_frame(
+            FrameKind::Stderr,
+            b"sh: too many arguments after expansion\n",
+        ),
+        stdout(b"2\n"),
         exit(),
         // # comment only：commentだけの行は何も起動しない。
         // echo a#b # trailing comment

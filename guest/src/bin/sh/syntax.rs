@@ -1,5 +1,8 @@
 //! user shell（`SH.ELF`）の行の組み立てと、字句・構文の解析。
 //!
+//! file名の展開（`*`と`?`）は、patternの照合だけをここへ置き、directoryを
+//! 読む部分はbinにある。
+//!
 //! syscallを呼ばない部分だけをここへ置く。shellのbinが`mod syntax`として
 //! 使い、`minios_guest`のlibはtest buildだけでこのfileを読み込んでhost上で
 //! 検査する（kernelの`shell`と同じ形）。このためここは`core`と`minios_abi`
@@ -100,9 +103,15 @@ pub struct Stage<'a> {
     stdout: Option<Dest>,
     /// `2>`か`2>&1`で決めたfd 2の行き先。`None`は既定の`Dest::Stderr`。
     stderr: Option<Dest>,
+    /// file名へ展開する語の印。bit iが立てば`argv[i]`は引用符で囲まない語で、
+    /// `*`か`?`を含む。
+    globs: u32,
 }
 
-impl Stage<'_> {
+// `globs`の1 bitを`argv`の1語に当てる。
+const _: () = assert!(SPAWN_MAX_ARGC <= u32::BITS as usize);
+
+impl<'a> Stage<'a> {
     /// fd 1の行き先。
     pub fn stdout(&self) -> Dest {
         self.stdout.unwrap_or(Dest::Stdout)
@@ -112,8 +121,30 @@ impl Stage<'_> {
     pub fn stderr(&self) -> Dest {
         self.stderr.unwrap_or(Dest::Stderr)
     }
+
+    /// `argv[index]`がfile名へ展開する語か。
+    pub fn is_glob(&self, index: usize) -> bool {
+        self.globs & (1 << index) != 0
+    }
+
+    /// `argv`を展開後の語へ置き換えたcommandを返す。redirectはそのまま引き継ぎ、
+    /// 展開後の語には印を付けない（展開した名前をもう一度展開しない）。
+    pub fn with_argv<'b>(&self, argv: [&'b [u8]; SPAWN_MAX_ARGC], argc: usize) -> Stage<'b>
+    where
+        'a: 'b,
+    {
+        Stage {
+            argv,
+            argc,
+            error_file: self.error_file,
+            stdout: self.stdout,
+            stderr: self.stderr,
+            globs: 0,
+        }
+    }
 }
 
+#[derive(Clone, Copy)]
 pub struct Pipeline<'a> {
     pub stages: [Stage<'a>; MAX_STAGES],
     pub count: usize,
@@ -304,6 +335,8 @@ const ERROR_TWICE: &str = "only one '2>' or '2>&1' is allowed per command";
 /// 1行をpipelineへ分解する。空行は`Ok(None)`。引用符で囲まない語`$?`、
 /// `$!`、`$#`、`$0`から`$9`は`params`の値へ置き換える。値の無いparameter
 /// の語は消え、redirectのfile名の位置で消えれば`ambiguous redirect`になる。
+/// 置き換えた後の語が引用符で囲まない語で`*`か`?`を含めば、file名へ展開する
+/// 語として印を付ける（`Stage::is_glob`）。redirectのfile名には付けない。
 ///
 /// `2>&1`と`>&2`は、その時点のもう一方のfdの行き先を写す。redirectは
 /// 左から順に効くため、`> f 2>&1`は両方をfへ、`2>&1 > f`はfd 2だけを元の
@@ -315,6 +348,7 @@ pub fn parse<'a>(line: &'a [u8], params: Params<'a>) -> Result<Option<Pipeline<'
         error_file: None,
         stdout: None,
         stderr: None,
+        globs: 0,
     };
     let mut pipeline = Pipeline {
         stages: [empty; MAX_STAGES],
@@ -387,6 +421,9 @@ pub fn parse<'a>(line: &'a [u8], params: Params<'a>) -> Result<Option<Pipeline<'
                         if stage.argc == SPAWN_MAX_ARGC {
                             return Err("too many arguments");
                         }
+                        if !quoted && has_wildcard(word) {
+                            stage.globs |= 1 << stage.argc;
+                        }
                         stage.argv[stage.argc] = word;
                         stage.argc += 1;
                     }
@@ -404,6 +441,71 @@ pub fn parse<'a>(line: &'a [u8], params: Params<'a>) -> Result<Option<Pipeline<'
         return Err("missing command");
     }
     Ok(Some(pipeline))
+}
+
+/// file名の展開に使う文字`*`か`?`を含むか。
+fn has_wildcard(word: &[u8]) -> bool {
+    word.iter().any(|&byte| matches!(byte, b'*' | b'?'))
+}
+
+/// 展開する語を、directoryの部分と最後の要素（pattern）へ分ける。directoryの
+/// 部分は末尾の`/`を含み、作業directoryなら空である。`*`と`?`は最後の要素で
+/// だけ使えるため、最後の要素が含まない語と、それより前の要素が含む語は
+/// 展開せずに`None`を返す。
+pub fn glob_parts(word: &[u8]) -> Option<(&[u8], &[u8])> {
+    let split = word
+        .iter()
+        .rposition(|&byte| byte == b'/')
+        .map_or(0, |slash| slash + 1);
+    let (dir, pattern) = word.split_at(split);
+    (has_wildcard(pattern) && !has_wildcard(dir)).then_some((dir, pattern))
+}
+
+/// `name[at]`から始まる1文字のbyte数。UTF-8の続きのbyte（`0b10xx_xxxx`）を
+/// 先頭のbyteへまとめ、`?`が日本語のような多byte文字も1文字として扱えるようにする。
+fn char_len(name: &[u8], at: usize) -> usize {
+    1 + name[at + 1..]
+        .iter()
+        .take_while(|&&byte| byte & 0xc0 == 0x80)
+        .count()
+}
+
+/// file名`name`が`pattern`に合うか。`*`は0文字以上の任意の文字列に、`?`は任意の
+/// 1文字に合い、ほかの文字はFAT32の名前と同じくASCIIの大文字と小文字を区別せずに
+/// 比べる。`.`で始まる名前は、patternも`.`で始まるときだけ合う。
+pub fn glob_matches(pattern: &[u8], name: &[u8]) -> bool {
+    if name.first() == Some(&b'.') && pattern.first() != Some(&b'.') {
+        return false;
+    }
+    let (mut p, mut n) = (0, 0);
+    // 最後に読んだ`*`の直後のpatternの位置と、その`*`が呑み始めたnameの位置。
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                p += 1;
+                star = Some((p, n));
+            }
+            Some(b'?') => {
+                p += 1;
+                n += char_len(name, n);
+            }
+            Some(byte) if byte.eq_ignore_ascii_case(&name[n]) => {
+                p += 1;
+                n += 1;
+            }
+            _ => {
+                // 合わなければ、最後の`*`がもう1文字多く呑んだ位置からやり直す。
+                let Some((after, start)) = star else {
+                    return false;
+                };
+                let start = start + char_len(name, start);
+                star = Some((after, start));
+                (p, n) = (after, start);
+            }
+        }
+    }
+    pattern[p..].iter().all(|&byte| byte == b'*')
 }
 
 /// command名をpathへ解決する。`/`を含めばそのまま、含まなければ
@@ -582,8 +684,8 @@ pub fn format_status(status: i32, buffer: &mut [u8; 11]) -> &[u8] {
 mod tests {
     use super::{
         CHECK_PARAMS, Connector, Dest, LINE_MAX, LineBuffer, LineTooLong, MAX_STAGES, Op, Params,
-        Pipeline, Token, UNSUPPORTED, check_list, format_status, parse, parse_code, resolve,
-        split_list, strip_comment, tokens,
+        Pipeline, Stage, Token, UNSUPPORTED, check_list, format_status, glob_matches, glob_parts,
+        parse, parse_code, resolve, split_list, strip_comment, tokens,
     };
     use minios_abi::syscall::{MAX_PATH_LEN, SPAWN_MAX_ARGC};
 
@@ -1010,6 +1112,109 @@ mod tests {
         }
         // 構文検査は実行時の値に左右されない。
         assert_eq!(check_list(b"echo hi > $1; cat < $9 > $!"), Ok(()));
+    }
+
+    /// 各commandの語ごとの、file名へ展開する印。
+    fn globs(stage: &Stage<'_>) -> Vec<bool> {
+        (0..stage.argc).map(|index| stage.is_glob(index)).collect()
+    }
+
+    // Catches quoted words, redirect targets or words without wildcards being
+    // marked for expansion, and an unquoted parameter whose value has a
+    // wildcard being left unmarked.
+    #[test]
+    fn marks_only_unquoted_arguments_with_wildcards() {
+        let params = Params {
+            args: &[b"*.TXT"],
+            ..NOTHING
+        };
+        let pipeline = parse(
+            b"cat *.TXT '*.TXT' \"D?\" $1 x? $? < a* 2> b? | wc ? > c*",
+            params,
+        )
+        .unwrap()
+        .unwrap();
+        let first = &pipeline.stages[0];
+        let second = &pipeline.stages[1];
+        assert_eq!(globs(first), [false, true, false, false, true, true, false]);
+        assert_eq!(globs(second), [false, true]);
+        assert_eq!(pipeline.input, Some(&b"a*"[..]));
+        assert_eq!(first.error_file, Some(&b"b?"[..]));
+        assert_eq!(pipeline.output, Some(&b"c*"[..]));
+    }
+
+    // Catches the expanded command losing its redirections, or keeping the
+    // old marks so that an expanded name would be expanded again.
+    #[test]
+    fn replacing_argv_keeps_redirections_and_drops_marks() {
+        let pipeline = parse(b"ls *.TXT 2>&1 > out", CHECK_PARAMS)
+            .unwrap()
+            .unwrap();
+        let stage = pipeline.stages[0];
+        let mut argv: [&[u8]; SPAWN_MAX_ARGC] = [&[]; SPAWN_MAX_ARGC];
+        argv[..3].copy_from_slice(&[b"ls", b"A.TXT", b"B?.TXT"]);
+        let expanded = stage.with_argv(argv, 3);
+        assert_eq!(expanded.argv[..expanded.argc], argv[..3]);
+        assert_eq!(globs(&expanded), [false, false, false]);
+        assert_eq!(expanded.stdout(), Dest::OutputFile);
+        assert_eq!(expanded.stderr(), Dest::Stdout);
+        assert_eq!(expanded.error_file, None);
+    }
+
+    // Catches wildcards before the last `/` being expanded, and words whose
+    // last component has no wildcard being sent to the directory reader.
+    #[test]
+    fn splits_glob_words_at_the_last_slash() {
+        let split = |word: &'static str| {
+            glob_parts(word.as_bytes()).map(|(dir, pattern)| (text(dir), text(pattern)))
+        };
+        assert_eq!(split("*.TXT"), Some(("", "*.TXT")));
+        assert_eq!(split("DOCS/N?TE.TXT"), Some(("DOCS/", "N?TE.TXT")));
+        assert_eq!(split("/BIN/*"), Some(("/BIN/", "*")));
+        assert_eq!(split("/*"), Some(("/", "*")));
+        assert_eq!(split("../*.c"), Some(("../", "*.c")));
+        assert_eq!(split("D*/NOTE.TXT"), None);
+        assert_eq!(split("D*/*.TXT"), None);
+        assert_eq!(split("*/"), None);
+        assert_eq!(split("DOCS/NOTE.TXT"), None);
+    }
+
+    // Catches `*` failing to match an empty run or to backtrack, `?`
+    // splitting a multi-byte character, case-sensitive comparison, and `*`
+    // or `?` matching a name that starts with `.`.
+    #[test]
+    fn matches_names_against_wildcard_patterns() {
+        for (pattern, name, expected) in [
+            ("*", "HELLO.TXT", true),
+            ("*.TXT", "HELLO.TXT", true),
+            ("*.txt", "HELLO.TXT", true),
+            ("h*o.t?t", "HELLO.TXT", true),
+            ("HELLO.TXT*", "HELLO.TXT", true),
+            ("*.TXT", "HELLO.TX", false),
+            ("?ELLO.TXT", "ELLO.TXT", false),
+            ("*LO", "HELLO", true),
+            ("*L", "HELLO", false),
+            ("a*b*c", "aXbYbZc", true),
+            ("a*b*c", "aXbYbZ", false),
+            ("*?", "x", true),
+            ("*??", "x", false),
+            ("??", "メモ", true),
+            ("?", "メモ", false),
+            ("メ*", "メモ.txt", true),
+            ("*モ.TXT", "メモ.txt", true),
+            ("*?.txt", "メモ.txt", true),
+            ("Long*Name.txt", "Long File Name.txt", true),
+            ("*", ".hidden", false),
+            ("?hidden", ".hidden", false),
+            (".*", ".hidden", true),
+            (".h?dden", ".hidden", true),
+        ] {
+            assert_eq!(
+                glob_matches(pattern.as_bytes(), name.as_bytes()),
+                expected,
+                "{pattern:?} vs {name:?}"
+            );
+        }
     }
 
     // Catches a single `|` being taken as `||`, connectors inside quotes

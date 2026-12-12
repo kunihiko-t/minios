@@ -67,7 +67,7 @@ Stdin frameの受信は`StdinStaging`の再開可能なdecoderが担い、frame�
 guestからの動的process生成も完了しており、`spawn`はFAT32上のELFを新processとして起動してpidを返し、`getpid`は呼び出しprocessのpidを返します（`cargo xtask test file-spawn`で検証）。
 `waitpid`は対象processの終了codeを終了台帳から回収し、対象がliveなら呼び出しprocessを`BlockedOnPid`へ回して対象の終了で起こします（`cargo xtask test file-waitpid`で検証）。
 file metadataの公開も完了しており、`stat`はpathで解決したfileまたはdirectoryの`Stat`（sizeとkind）をuser bufferへ、`fstat`はopen中のfdのmetadataを同じ形式で返します（`cargo xtask test file-stat`で検証）。
-`readdir`はdirectoryの中身をindex順の`DirEnt`（nameとkind）として返し、空pathはroot directoryを指します（`cargo xtask test file-readdir`で検証）。
+`readdir`はdirectoryの中身をindex順の`DirEnt`（nameとkind）として返し、空pathは作業directory（既定はroot）を指します（`cargo xtask test file-readdir`で検証）。
 `exec`は呼び出しprocessのimageをFAT32上のELFで置き替え、pidとfd tableを引き継いだまま新imageのentryから再開します（`cargo xtask test file-exec`で検証）。
 `spawn`したchildは呼び出し側のfd tableのsnapshotを引き継ぎ、parentが開いたfileを同じfd番号で読めます。継承したfdと`dup2`で複製したfdはPOSIXと同じくopen file descriptionを共有し、offsetも共有します（`cargo xtask test file-fdinherit`と`user-dup`で検証）。
 `spawn`と`exec`はELFをfile全体ではなく`ElfSource`越しにheader、program header表、`PT_LOAD`のpageだけ読み、kernel heapへfileをcopyしません。
@@ -107,6 +107,7 @@ user heap、時刻と待機、fdの複製、spawnへの引数渡し、user libra
 - **user library crate**（完了）：`minios_guest` libraryへ`entry!`、`println!`、`File`、`spawn`のような薄い型を加え、全sample guestを書き直しました。
   `_start`と`panic_handler`は各programから消え、不正なpointer、失効したfd、型で表せない引数を渡す検査だけが生のsyscall wrapperを使います。
 - **user mode shell**（完了）：`SH.ELF`はstdinを1行ずつ読み、`BIN/NAME.ELF`へ解決したcommandを最大7個の`|`によるpipelineと`<`、`>`、`2>`、`2>&1`、`>&2`によるredirectで起動します（`cargo xtask test user-shell`で検証）。
+  引用符で囲まない語の`*`と`?`は、合うfile名を名前順に並べた語へ展開します。
   shellは`dup2`でfd 0と1を付け替えてから`spawn`し、consoleへ戻してから起動順に`waitpid`します。
   kernel shellは起動と診断に残し、`cargo xtask run`は引き続きkernel shellを起動します。
 

@@ -595,7 +595,7 @@ fn dispatch_fstat<M: FrameStore, E, R: ControlSource>(
 }
 
 /// `readdir` (`a0=path_ptr, a1=path_len, a2=index, a3=out_ptr`)。
-/// `a1`=0はrootを指す特別規約で、それ以外のpathは`stat`と同じ検証。
+/// `a1`=0は作業directory（既定はroot）を指す特別規約で、それ以外のpathは`stat`と同じ検証。
 /// `Some`ならserializeして`ReadComplete`でcopy-out、`None`は`a0`=0
 /// のEOF規約。out rangeの検証はsourceのside effectより先に確定する。
 fn dispatch_readdir<M: FrameStore, E, R: ControlSource>(
@@ -608,7 +608,7 @@ fn dispatch_readdir<M: FrameStore, E, R: ControlSource>(
     let mut path_buf = [0u8; MAX_PATH_LEN];
     let path_len = context.register(11);
     let path = if path_len == 0 {
-        // 空pathはrootを指す`readdir`固有の規約。pointerは参照しない。
+        // 空pathは作業directoryを指す`readdir`固有の規約。pointerは参照しない。
         ""
     } else {
         let Some(len) = copy_user_path(context, space, memory, &mut path_buf) else {

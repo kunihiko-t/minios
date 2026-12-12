@@ -13,6 +13,11 @@
 //! read端（読めばすぐEOF）にして、shellとconsoleの入力を取り合わせない。
 //! 引用符で囲まない語`$?`は直前の終了statusの10進数へ、`$!`は最後に
 //! backgroundで起動したprocessのpidへ置き換わる。
+//! 引用符で囲まないcommandの語が最後の要素に`*`（0文字以上の任意の文字列）か
+//! `?`（任意の1文字）を含めば、その要素に合うdirectoryのentryを名前順に並べた
+//! 語へ展開する（`DOCS/*.TXT`）。大文字と小文字は区別せず、`.`で始まる名前は
+//! patternも`.`で始まるときだけ合う。合う名前が無ければ語をそのまま残し、
+//! redirectのfile名は展開しない。展開はbuilt-inの判定より先に行う。
 //! `/`を含まない名前`NAME`は`/BIN/NAME.ELF`（大文字）へ、`/`を
 //! 含む語はそのままpathとして解決する。built-inは`exit [code]`、`cd [dir]`、
 //! `pwd`、`true`、`false`、`wait [pid...]`、`kill pid...`で、作業directoryは
@@ -47,21 +52,29 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod syntax;
 
+use alloc::vec::Vec;
 use minios_abi::syscall::{
     EINVAL, ENOENT, ENOMEM, FD_TABLE_LEN, MAX_PATH_LEN, SPAWN_MAX_ARGC, STDERR, STDIN, STDOUT,
 };
 use minios_guest::{
     Args, Errno, eprintln,
     fs::{self, File},
+    heap::SbrkAllocator,
     io, print, println,
     process::{self, Pid, dup2, pipe, set_cloexec, spawn, wait},
 };
 use syntax::{
     Connector, Dest, LINE_MAX, LineBuffer, LineTooLong, MAX_STAGES, Params, Pipeline, check_list,
-    format_status, parse, parse_code, resolve, split_list, strip_comment,
+    format_status, glob_matches, glob_parts, parse, parse_code, resolve, split_list, strip_comment,
 };
+
+// 展開したfile名を溜める`Vec`のheap。展開しない行は割り当てない。
+#[global_allocator]
+static ALLOC: SbrkAllocator = SbrkAllocator::new();
 
 /// consoleのstdin/stdout/stderrを退避しておくfd。tableの末尾3個を使う。
 const SAVED_STDIN: usize = FD_TABLE_LEN - 3;
@@ -96,6 +109,80 @@ fn report_spawn(name: &[u8], Errno(errno): Errno) {
         _ => "cannot spawn",
     };
     eprintln!("sh: {}: {reason} (errno {errno})", text(name));
+}
+
+/// `word`の最後の要素に合うentryを、directoryの部分を前に付けて名前順に
+/// `names`の末尾へ足し、足した個数を返す。directoryを読めなければ0個である。
+fn push_matches(word: &[u8], names: &mut Vec<Vec<u8>>) -> usize {
+    let Some((dir, pattern)) = glob_parts(word) else {
+        return 0;
+    };
+    let start = names.len();
+    // `read_dir`の空pathは作業directoryを指す。
+    for entry in fs::read_dir(dir) {
+        let Ok(entry) = entry else {
+            names.truncate(start);
+            return 0;
+        };
+        let name = &entry.name[..entry.name_len as usize];
+        if glob_matches(pattern, name) {
+            // 名前順の位置へ挿し込む。同じdirectoryの名前どうしなので重複は無い。
+            let path = [dir, name].concat();
+            let position = names[start..].partition_point(|other| *other < path);
+            names.insert(start + position, path);
+        }
+    }
+    names.len() - start
+}
+
+/// pipelineの各commandで、file名へ展開する語を合う名前の並びへ置き換えた
+/// pipelineを返す。合う名前の無い語はそのまま残す。展開した名前は`names`へ
+/// 溜め、返すpipelineはそれを借りる。
+fn expand<'a>(
+    pipeline: &Pipeline<'a>,
+    names: &'a mut Vec<Vec<u8>>,
+) -> Result<Pipeline<'a>, &'static str> {
+    let stages = &pipeline.stages[..pipeline.count];
+    // 先に全ての語を展開して`names`を埋め、語ごとに足した個数を覚える。
+    let mut counts = Vec::new();
+    for stage in stages {
+        for (index, &word) in stage.argv[..stage.argc].iter().enumerate() {
+            if stage.is_glob(index) {
+                counts.push(push_matches(word, names));
+            }
+        }
+    }
+    if counts.is_empty() {
+        return Ok(*pipeline);
+    }
+    // `names`を埋め終えてから借り、各commandのargvを組み直す。
+    let names: &'a [Vec<u8>] = names;
+    let mut counts = counts.into_iter();
+    let mut next = 0;
+    let mut expanded = *pipeline;
+    for (slot, stage) in expanded.stages.iter_mut().zip(stages) {
+        let mut argv: [&[u8]; SPAWN_MAX_ARGC] = [&[]; SPAWN_MAX_ARGC];
+        let mut argc = 0;
+        for (index, &word) in stage.argv[..stage.argc].iter().enumerate() {
+            let count = if stage.is_glob(index) {
+                counts.next().unwrap_or(0)
+            } else {
+                0
+            };
+            let matched = &names[next..next + count];
+            next += count;
+            let words = matched.iter().map(Vec::as_slice);
+            for word in words.chain((count == 0).then_some(word)) {
+                if argc == SPAWN_MAX_ARGC {
+                    return Err("too many arguments after expansion");
+                }
+                argv[argc] = word;
+                argc += 1;
+            }
+        }
+        *slot = stage.with_argv(argv, argc);
+    }
+    Ok(expanded)
 }
 
 /// shell自身だけが使うfdとして、childへ継承させない。
@@ -378,9 +465,17 @@ fn execute(
         args: positional.args,
         count: positional.count,
     };
-    let pipeline = match parse(line, params) {
+    let parsed = match parse(line, params) {
         Ok(Some(pipeline)) => pipeline,
         Ok(None) => return status,
+        Err(message) => {
+            eprintln!("sh: {message}");
+            return SYNTAX_STATUS;
+        }
+    };
+    let mut names = Vec::new();
+    let pipeline = match expand(&parsed, &mut names) {
+        Ok(pipeline) => pipeline,
         Err(message) => {
             eprintln!("sh: {message}");
             return SYNTAX_STATUS;
