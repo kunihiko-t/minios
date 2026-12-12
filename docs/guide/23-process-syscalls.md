@@ -130,11 +130,23 @@ run loopはkernel `satp`へ戻った後に`take_retired_image`で旧imageを取�
 [`guest/src/bin/sh/main.rs`](../../guest/src/bin/sh/main.rs)は、FAT32 diskへ置く`SH.ELF`としてstdinを1行ずつ読みます。
 syscallを呼ばない行の組み立てと字句・構文の解析は[`syntax.rs`](../../guest/src/bin/sh/syntax.rs)へ分けてあり、host上の`cargo test -p minios-guest --lib`が検査します。
 `|`で区切った最大7個のcommandをpipelineとして起動し、最初のcommandには`< file`、最後のcommandには`> file`を付けられます。
+どのcommandにも、標準エラーのredirectを一つ付けられます。
+`2> file`はそのcommandの標準エラーをfileへ書き、`2>&1`は標準出力と同じ行き先へ向けます。
+`grep x nosuch.txt 2>&1 | wc`では、`grep`のerrorの行がpipeを通って`wc`に数えられます。
+最後のcommandには、標準出力を標準エラーへ向ける`>&2`も付けられ、scriptからerrorの行を出すのに使えます。
+`1>`と`1>&2`は、`>`と`>&2`と同じ意味です。
+fd番号として読むのは語の先頭にある`1>`と`2>`だけで、`2 > x`のように空白を挟んだ`2`や、`a2>x`の`a2`は語のままです。
+`&`を伴う形は`2>&1`と`>&2`（`1>&2`）だけで、`>&1`のような形は構文errorです。
+redirectは左から順に効きます。
+`grep x f > out.txt 2>&1`は両方を`out.txt`へ書きますが、`grep x f 2>&1 > out.txt`の標準エラーは、`2>&1`の時点の標準出力であるconsoleへ出ます。
+構文解析は`2>&1`と`>&2`を見た時点で、もう一方のfdの行き先（`Dest`）を写し取るため、この違いが生まれます。
+commandを起動できなかったときのshell自身のerror（`not found`など）は、`2>`に関係なくshellの標準エラーへ出ます。
 `/`を含まないcommand名`NAME`は`/BIN/NAME.ELF`（大文字）へ、`/`を含む語はそのままpathとして解決します。
 built-inは`exit [code]`、`cd [dir]`、`pwd`、`true`、`false`、`wait [pid...]`、`kill pid...`の7つです。
 1行には`;`、`&&`、`||`でpipelineを並べられます。
 `;`は前の結果に関係なく、`&&`は直前の終了statusが0のときだけ、`||`は0以外のときだけ次のpipelineを実行し、3つは同じ優先度で左から順に評価します（`false && echo no || echo yes`は`yes`を出します）。
 `split_list`が引用符の外の区切りで行を分け、`check_list`が全部を構文検査してから実行するため、構文errorのある行は1つも起動しません。
+`2>&1`と`>&2`のように`>`の直後にある`&`は区切りとして扱わないため、`cmd 2>&1 &`は`2>&1`を付けたpipelineのbackground起動になります。
 引用符で囲まない語`$?`は直前の終了statusの10進数へ置き換わり、`'$?'`は文字のまま残ります。
 引用符の外で語の先頭（行頭か、空白、tab、`;`、`&`、`|`、`<`、`>`の直後）にある`#`から行末まではcommentとして読み飛ばします。
 `echo a#b`のように語の途中にある`#`と、引用符の中の`#`は文字のまま残ります。
@@ -155,7 +167,7 @@ MiniOSには`waitpid`のnon-blockingな形が無いので、終わったbackgrou
 pathを受けるsyscallは[`kernel/src/path.rs`](../../kernel/src/path.rs)の`resolve`で相対pathを作業directoryと連結し、`.`と`..`を解決してからFAT32 layerへ渡します。
 `spawn`したchildは呼び出し側の作業directoryを引き継ぐため、`cd work`の後の`ls`や`cat a.txt`は`work`の中で動きます。
 shellはcommandを`/BIN/NAME.ELF`という絶対pathへ解決するので、作業directoryを変えてもtoolは見つかります。
-`cd`と`pwd`は1段のcommandでredirectがない場合だけbuilt-inとして扱います。
+`cd`と`pwd`は1段のcommandでredirect（`2>`や`>&2`も含む）がない場合だけbuilt-inとして扱います。
 起動されるtoolは[`cat.rs`](../../guest/src/bin/cat.rs)、[`wc/main.rs`](../../guest/src/bin/wc/main.rs)、[`echo.rs`](../../guest/src/bin/echo.rs)と、file操作の[`ls.rs`](../../guest/src/bin/ls.rs)、[`mkdir.rs`](../../guest/src/bin/mkdir.rs)、[`rmdir.rs`](../../guest/src/bin/rmdir.rs)、[`rm.rs`](../../guest/src/bin/rm.rs)、[`mv.rs`](../../guest/src/bin/mv.rs)、[`cp/main.rs`](../../guest/src/bin/cp/main.rs)、実時刻を出す[`date.rs`](../../guest/src/bin/date.rs)、指定した秒数だけ待つ[`sleep.rs`](../../guest/src/bin/sleep.rs)、process一覧を出す[`ps.rs`](../../guest/src/bin/ps.rs)、先頭の行だけを出す[`head/main.rs`](../../guest/src/bin/head/main.rs)、文字列を含む行を選ぶ[`grep/main.rs`](../../guest/src/bin/grep/main.rs)です。
 `wc`は引数のfile（なければstdin）の行数、単語数、byte数の合計を1行で出します。単語はfileの境界をまたがないため、合計はfileごとの数の和です。数え方は[`count.rs`](../../guest/src/bin/wc/count.rs)へ分けてあり、`syntax.rs`と同じくhost上の`cargo test -p minios-guest --lib`が検査します。
 `head [-n lines] [file...]`は引数のfile（なければstdin）の先頭`lines`行（既定は10行）を出し、fileが2個以上なら各fileの前に`==> 名前 <==`の見出しを付けます。必要な行を出したら残りは読みません。引数の読み方と行の切り出しは[`lines.rs`](../../guest/src/bin/head/lines.rs)へ分けてあり、これも`cargo test -p minios-guest --lib`が検査します。
@@ -176,17 +188,19 @@ file操作のtoolはそれぞれ`readdir`、`mkdir`、`rmdir`、`unlink`、`rena
 `"…"`か`'…'`で囲んだ語は、中の空白や`|`、`<`、`>`を文字として含む1語になるため、LFNの`"my notes.txt"`のような名前もtoolへ渡せます。
 escapeはなく、引用符は語の全体を囲む必要があります。閉じていない引用符や`a"b"`のような語の途中の引用符は構文errorで、何も起動しません。
 
-MiniOSには`fork`がないため、childのfd 0と1を差し替える場所はshell自身のfd tableです。
-shellは起動時にconsoleのfd 0と1を`dup2`でtable末尾の2個へ退避し、各commandを次の手順で起動します。
+MiniOSには`fork`がないため、childのfd 0、1、2を差し替える場所はshell自身のfd tableです。
+shellは起動時にconsoleのfd 0、1、2を`dup2`でtable末尾の3個へ退避し、各commandを次の手順で起動します。
+redirect先のfileは、最初のcommandを起動する前にまとめて開くため、一つでも開けなければ何も起動しません。
 
 1. 前段のpipeのread端か`< file`のfdがあれば、`dup2`でfd 0へ付け替えます。
 2. 後段があれば`pipe`を作り、write端を`dup2`でfd 1へ付け替えてから元のwrite端のfdを閉じます。
-3. 最後のcommandで`> file`があれば、そのfdを`dup2`でfd 1へ付け替えます。
+3. `2> file`か`2>&1`があればfd 2を、最後のcommandで`> file`か`>&2`があればfd 1を、構文解析で決めた行き先へ`dup2`で付け替えます。
 4. `spawn`し、childへこの時点のfd tableの複製を渡します。
-5. 退避しておいたconsoleでfd 0と1を戻します。この`dup2`がshellの持っていたpipeのwrite端を閉じるため、write端を持つのは書き手のchildだけになります。
+5. 退避しておいたconsoleでfd 0、1、2を戻します。この`dup2`がshellの持っていたpipeのwrite端を閉じるため、write端を持つのは書き手のchildだけになります。
 
 pipeのEOFは全processのfd tableからwrite端が消えたときに決まるため、手順2と5でshellのwrite端を残さないことが必須です。
 一つでも残っていれば、読み手のchildは書き手が終了してもEOFを得られず、shellの`waitpid`とともに止まります。
+`2>&1`で次段へのpipeをfd 2にも付けた場合は、手順5でfd 2も戻さなければwrite端が残ります。
 shellは退避したconsole、pipeの両端、redirect先のfdへclose-on-execの印を立てるため、childへ渡るのは手順1から3で付け替えたfd 0、1、2だけです。
 印がなければ、書き手のchildは次段へのpipeのread端も3以上のfdで継承し、読み手が先に終了しても自分のread端が残るため`EPIPE`を受け取れません。
 
@@ -470,6 +484,10 @@ secondary hartもschedulerへ参加するため、pipelineの各commandやbackgr
 [`xtask/src/disk.rs`](../../xtask/src/disk.rs)の`DEMO_SH`から`exit 3`の行を消したとき、`sh DOCS/DEMO.SH; echo $?`の出力がどう変わるかを予想してください。
 scriptを読むshellはEOFで最後に実行したcommandの終了statusを返し、最後の行は`echo not reached`になる点が手がかりです。
 予想を`cargo xtask test user-shell`の失敗時の診断で確かめてから、元へ戻します。
+
+[`guest/src/bin/sh/main.rs`](../../guest/src/bin/sh/main.rs)の`run`から、`spawn`の後にfd 2を戻す`dup2(SAVED_STDERR, STDERR)`を消したとき、`cargo xtask test user-shell`の`grep x nosuch.txt 2>&1 | wc`がどうなるかを予想してください。
+`wc`がEOFを得るには、pipeのwrite端が全processのfd tableから消える必要がある点が手がかりです。
+予想を確かめてから、元へ戻します。
 
 ## 次の章
 

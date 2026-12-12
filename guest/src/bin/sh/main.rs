@@ -2,7 +2,8 @@
 //!
 //! `sh [-i] [file [arg...]]`。stdin（file引数があればそのfile）を1行ずつ読み、
 //! `|`で区切った最大7個のcommandをpipelineとして起動する。最初の
-//! commandには`< file`、最後のcommandには`> file`を付けられる。
+//! commandには`< file`、最後のcommandには`> file`と`>&2`を付けられる。
+//! どのcommandにも`2> file`か`2>&1`を一つ付けられ、redirectは左から順に効く。
 //! `"…"`か`'…'`で囲んだ語は空白や演算子を含められる。
 //! 1行には`;`、`&&`、`||`でpipelineを並べられる。`;`は前の結果に関係なく、
 //! `&&`は直前の終了statusが0のときだけ、`||`は0以外のときだけ次を実行する
@@ -27,7 +28,7 @@
 //! `$0`がfileのpathへ置き換わる。無い番号の`$N`は語ごと消える。
 //!
 //! 各commandは「dup2してからspawn」で起動する。kernelは`spawn`時に
-//! fd tableを複製するため、shell自身のfd 0/1をpipe端やredirect先へ
+//! fd tableを複製するため、shell自身のfd 0/1/2をpipe端やredirect先へ
 //! 付け替えてからspawnし、退避しておいたconsoleで戻す。shellが開くfd
 //! （退避したconsole、pipeの両端、redirect先）にはclose-on-execを立てる
 //! ため、childが継承するのは`dup2`で複製したfd 0/1/2だけである。
@@ -49,7 +50,7 @@
 mod syntax;
 
 use minios_abi::syscall::{
-    EINVAL, ENOENT, ENOMEM, FD_TABLE_LEN, MAX_PATH_LEN, SPAWN_MAX_ARGC, STDIN, STDOUT,
+    EINVAL, ENOENT, ENOMEM, FD_TABLE_LEN, MAX_PATH_LEN, SPAWN_MAX_ARGC, STDERR, STDIN, STDOUT,
 };
 use minios_guest::{
     Args, Errno, eprintln,
@@ -58,13 +59,14 @@ use minios_guest::{
     process::{self, Pid, dup2, pipe, set_cloexec, spawn, wait},
 };
 use syntax::{
-    Connector, LINE_MAX, LineBuffer, LineTooLong, MAX_STAGES, Params, Pipeline, check_list,
+    Connector, Dest, LINE_MAX, LineBuffer, LineTooLong, MAX_STAGES, Params, Pipeline, check_list,
     format_status, parse, parse_code, resolve, split_list, strip_comment,
 };
 
-/// consoleのstdin/stdoutを退避しておくfd。tableの末尾2個を使う。
-const SAVED_STDIN: usize = FD_TABLE_LEN - 2;
-const SAVED_STDOUT: usize = FD_TABLE_LEN - 1;
+/// consoleのstdin/stdout/stderrを退避しておくfd。tableの末尾3個を使う。
+const SAVED_STDIN: usize = FD_TABLE_LEN - 3;
+const SAVED_STDOUT: usize = FD_TABLE_LEN - 2;
+const SAVED_STDERR: usize = FD_TABLE_LEN - 1;
 /// 構文errorの終了status。
 const SYNTAX_STATUS: i32 = 2;
 /// 起動できなかったcommandの終了status。
@@ -126,6 +128,20 @@ fn run(pipeline: &Pipeline<'_>, jobs: &mut Jobs, background: bool) -> i32 {
             return 1;
         }
     };
+    // 各commandの`2> file`も、最初のcommandを起動する前にまとめて作る。
+    let mut errors: [Option<File>; MAX_STAGES] = [const { None }; MAX_STAGES];
+    for (slot, stage) in errors.iter_mut().zip(&pipeline.stages[..pipeline.count]) {
+        let Some(name) = stage.error_file else {
+            continue;
+        };
+        match File::create(name) {
+            Ok(file) => *slot = Some(private(file)),
+            Err(Errno(errno)) => {
+                eprintln!("sh: {}: cannot create (errno {errno})", text(name));
+                return 1;
+            }
+        }
+    }
 
     // backgroundのcommandがconsoleの入力をshellと取り合わないよう、`< file`が
     // 無ければwrite端を閉じたpipeのread端をstdinにする。読めばすぐEOFになる。
@@ -151,7 +167,7 @@ fn run(pipeline: &Pipeline<'_>, jobs: &mut Jobs, background: bool) -> i32 {
         if let Some(file) = &source {
             dup2(file.as_raw_fd(), STDIN).unwrap();
         }
-        // stdoutは次段へのpipeのwrite端か`> file`、なければconsole。
+        // stdoutは次段へのpipeのwrite端、なければconsole。
         let mut downstream = None;
         if index + 1 < pipeline.count {
             match pipe() {
@@ -166,18 +182,34 @@ fn run(pipeline: &Pipeline<'_>, jobs: &mut Jobs, background: bool) -> i32 {
                     break;
                 }
             }
-        } else if let Some(file) = &output {
-            dup2(file.as_raw_fd(), STDOUT).unwrap();
+        }
+        // `>`、`>&2`、`2>`、`2>&1`の行き先へfd 1と2を向ける。行き先は構文解析で
+        // 決まっている。次段があれば既定の標準出力は今のfd 1（pipeのwrite端）
+        // なので、fd 1を付け替える前にfd 2を向ける。
+        let fd_of = |dest: Dest| match dest {
+            Dest::Stdout if index + 1 < pipeline.count => STDOUT,
+            Dest::Stdout => SAVED_STDOUT,
+            Dest::Stderr => SAVED_STDERR,
+            Dest::OutputFile => output.as_ref().map(File::as_raw_fd).unwrap(),
+            Dest::ErrorFile => errors[index].as_ref().map(File::as_raw_fd).unwrap(),
+        };
+        if stage.stderr() != Dest::Stderr {
+            dup2(fd_of(stage.stderr()), STDERR).unwrap();
+        }
+        if stage.stdout() != Dest::Stdout {
+            dup2(fd_of(stage.stdout()), STDOUT).unwrap();
         }
 
         let argv = &stage.argv[..stage.argc];
         let mut path = [0u8; MAX_PATH_LEN];
         let result = spawn(resolve(argv[0], &mut path), argv);
 
-        // childはfd tableの複製を持つので、shell側のfd 0/1をconsoleへ戻す。
+        // childはfd tableの複製を持つので、shell側のfd 0/1/2をconsoleへ戻す。
         // これでshellが持っていたpipeのwrite端は消え、書き手はchildだけになる。
+        // spawnの失敗は、戻した後にshell自身の標準エラーへ出す。
         dup2(SAVED_STDIN, STDIN).unwrap();
         dup2(SAVED_STDOUT, STDOUT).unwrap();
+        dup2(SAVED_STDERR, STDERR).unwrap();
         match result {
             Ok(pid) => {
                 pids[spawned] = pid;
@@ -373,7 +405,7 @@ fn execute(
         }
         return SYNTAX_STATUS;
     }
-    let simple = pipeline.count == 1 && pipeline.input.is_none() && pipeline.output.is_none();
+    let simple = pipeline.is_simple();
     if simple && first.argv[0] == b"cd" {
         let target: &[u8] = match first.argv[1..first.argc] {
             [] => b"/",
@@ -472,8 +504,10 @@ fn main(args: Args) -> i32 {
     let prompt = interactive && script.is_none();
     dup2(STDIN, SAVED_STDIN).unwrap();
     dup2(STDOUT, SAVED_STDOUT).unwrap();
+    dup2(STDERR, SAVED_STDERR).unwrap();
     set_cloexec(SAVED_STDIN, true).unwrap();
     set_cloexec(SAVED_STDOUT, true).unwrap();
+    set_cloexec(SAVED_STDERR, true).unwrap();
 
     let mut line = LineBuffer::new();
     let mut chunk = [0u8; LINE_MAX];

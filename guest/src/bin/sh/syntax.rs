@@ -75,11 +75,43 @@ impl LineBuffer {
     }
 }
 
+/// commandのfd 1かfd 2の行き先。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dest {
+    /// commandの既定の標準出力。次段があればそこへのpipeで、最後のcommandでは
+    /// shell自身の標準出力である。
+    Stdout,
+    /// shell自身の標準エラー。
+    Stderr,
+    /// pipelineの`> file`。
+    OutputFile,
+    /// このcommandの`2> file`。
+    ErrorFile,
+}
+
 /// 1個のcommand。`argv[0]`がcommand名である。
 #[derive(Clone, Copy)]
 pub struct Stage<'a> {
     pub argv: [&'a [u8]; SPAWN_MAX_ARGC],
     pub argc: usize,
+    /// `2> file`のfile名。
+    pub error_file: Option<&'a [u8]>,
+    /// `>`か`>&2`で決めたfd 1の行き先。`None`は既定の`Dest::Stdout`。
+    stdout: Option<Dest>,
+    /// `2>`か`2>&1`で決めたfd 2の行き先。`None`は既定の`Dest::Stderr`。
+    stderr: Option<Dest>,
+}
+
+impl Stage<'_> {
+    /// fd 1の行き先。
+    pub fn stdout(&self) -> Dest {
+        self.stdout.unwrap_or(Dest::Stdout)
+    }
+
+    /// fd 2の行き先。
+    pub fn stderr(&self) -> Dest {
+        self.stderr.unwrap_or(Dest::Stderr)
+    }
 }
 
 pub struct Pipeline<'a> {
@@ -89,11 +121,36 @@ pub struct Pipeline<'a> {
     pub output: Option<&'a [u8]>,
 }
 
+impl Pipeline<'_> {
+    /// redirectの無い1段のpipelineか。built-inはこの形のときだけ扱う。
+    pub fn is_simple(&self) -> bool {
+        let first = &self.stages[0];
+        self.count == 1 && self.input.is_none() && first.stdout.is_none() && first.stderr.is_none()
+    }
+}
+
+/// 演算子。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op {
+    /// `|`
+    Pipe,
+    /// `<`
+    Input,
+    /// `>`と`1>`
+    Output,
+    /// `2>`
+    Error,
+    /// `2>&1`
+    ErrorToOutput,
+    /// `>&2`と`1>&2`
+    OutputToError,
+}
+
 /// 字句1個。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Token<'a> {
-    /// 1文字の演算子`|`、`<`、`>`。
-    Op(u8),
+    /// 演算子。
+    Op(Op),
     /// 語。引用符で囲んだ語は引用符を除いた中身で、演算子や空白も含められる。
     /// `quoted`は引用符で囲んだ語か。囲んだ`"$?"`は置き換えない。
     Word { text: &'a [u8], quoted: bool },
@@ -104,7 +161,34 @@ const fn is_separator(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | b'|' | b'<' | b'>')
 }
 
-/// 空白で区切った語と、1文字の演算子`|`、`<`、`>`を順に返す。
+/// `&`を伴うredirectのうち、受け付けない形。
+const UNSUPPORTED: &str = "unsupported redirection (use 2>&1 or >&2)";
+
+/// `line`の先頭が演算子なら、その演算子と長さを返す。語の先頭の`1>`と`2>`は
+/// fd番号付きのredirectで、`a2>x`のように語の途中の`2`や、`2 > x`のように
+/// 空白を挟んだ`2`は語のままである。`&`を伴う形は`2>&1`と`>&2`（`1>&2`）だけを
+/// 受け付け、`2>&1x`のように直後へ語が続く形も構文errorにする。
+fn operator(line: &[u8]) -> Option<Result<(Op, usize), &'static str>> {
+    let (op, len) = match line {
+        [b'|', ..] => (Op::Pipe, 1),
+        [b'<', ..] => (Op::Input, 1),
+        [b'2', b'>', b'&', b'1', ..] => (Op::ErrorToOutput, 4),
+        [b'1', b'>', b'&', b'2', ..] => (Op::OutputToError, 4),
+        [b'>', b'&', b'2', ..] => (Op::OutputToError, 3),
+        [b'1' | b'2', b'>', b'&', ..] | [b'>', b'&', ..] => return Some(Err(UNSUPPORTED)),
+        [b'1', b'>', ..] => (Op::Output, 2),
+        [b'2', b'>', ..] => (Op::Error, 2),
+        [b'>', ..] => (Op::Output, 1),
+        _ => return None,
+    };
+    let duplicates = matches!(op, Op::ErrorToOutput | Op::OutputToError);
+    if duplicates && line.get(len).is_some_and(|&byte| !is_separator(byte)) {
+        return Some(Err(UNSUPPORTED));
+    }
+    Some(Ok((op, len)))
+}
+
+/// 空白で区切った語と、演算子`|`、`<`、`>`、`2>`、`2>&1`、`>&2`を順に返す。
 ///
 /// `"…"`か`'…'`で囲んだ部分は1個の語になり、中の空白と演算子は文字として
 /// 扱う（`cat "my notes.txt"`）。escapeはなく、引用符は語の全体を囲む必要が
@@ -116,9 +200,17 @@ fn tokens(line: &[u8]) -> impl Iterator<Item = Result<Token<'_>, &'static str>> 
             rest = tail;
         }
         let first = *rest.first()?;
-        if matches!(first, b'|' | b'<' | b'>') {
-            rest = &rest[1..];
-            return Some(Ok(Token::Op(first)));
+        if let Some(result) = operator(rest) {
+            return Some(match result {
+                Ok((op, len)) => {
+                    rest = &rest[len..];
+                    Ok(Token::Op(op))
+                }
+                Err(message) => {
+                    rest = &[];
+                    Err(message)
+                }
+            });
         }
         if matches!(first, b'"' | b'\'') {
             let body = &rest[1..];
@@ -195,13 +287,34 @@ const CHECK_PARAMS: Params<'static> = Params {
     count: b"9",
 };
 
+/// file名を待っているredirect。
+#[derive(Clone, Copy)]
+enum Pending {
+    /// `<`
+    Input,
+    /// `>`
+    Output,
+    /// `2>`
+    Error,
+}
+
+/// 1個のcommandへfd 2のredirectを二つ付けた。
+const ERROR_TWICE: &str = "only one '2>' or '2>&1' is allowed per command";
+
 /// 1行をpipelineへ分解する。空行は`Ok(None)`。引用符で囲まない語`$?`、
 /// `$!`、`$#`、`$0`から`$9`は`params`の値へ置き換える。値の無いparameter
 /// の語は消え、redirectのfile名の位置で消えれば`ambiguous redirect`になる。
+///
+/// `2>&1`と`>&2`は、その時点のもう一方のfdの行き先を写す。redirectは
+/// 左から順に効くため、`> f 2>&1`は両方をfへ、`2>&1 > f`はfd 2だけを元の
+/// 標準出力へ向ける。
 pub fn parse<'a>(line: &'a [u8], params: Params<'a>) -> Result<Option<Pipeline<'a>>, &'static str> {
     let empty = Stage {
         argv: [&[]; SPAWN_MAX_ARGC],
         argc: 0,
+        error_file: None,
+        stdout: None,
+        stderr: None,
     };
     let mut pipeline = Pipeline {
         stages: [empty; MAX_STAGES],
@@ -209,15 +322,15 @@ pub fn parse<'a>(line: &'a [u8], params: Params<'a>) -> Result<Option<Pipeline<'
         input: None,
         output: None,
     };
-    let mut redirect: Option<u8> = None;
+    let mut pending: Option<Pending> = None;
     for token in tokens(line) {
         let stage = &mut pipeline.stages[pipeline.count - 1];
         match token? {
-            Token::Op(b'|') => {
-                if redirect.is_some() || stage.argc == 0 {
+            Token::Op(Op::Pipe) => {
+                if pending.is_some() || stage.argc == 0 {
                     return Err("syntax error near '|'");
                 }
-                if pipeline.output.is_some() {
+                if stage.stdout.is_some() {
                     return Err("'>' is only allowed on the last command");
                 }
                 if pipeline.count == MAX_STAGES {
@@ -225,32 +338,50 @@ pub fn parse<'a>(line: &'a [u8], params: Params<'a>) -> Result<Option<Pipeline<'
                 }
                 pipeline.count += 1;
             }
-            Token::Op(op) => {
-                if redirect.is_some() {
-                    return Err("syntax error near redirection");
+            Token::Op(_) if pending.is_some() => return Err("syntax error near redirection"),
+            Token::Op(Op::Input) => pending = Some(Pending::Input),
+            Token::Op(Op::Output) => pending = Some(Pending::Output),
+            Token::Op(Op::Error) => pending = Some(Pending::Error),
+            Token::Op(Op::ErrorToOutput) => {
+                if stage.stderr.is_some() {
+                    return Err(ERROR_TWICE);
                 }
-                redirect = Some(op);
+                stage.stderr = Some(stage.stdout());
+            }
+            Token::Op(Op::OutputToError) => {
+                if stage.stdout.is_some() {
+                    return Err("'>' is only allowed once");
+                }
+                stage.stdout = Some(stage.stderr());
             }
             Token::Word { text, quoted } => {
                 let expanded = if quoted { None } else { params.expand(text) };
                 let word = match expanded {
                     None => text,
                     Some(Some(value)) => value,
-                    Some(None) if redirect.is_some() => return Err("ambiguous redirect"),
+                    Some(None) if pending.is_some() => return Err("ambiguous redirect"),
                     Some(None) => continue,
                 };
-                match redirect.take() {
-                    Some(b'<') => {
+                match pending.take() {
+                    Some(Pending::Input) => {
                         if pipeline.count != 1 || pipeline.input.is_some() {
                             return Err("'<' is only allowed once on the first command");
                         }
                         pipeline.input = Some(word);
                     }
-                    Some(_) => {
-                        if pipeline.output.is_some() {
+                    Some(Pending::Output) => {
+                        if stage.stdout.is_some() {
                             return Err("'>' is only allowed once");
                         }
+                        stage.stdout = Some(Dest::OutputFile);
                         pipeline.output = Some(word);
+                    }
+                    Some(Pending::Error) => {
+                        if stage.stderr.is_some() {
+                            return Err(ERROR_TWICE);
+                        }
+                        stage.stderr = Some(Dest::ErrorFile);
+                        stage.error_file = Some(word);
                     }
                     None => {
                         if stage.argc == SPAWN_MAX_ARGC {
@@ -263,12 +394,11 @@ pub fn parse<'a>(line: &'a [u8], params: Params<'a>) -> Result<Option<Pipeline<'
             }
         }
     }
-    if redirect.is_some() {
+    if pending.is_some() {
         return Err("missing file name after redirection");
     }
-    let last = &pipeline.stages[pipeline.count - 1];
-    if last.argc == 0 {
-        if pipeline.count == 1 && pipeline.input.is_none() && pipeline.output.is_none() {
+    if pipeline.stages[pipeline.count - 1].argc == 0 {
+        if pipeline.is_simple() {
             return Ok(None);
         }
         return Err("missing command");
@@ -359,9 +489,9 @@ pub fn strip_comment(line: &[u8]) -> &[u8] {
 }
 
 /// 1行を`;`、`&`、`&&`、`||`で区切り、各pipelineの部分と、その後ろの区切りを
-/// 順に返す。最後の部分の区切りは`None`である。引用符の中の`;`、`&`、`|`は
-/// 区切らない。閉じていない引用符は行末まで1つの部分として返し、`parse`が
-/// 構文errorにする。
+/// 順に返す。最後の部分の区切りは`None`である。引用符の中の`;`、`&`、`|`と、
+/// `2>&1`や`>&2`のように`>`の直後にある`&`は区切らない。閉じていない引用符は
+/// 行末まで1つの部分として返し、`parse`が構文errorにする。
 pub fn split_list(
     line: &[u8],
 ) -> impl Iterator<Item = Result<(&[u8], Option<Connector>), &'static str>> {
@@ -380,6 +510,7 @@ pub fn split_list(
                     rest = Some(&current[index + 1..]);
                     return Some(Ok((&current[..index], Some(Connector::Then))));
                 }
+                (None, b'&') if index > 0 && current[index - 1] == b'>' => {}
                 (None, b'&') if current.get(index + 1) == Some(&b'&') => {
                     rest = Some(&current[index + 2..]);
                     return Some(Ok((&current[..index], Some(Connector::And))));
@@ -450,9 +581,9 @@ pub fn format_status(status: i32, buffer: &mut [u8; 11]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHECK_PARAMS, Connector, LINE_MAX, LineBuffer, LineTooLong, MAX_STAGES, Params, Pipeline,
-        Token, check_list, format_status, parse, parse_code, resolve, split_list, strip_comment,
-        tokens,
+        CHECK_PARAMS, Connector, Dest, LINE_MAX, LineBuffer, LineTooLong, MAX_STAGES, Op, Params,
+        Pipeline, Token, UNSUPPORTED, check_list, format_status, parse, parse_code, resolve,
+        split_list, strip_comment, tokens,
     };
     use minios_abi::syscall::{MAX_PATH_LEN, SPAWN_MAX_ARGC};
 
@@ -540,11 +671,11 @@ mod tests {
             lex("cat<in|wc>out"),
             vec![
                 Ok(word("cat")),
-                Ok(Token::Op(b'<')),
+                Ok(Token::Op(Op::Input)),
                 Ok(word("in")),
-                Ok(Token::Op(b'|')),
+                Ok(Token::Op(Op::Pipe)),
                 Ok(word("wc")),
-                Ok(Token::Op(b'>')),
+                Ok(Token::Op(Op::Output)),
                 Ok(word("out")),
             ]
         );
@@ -568,7 +699,7 @@ mod tests {
         assert_eq!(lex("\"it's\""), vec![Ok(quoted("it's"))]);
         assert_eq!(
             lex("\"a\"|wc"),
-            vec![Ok(quoted("a")), Ok(Token::Op(b'|')), Ok(word("wc"))]
+            vec![Ok(quoted("a")), Ok(Token::Op(Op::Pipe)), Ok(word("wc"))]
         );
     }
 
@@ -586,6 +717,70 @@ mod tests {
             vec![Err("quotes must enclose a whole word")]
         );
         assert_eq!(lex("a\"b\""), vec![Err("quotes must enclose a whole word")]);
+    }
+
+    // Catches `1>` and `2>` staying inside a word, a digit in the middle of a
+    // word or a quoted digit becoming an fd number, or an unsupported `&`
+    // form being read as a redirection plus a word.
+    #[test]
+    fn lexes_fd_redirections() {
+        assert_eq!(
+            lex("cmd 2>err 1>out"),
+            vec![
+                Ok(word("cmd")),
+                Ok(Token::Op(Op::Error)),
+                Ok(word("err")),
+                Ok(Token::Op(Op::Output)),
+                Ok(word("out")),
+            ]
+        );
+        assert_eq!(
+            lex("cmd 2>&1|wc"),
+            vec![
+                Ok(word("cmd")),
+                Ok(Token::Op(Op::ErrorToOutput)),
+                Ok(Token::Op(Op::Pipe)),
+                Ok(word("wc")),
+            ]
+        );
+        assert_eq!(
+            lex("echo hi >&2 1>&2"),
+            vec![
+                Ok(word("echo")),
+                Ok(word("hi")),
+                Ok(Token::Op(Op::OutputToError)),
+                Ok(Token::Op(Op::OutputToError)),
+            ]
+        );
+        assert_eq!(
+            lex("echo a2>x 2 >y '2'>z"),
+            vec![
+                Ok(word("echo")),
+                Ok(word("a2")),
+                Ok(Token::Op(Op::Output)),
+                Ok(word("x")),
+                Ok(word("2")),
+                Ok(Token::Op(Op::Output)),
+                Ok(word("y")),
+                Ok(quoted("2")),
+                Ok(Token::Op(Op::Output)),
+                Ok(word("z")),
+            ]
+        );
+        for line in [
+            "echo >&1",
+            "echo 2>&2",
+            "echo 1>&1",
+            "echo >&",
+            "echo 2>&1x",
+            "echo >&2x",
+        ] {
+            assert_eq!(
+                lex(line),
+                vec![Ok(word("echo")), Err(UNSUPPORTED)],
+                "{line:?}"
+            );
+        }
     }
 
     // Catches stages losing arguments, or redirections attaching to the
@@ -639,6 +834,23 @@ mod tests {
             ),
             ("cat > x > y", "'>' is only allowed once"),
             ("cat > x | wc", "'>' is only allowed on the last command"),
+            ("cat 2>", "missing file name after redirection"),
+            ("cat 2> | wc", "syntax error near '|'"),
+            ("cat 2> > x", "syntax error near redirection"),
+            ("cat > 2>&1", "syntax error near redirection"),
+            ("2> e", "missing command"),
+            ("2>&1", "missing command"),
+            (
+                "cat 2> e 2> f",
+                "only one '2>' or '2>&1' is allowed per command",
+            ),
+            (
+                "cat 2>&1 2> f",
+                "only one '2>' or '2>&1' is allowed per command",
+            ),
+            ("cat > x >&2", "'>' is only allowed once"),
+            ("cat >&2 > x", "'>' is only allowed once"),
+            ("cat >&2 | wc", "'>' is only allowed on the last command"),
         ] {
             assert_eq!(rejected(line), message, "{line:?}");
         }
@@ -658,6 +870,75 @@ mod tests {
         let arguments = ["x"; SPAWN_MAX_ARGC].join(" ");
         assert_eq!(parsed(&arguments).0[0].len(), SPAWN_MAX_ARGC);
         assert_eq!(rejected(&format!("{arguments} x")), "too many arguments");
+    }
+
+    /// commandごとのfd 1とfd 2の行き先と、`2>`のfile名。
+    fn dests(line: &str) -> Vec<(Dest, Dest, Option<&str>)> {
+        let pipeline = parse(line.as_bytes(), CHECK_PARAMS)
+            .unwrap_or_else(|message| panic!("{line:?}: {message}"))
+            .unwrap_or_else(|| panic!("{line:?} parsed as an empty line"));
+        pipeline.stages[..pipeline.count]
+            .iter()
+            .map(|stage| (stage.stdout(), stage.stderr(), stage.error_file.map(text)))
+            .collect()
+    }
+
+    // Catches `2>&1` and `>&2` copying the other fd from the wrong moment
+    // (`> f 2>&1` and `2>&1 > f` differ), or a `2>` attaching to the wrong
+    // command of a pipeline.
+    #[test]
+    fn resolves_fd_redirections_left_to_right() {
+        use Dest::{ErrorFile, OutputFile, Stderr, Stdout};
+        assert_eq!(dests("cat x"), vec![(Stdout, Stderr, None)]);
+        assert_eq!(dests("grep x f 2> e"), vec![(Stdout, ErrorFile, Some("e"))]);
+        assert_eq!(
+            dests("grep x f 2>&1 | wc"),
+            vec![(Stdout, Stdout, None), (Stdout, Stderr, None)]
+        );
+        assert_eq!(
+            dests("grep x f > o 2>&1"),
+            vec![(OutputFile, OutputFile, None)]
+        );
+        assert_eq!(dests("grep x f 2>&1 > o"), vec![(OutputFile, Stdout, None)]);
+        assert_eq!(dests("echo hi >&2"), vec![(Stderr, Stderr, None)]);
+        assert_eq!(
+            dests("echo hi 2> e >&2"),
+            vec![(ErrorFile, ErrorFile, Some("e"))]
+        );
+        assert_eq!(
+            dests("echo hi >&2 2> e"),
+            vec![(Stderr, ErrorFile, Some("e"))]
+        );
+        assert_eq!(
+            dests("a 2> e1 | b 2>e2"),
+            vec![
+                (Stdout, ErrorFile, Some("e1")),
+                (Stdout, ErrorFile, Some("e2"))
+            ]
+        );
+        assert_eq!(dests("2>&1 echo hi"), vec![(Stdout, Stdout, None)]);
+        assert_eq!(
+            parsed("grep x f 1> o 2>&1"),
+            (vec![vec!["grep", "x", "f"]], None, Some("o"))
+        );
+    }
+
+    // Catches a redirected built-in running inside the shell itself, where
+    // the shell would silently ignore the redirection.
+    #[test]
+    fn only_single_commands_without_redirection_are_simple() {
+        for (line, simple) in [
+            ("cd work", true),
+            ("cd work 2> e", false),
+            ("pwd >&2", false),
+            ("pwd > o", false),
+            ("wait < i", false),
+            ("kill 3 2>&1", false),
+            ("true | cat", false),
+        ] {
+            let pipeline = parse(line.as_bytes(), CHECK_PARAMS).unwrap().unwrap();
+            assert_eq!(pipeline.is_simple(), simple, "{line:?}");
+        }
     }
 
     /// 対話shellと同じ、backgroundもscriptの引数も無い特殊parameter。
@@ -762,6 +1043,15 @@ mod tests {
             vec![("a ", Some(Connector::Or)), ("| b", None)]
         );
         assert_eq!(segments("echo \"a; b"), vec![("echo \"a; b", None)]);
+        // `2>&1`と`>&2`の`&`は区切らない。
+        assert_eq!(
+            segments("a 2>&1 & b >&2&& c"),
+            vec![
+                ("a 2>&1 ", Some(Connector::Background)),
+                (" b >&2", Some(Connector::And)),
+                (" c", None),
+            ]
+        );
     }
 
     // Catches a `#` inside a word or inside quotes starting a comment, or a
@@ -790,7 +1080,16 @@ mod tests {
     // earlier pipelines first.
     #[test]
     fn checks_every_pipeline_before_running_any() {
-        for line in ["", "a", "a;", "a &", "a; b", "a && b || c", "a & b &"] {
+        for line in [
+            "",
+            "a",
+            "a;",
+            "a &",
+            "a; b",
+            "a && b || c",
+            "a & b &",
+            "a 2>&1 | b >&2 &",
+        ] {
             assert_eq!(check_list(line.as_bytes()), Ok(()), "{line:?}");
         }
         for (line, message) in [
@@ -803,6 +1102,10 @@ mod tests {
             ("a & & b", "missing command before ';', '&', '&&' or '||'"),
             ("echo a && | wc", "syntax error near '|'"),
             ("echo ok; echo \"oops", "unterminated quote"),
+            (
+                "echo ok; echo bad >&1",
+                "unsupported redirection (use 2>&1 or >&2)",
+            ),
         ] {
             assert_eq!(check_list(line.as_bytes()), Err(message), "{line:?}");
         }

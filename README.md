@@ -8,7 +8,7 @@ virtio-blk上のFAT32 volumeを読み書きでき、user programはfile descript
 virtio-net上の最小のnetwork stack（ARP、IPv4、ICMP echo、UDP）もあり、guestは`socket`、`sendto`、`recvfrom`を使えます。
 system callの一覧は[MiniContainer Guest ABI](docs/reference/minicontainer-abi.md#syscall-abi-v1)にあります。
 最初のuser programはMiniBundle boot payloadとしてQEMU loaderから渡し、そのprogramが`spawn`でFAT32上のELFを別のprocessとして起動できます。
-user modeのshell `SH.ELF`は、`cat HELLO.TXT | wc`のようなpipelineと`<`、`>`のredirectで、FAT32の`BIN`に置いたtoolを起動します。
+user modeのshell `SH.ELF`は、`cat HELLO.TXT | wc`のようなpipelineと`<`、`>`、`2>`、`2>&1`、`>&2`のredirectで、FAT32の`BIN`に置いたtoolを起動します。
 NEORV32向けには、RISC-V 32のM-modeで起動してUARTシェルを動かす小さな実機経路があります。
 日本語の学習ガイドと、同じ結果を繰り返し確認できるテストハーネスも用意しています。
 
