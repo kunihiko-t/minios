@@ -496,4 +496,24 @@ mod tests {
             );
         }
     }
+
+    // Catches the bundle limit drifting from the 6 MiB that the ABI reference
+    // documents: a 6,291,456-byte bundle fits and one byte more is too large.
+    #[test]
+    fn the_bundle_limit_is_the_documented_six_mebibytes() {
+        let layout = |total_len: u64| BootHeader {
+            total_len,
+            elf: ByteRange {
+                offset: 104,
+                len: total_len - 104,
+            },
+            ..canonical_header()
+        };
+
+        assert_eq!(layout(6_291_456).validate_layout(), Ok(()));
+        assert_eq!(
+            layout(6_291_457).validate_layout(),
+            Err(BootHeaderError::TooLarge)
+        );
+    }
 }

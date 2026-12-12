@@ -198,4 +198,27 @@ mod tests {
             previous = next;
         }
     }
+
+    // Catches the time-of-day limits moved by one: 23:59:59 is a real time,
+    // and one past it in the hour, minute or second is not.
+    #[test]
+    fn the_last_second_of_a_day_converts_and_one_past_it_does_not() {
+        let last = DateTime {
+            year: 1970,
+            month: 1,
+            day: 1,
+            hour: 23,
+            minute: 59,
+            second: 59,
+        };
+
+        assert_eq!(last.to_unix_seconds(), Some(86_399));
+        for past in [
+            DateTime { hour: 24, ..last },
+            DateTime { minute: 60, ..last },
+            DateTime { second: 60, ..last },
+        ] {
+            assert_eq!(past.to_unix_seconds(), None, "{past:?}");
+        }
+    }
 }

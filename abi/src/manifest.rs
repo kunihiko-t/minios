@@ -841,4 +841,85 @@ arg=\narg=\narg=\narg=\narg=\narg=\narg=\narg=\narg=\n";
             Err(ManifestError::ArgumentContainsNul)
         );
     }
+
+    // Catches a first line of `arg=` or `image=` reported as a missing version:
+    // the version is there, only later, so the manifest is out of order.
+    #[test]
+    fn keys_before_the_version_line_are_out_of_order() {
+        for bytes in [
+            b"arg=x\nversion=1\nname=hello\n".as_slice(),
+            b"image=a\nversion=2\nelf=0,4\n".as_slice(),
+        ] {
+            assert_eq!(
+                Manifest::parse(bytes),
+                Err(ManifestError::InvalidOrder),
+                "{:?}",
+                core::str::from_utf8(bytes)
+            );
+        }
+    }
+
+    // Catches version 1 confusing its ordering errors: a second version line
+    // before the name is a duplicate, while an `arg=` before the name and a
+    // second `name=` or an `image=` after it are out of order.
+    #[test]
+    fn v1_tells_duplicate_versions_from_out_of_order_keys() {
+        for (bytes, error) in [
+            (
+                b"version=1\nversion=1\nname=hello\n".as_slice(),
+                ManifestError::DuplicateVersion,
+            ),
+            (
+                b"version=1\narg=x\nname=hello\n".as_slice(),
+                ManifestError::InvalidOrder,
+            ),
+            (
+                b"version=1\nname=hello\nname=again\n".as_slice(),
+                ManifestError::InvalidOrder,
+            ),
+            (
+                b"version=1\nname=hello\nimage=a\n".as_slice(),
+                ManifestError::InvalidOrder,
+            ),
+        ] {
+            assert_eq!(
+                Manifest::parse(bytes),
+                Err(error),
+                "{:?}",
+                core::str::from_utf8(bytes)
+            );
+        }
+    }
+
+    // Catches an image left without its `elf=` line when the next `image=`
+    // begins: each section must close with its own range.
+    #[test]
+    fn v2_rejects_an_image_whose_section_ends_without_an_elf_range() {
+        let bytes = b"version=2\nimage=a\nimage=b\nelf=0,4\n";
+
+        assert_eq!(Manifest::parse(bytes), Err(ManifestError::MissingElf));
+    }
+
+    // Catches the overlap test treating a range that ends where an earlier
+    // one starts as overlapping: ranges that only touch may come in any order.
+    #[test]
+    fn v2_accepts_a_later_range_that_ends_where_an_earlier_one_starts() {
+        let bytes = b"version=2\nimage=a\nelf=16,8\nimage=b\nelf=8,8\n";
+
+        assert!(Manifest::parse(bytes).is_ok());
+    }
+
+    // Catches the decimal cells accepting what `u64::from_str` accepts beyond
+    // ASCII digits: a leading `+` is not part of the manifest format.
+    #[test]
+    fn v2_rejects_a_signed_elf_cell() {
+        for spec in ["elf=+8,8", "elf=8,+8"] {
+            let text = format!("version=2\nimage=a\n{spec}\n");
+            assert_eq!(
+                Manifest::parse(text.as_bytes()),
+                Err(ManifestError::MalformedElf),
+                "spec={spec}"
+            );
+        }
+    }
 }
