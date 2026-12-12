@@ -413,7 +413,7 @@ fn dispatch_spawn<M: FrameStore, E, R: ControlSource>(
 /// `a3`=0は`a2`を読まない。`a3`が`SPAWN_MAX_ARGC`超、文字列が
 /// `ARG_MAX_LEN`超・NUL含み・非UTF-8なら`EINVAL`、entry列か文字列が
 /// 読めなければ`EFAULT`。entryは先頭から順に検査する。
-fn copy_spawn_argv<M: FrameStore>(
+pub(super) fn copy_spawn_argv<M: FrameStore>(
     context: &UserContext,
     space: &AddressSpace,
     memory: &M,

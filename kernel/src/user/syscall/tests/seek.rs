@@ -271,6 +271,27 @@ fn pread_validates_the_descriptor_length_and_buffer() {
     assert_eq!(source.preads, 0);
 }
 
+// Catches pread's length check rejecting the documented maximum: a
+// MAX_READ_LEN-byte buffer must reach the source.
+#[test]
+fn pread_accepts_exactly_max_read_len() {
+    let mut sink = FakeSink::default();
+    let mut source = FileSource::serving(b"0123456789");
+    let (_, flow) = dispatch_numbered_file_fixture(
+        PREAD_NUMBER,
+        FIRST_FILE_FD,
+        MESSAGE_PAGE,
+        MAX_READ_LEN,
+        0,
+        b"",
+        &mut sink,
+        &mut source,
+        &mut scratch(),
+    );
+    assert_eq!(read_completion(flow), (MESSAGE_PAGE as u64, 10));
+    assert_eq!(source.preads, 1);
+}
+
 // Catches the default ControlSource::pread_fd implementation leaking a
 // successful result: without storage the guest must see ENOSYS.
 #[test]
@@ -362,6 +383,29 @@ fn pwrite_validates_the_descriptor_length_and_buffer() {
     assert_eq!(flow, SyscallFlow::Resume);
     assert_eq!(context.register(10), EINVAL as usize);
     assert_eq!(source.pwrites, 1);
+}
+
+// Catches pwrite's length check rejecting the documented maximum: a
+// MAX_WRITE_LEN-byte buffer must reach the source whole.
+#[test]
+fn pwrite_accepts_exactly_max_write_len() {
+    let mut sink = FakeSink::default();
+    let mut source = FileSource::serving(b"");
+    let (context, flow) = dispatch_numbered_file_fixture(
+        PWRITE_NUMBER,
+        FIRST_FILE_FD,
+        MESSAGE_PAGE,
+        MAX_WRITE_LEN,
+        0,
+        MESSAGE,
+        &mut sink,
+        &mut source,
+        &mut scratch(),
+    );
+    assert_eq!(flow, SyscallFlow::Resume);
+    assert_eq!(context.register(10), MAX_WRITE_LEN);
+    assert_eq!(source.written.len(), MAX_WRITE_LEN);
+    assert!(source.written.starts_with(MESSAGE));
 }
 
 // Catches the default ControlSource::pwrite_fd implementation leaking a

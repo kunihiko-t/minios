@@ -6,7 +6,7 @@ use super::{ConsoleFd, ControlSink, ControlSource, FD_TABLE_LEN, SyscallFlow, di
 use crate::{
     memory::frame::{FrameAllocator, PAGE_SIZE},
     user::context::UserContext,
-    vm::{AddressSpaceBuilder, FrameStore, PageFlags, VirtPage},
+    vm::{AddressSpace, AddressSpaceBuilder, FrameStore, PageFlags, VirtPage},
 };
 use minios_abi::{
     control::FrameKind,
@@ -19,6 +19,7 @@ use minios_abi::{
     },
 };
 
+mod defaults;
 mod io;
 mod net;
 mod path;
@@ -225,6 +226,22 @@ fn syscall_context(number: usize, a0: usize, a1: usize, a2: usize) -> UserContex
     context
 }
 
+/// MESSAGE page 1枚だけをuserの読み書き可でmapし、先頭へ`page_content`を
+/// 書いた空間とそのframe内容を返す。
+fn message_space(page_content: &[u8]) -> (AddressSpace, TestFrameStore) {
+    let mut allocator = unsafe { FrameAllocator::<16>::new(0x1000, 0x41_000) }.unwrap();
+    let mut memory = TestFrameStore::default();
+    let mut builder = AddressSpaceBuilder::new(&mut allocator, &mut memory).unwrap();
+    let page = builder
+        .map_new_zeroed(
+            VirtPage::from_start(MESSAGE_PAGE as u64).unwrap(),
+            PageFlags::new(true, true, false, true).unwrap(),
+        )
+        .unwrap();
+    builder.copy_into(page, 0, page_content).unwrap();
+    (builder.finish(), memory)
+}
+
 // MESSAGE page 1枚だけをmapした空間でdispatchを実行する。
 fn dispatch_fixture<R: ControlSource<Error = SinkError>>(
     number: usize,
@@ -235,17 +252,7 @@ fn dispatch_fixture<R: ControlSource<Error = SinkError>>(
     source: &mut R,
     read_scratch: &mut [u8; MAX_READ_LEN],
 ) -> (UserContext, SyscallFlow<SinkError>) {
-    let mut allocator = unsafe { FrameAllocator::<16>::new(0x1000, 0x41_000) }.unwrap();
-    let mut memory = TestFrameStore::default();
-    let mut builder = AddressSpaceBuilder::new(&mut allocator, &mut memory).unwrap();
-    let page = builder
-        .map_new_zeroed(
-            VirtPage::from_start(MESSAGE_PAGE as u64).unwrap(),
-            PageFlags::new(true, true, false, true).unwrap(),
-        )
-        .unwrap();
-    builder.copy_into(page, 0, MESSAGE).unwrap();
-    let space = builder.finish();
+    let (space, memory) = message_space(MESSAGE);
     let mut context = syscall_context(number, a0, a1, a2);
     let flow = dispatch_syscall(&mut context, &space, &memory, sink, source, read_scratch);
     (context, flow)
@@ -264,17 +271,7 @@ fn dispatch_fixture_at<R: ControlSource<Error = SinkError>>(
     source: &mut R,
     read_scratch: &mut [u8; MAX_READ_LEN],
 ) -> (UserContext, SyscallFlow<SinkError>) {
-    let mut allocator = unsafe { FrameAllocator::<16>::new(0x1000, 0x41_000) }.unwrap();
-    let mut memory = TestFrameStore::default();
-    let mut builder = AddressSpaceBuilder::new(&mut allocator, &mut memory).unwrap();
-    let page = builder
-        .map_new_zeroed(
-            VirtPage::from_start(MESSAGE_PAGE as u64).unwrap(),
-            PageFlags::new(true, true, false, true).unwrap(),
-        )
-        .unwrap();
-    builder.copy_into(page, 0, MESSAGE).unwrap();
-    let space = builder.finish();
+    let (space, memory) = message_space(MESSAGE);
     context.set_register(17, number);
     context.set_register(10, a0);
     context.set_register(11, a1);
@@ -645,17 +642,7 @@ fn dispatch_numbered_file_fixture<R: ControlSource<Error = SinkError>>(
     source: &mut R,
     read_scratch: &mut [u8; MAX_READ_LEN],
 ) -> (UserContext, SyscallFlow<SinkError>) {
-    let mut allocator = unsafe { FrameAllocator::<16>::new(0x1000, 0x41_000) }.unwrap();
-    let mut memory = TestFrameStore::default();
-    let mut builder = AddressSpaceBuilder::new(&mut allocator, &mut memory).unwrap();
-    let page = builder
-        .map_new_zeroed(
-            VirtPage::from_start(MESSAGE_PAGE as u64).unwrap(),
-            PageFlags::new(true, true, false, true).unwrap(),
-        )
-        .unwrap();
-    builder.copy_into(page, 0, page_content).unwrap();
-    let space = builder.finish();
+    let (space, memory) = message_space(page_content);
     let mut context = syscall_context(number, a0, a1, a2);
     context.set_register(13, a3);
     let flow = dispatch_syscall(&mut context, &space, &memory, sink, source, read_scratch);

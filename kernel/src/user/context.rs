@@ -128,7 +128,7 @@ impl UserContext {
 
 #[cfg(test)]
 mod tests {
-    use super::{SSTATUS_SPIE, SSTATUS_SPP, UserContext};
+    use super::{SSTATUS_SIE, SSTATUS_SPIE, SSTATUS_SPP, SSTATUS_SUM, UserContext};
     use crate::vm::VirtAddr;
 
     // Catches an entry/stack swap, a leftover SPP=1, a missing SPIE, or any
@@ -141,9 +141,25 @@ mod tests {
         );
         assert_eq!(context.register(2), 0x4000_0000);
         assert_eq!(context.sepc(), 0x0010_0000);
-        assert_eq!(context.sstatus() & SSTATUS_SPP, 0);
-        assert_eq!(context.sstatus() & SSTATUS_SPIE, SSTATUS_SPIE);
+        // 定数と比べると定数自体の誤りを見逃すため、仕様のbit位置で比べる。
+        // SPIE（bit 5）だけが立ち、SPP（bit 8）は0である。
+        assert_eq!(context.sstatus(), 1 << 5);
         assert_eq!(size_of::<UserContext>(), 34 * size_of::<usize>());
+    }
+
+    // Catches a `sstatus` mask drifting from the RISC-V privileged spec: the
+    // kernel writes these masks into the CSR, where a wrong bit only shows
+    // up on hardware.
+    #[test]
+    fn sstatus_masks_name_their_spec_bits() {
+        for (mask, bit) in [
+            (SSTATUS_SIE, 1),
+            (SSTATUS_SPIE, 5),
+            (SSTATUS_SPP, 8),
+            (SSTATUS_SUM, 18),
+        ] {
+            assert_eq!(mask, 1 << bit, "bit {bit}");
+        }
     }
 
     // Catches writing the stack pointer into any slot other than x2, or
