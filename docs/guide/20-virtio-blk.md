@@ -61,7 +61,12 @@ deviceが受理しなかった場合は`Status`の読み戻しからFEATURES_OK�
 queue 0の登録では、`QueueNumMax`が3未満なら`QueueTooSmall`を返します。
 一回のrequestに3 descriptorを使うためです。
 queue長は`QueueNumMax`と8の小さい方とし、desc、avail（driver area）、used（device area）の各addressを`offset_of!`で求めてlowとhighの32 bitに分けて書きます。
-`fence(SeqCst)`で領域の内容を可視化してから`QueueReady`へ1を書き、config空間の先頭8 byteから容量（sector数）を読んでDRIVER_OKを立てます。
+`fence(SeqCst)`で領域の内容を可視化してから`QueueReady`へ1を書きます。
+続いてconfig空間の先頭8 byteから容量（sector数）を読み、DRIVER_OKを立てます。
+容量は64-bitのfieldで、virtio仕様（4.2.2.2）に従って32-bit幅の読み取り2回に分けます。
+2回の間にdeviceが容量を変えると（QEMUの`block_resize`など）、どちらの大きさでもない値になります。
+そこで[`virtio::read_config`](../../kernel/src/virtio.rs)が読み取りの前後で`ConfigGeneration`（offset `0x0fc`）を読み、値が食い違えば読み直します。
+`CONFIG_READ_ATTEMPTS`（64回）続けて食い違うdeviceは故障とみなし、`Timeout`を返します。
 
 ### sector requestとpolling
 
@@ -144,6 +149,7 @@ disk imageがkernelのFAT32 parserで読めることは、`cargo test -p xtask -
 - `VirtioRegionPage`を0埋めせずに使う：`used.idx`の初期値が前回値と食い違い、requestを出す前に完了と誤認します。
 - `force-legacy=false`を外す：QEMUが`Version`1を返し、`run_virtio_test`はslotを読み飛ばして`no block device found`で失敗します。
 - FEATURES_OKの読み戻しを省く：deviceがfeatureを拒否したまま初期化が進み、後続のqueue操作の意味が定まりません。
+- 64-bitの容量を`ConfigGeneration`無しで読む：2回の32-bit読み取りの間にresizeが入ると、low wordとhigh wordが別の大きさから来て、diskが一度も持たなかった容量を使います。
 - `avail.idx`の更新や`QueueNotify`の前にfenceを置かない：deviceが更新前のdescriptorやstatusを読み、古いsectorや不正な要求を処理する可能性があります。
 - 書き込みでもdesc 1に`DESC_WRITE`を立てる：data bufferがdevice-writableになり、deviceはbufferを書き込み元として読めません。
 - `init`が失敗した領域を手で解放する：`VirtioRegionPage`の`Drop`がframeをpoolへ返すため、二重解放になります。

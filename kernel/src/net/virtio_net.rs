@@ -164,11 +164,16 @@ impl<M: Mmio, R: DerefMut<Target = NetQueueRegion>, B: DerefMut<Target = NetRxBu
             return Err(NetError::FeatureRejected);
         }
 
-        // device config先頭のMAC address (6 byte)。
-        let mut mac = [0u8; 6];
-        for (index, byte) in mac.iter_mut().enumerate() {
-            *byte = mmio.read8(reg::CONFIG + index);
-        }
+        // device config先頭のMAC address (6 byte)。8-bit fieldの並びなので
+        // 1 byteずつ8-bit幅で読み、途中でconfigが変わったら読み直す。
+        let mac = virtio::read_config(&mmio, |mmio| {
+            let mut mac = [0u8; 6];
+            for (index, byte) in mac.iter_mut().enumerate() {
+                *byte = mmio.read8(reg::CONFIG + index);
+            }
+            mac
+        })
+        .ok_or(NetError::Timeout)?;
 
         let mut device = Self {
             mmio,
@@ -411,8 +416,12 @@ mod tests {
 
     use super::*;
     use crate::virtio::{AvailRing, MMIO_MAGIC, MMIO_VERSION, QUEUE_LEN, UsedElem, UsedRing};
+    use core::cell::Cell;
     use std::alloc::{Layout, alloc_zeroed, dealloc};
     use std::vec::Vec;
+
+    /// QEMUが最初のNICへ割り当てる既定のMAC。
+    const QEMU_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
     /// 整列済みregionをheap上に確保する所有権型。`NetQueueRegion`は
     /// `align(4096)`のため`Box`の整列保証 (16) では不足する。
@@ -490,7 +499,16 @@ mod tests {
     /// virtioの規則 (3.1.1) に反するためpanicする。
     struct FakeNet {
         regs: [u32; 64],
-        config: [u8; 64],
+        /// config空間先頭のMAC address。driverが読むfieldはこれだけ。
+        mac: Cell<[u8; 6]>,
+        /// `ConfigGeneration`の値。MACを書き換えるたびに進める。
+        config_generation: Cell<u32>,
+        /// `Some((index, new))`なら、MACのbyte `index`が読まれる直前に
+        /// MACを`new`へ変える。
+        mac_change_on_read: Cell<Option<(usize, [u8; 6])>>,
+        /// `ConfigGeneration`を読むたびに値を変え、configが落ち着かない
+        /// deviceを真似る。
+        unstable_generation: bool,
         magic: u32,
         version: u32,
         device_id: u32,
@@ -524,9 +542,13 @@ mod tests {
 
     impl FakeNet {
         fn new() -> Self {
-            let mut device = Self {
+            Self {
                 regs: [0; 64],
-                config: [0; 64],
+                // QEMUの既定guest MACに相当する値をconfig領域へ置く。
+                mac: Cell::new(QEMU_MAC),
+                config_generation: Cell::new(0),
+                mac_change_on_read: Cell::new(None),
+                unstable_generation: false,
                 magic: MMIO_MAGIC,
                 version: MMIO_VERSION,
                 device_id: DEVICE_ID_NET,
@@ -549,10 +571,7 @@ mod tests {
                 bad_tx_id: None,
                 sent: Vec::new(),
                 never_complete: false,
-            };
-            // QEMUの既定guest MACに相当する値をconfig領域へ置く。
-            device.config[..6].copy_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
-            device
+            }
         }
 
         /// tx queueのavailに積まれたdescを順に消費する。virtio_net_hdrと
@@ -634,13 +653,35 @@ mod tests {
                 reg::QUEUE_NUM_MAX => self.queue_num_max,
                 reg::STATUS => self.regs[reg::STATUS / 4],
                 reg::INTERRUPT_STATUS => self.regs[reg::INTERRUPT_STATUS / 4],
-                o if o >= reg::CONFIG => u32::from_le_bytes(
-                    self.config[o - reg::CONFIG..o - reg::CONFIG + 4]
-                        .try_into()
-                        .expect("config word"),
-                ),
+                reg::CONFIG_GENERATION => {
+                    let generation = self.config_generation.get();
+                    if self.unstable_generation {
+                        self.config_generation.set(generation.wrapping_add(1));
+                    }
+                    generation
+                }
+                // MACは8-bit fieldの並びで、spec (4.2.2.2) は8-bit幅の
+                // accessを求める。32-bit loadは後続のstatus fieldまで読む。
+                o if o >= reg::CONFIG => panic!("32-bit read of 8-bit config fields at {o:#x}"),
                 _ => 0,
             }
+        }
+
+        fn read8(&self, offset: usize) -> u8 {
+            let index = offset
+                .checked_sub(reg::CONFIG)
+                .filter(|&index| index < 6)
+                // status等の後続fieldはfeatureに依存し、driverは交渉しない。
+                .unwrap_or_else(|| panic!("8-bit read outside the MAC at {offset:#x}"));
+            if let Some((at, mac)) = self.mac_change_on_read.get()
+                && at == index
+            {
+                self.mac_change_on_read.set(None);
+                self.mac.set(mac);
+                self.config_generation
+                    .set(self.config_generation.get().wrapping_add(1));
+            }
+            self.mac.get()[index]
         }
 
         fn write32(&mut self, offset: usize, value: u32) {
@@ -725,7 +766,7 @@ mod tests {
         // 前の利用者が残した値に見立てて、avail ringを埋めておく。
         region.rx.avail.ring = [u16::MAX; QUEUE_LEN];
         let net = VirtioNet::init(device, region, rx_pages).unwrap();
-        assert_eq!(net.mac(), [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        assert_eq!(net.mac(), QEMU_MAC);
         let avail_idx = unsafe { core::ptr::read_volatile(&raw const net.region.rx.avail.idx) };
         assert_eq!(avail_idx, QUEUE_LEN as u16);
         assert_eq!(net.mmio.notifies, [1, 0]);
@@ -766,6 +807,28 @@ mod tests {
             [FEATURE_MAC_LO, FEATURE_VERSION_1_HI]
         );
         assert_eq!(net.mmio.queue_num, [QUEUE_LEN; 2]);
+    }
+
+    // Catches keeping a MAC whose bytes were read across a config change:
+    // the first pass mixes the old and new address, so init must read again.
+    #[test]
+    fn init_rereads_a_mac_that_changed_while_it_was_read() {
+        const NEW_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let (device, region, rx_pages) = device_and_region();
+        device.mac_change_on_read.set(Some((3, NEW_MAC)));
+        let net = VirtioNet::init(device, region, rx_pages).unwrap();
+        assert_eq!(net.mac(), NEW_MAC);
+    }
+
+    // Catches retrying forever when the device keeps changing its config.
+    #[test]
+    fn init_times_out_when_the_mac_never_reads_consistently() {
+        let (mut device, region, rx_pages) = device_and_region();
+        device.unstable_generation = true;
+        assert_eq!(
+            VirtioNet::init(device, region, rx_pages).err().unwrap(),
+            NetError::Timeout
+        );
     }
 
     // Catches accepting a device with a corrupt register file or no MAC.
@@ -930,7 +993,7 @@ mod tests {
 
         let (device, region, rx_pages) = device_and_region();
         let mut net = VirtioNet::init(device, region, rx_pages).unwrap();
-        assert_eq!(Link::mac(&net), [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        assert_eq!(Link::mac(&net), QEMU_MAC);
 
         let frame = [0x44u8; 60];
         assert_eq!(Link::transmit(&mut net, &frame), Ok(()));

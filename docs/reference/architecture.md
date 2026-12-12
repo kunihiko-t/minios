@@ -235,7 +235,7 @@ IMEM契約は実効32 KiBであり、RV32 buildは`opt-level=z`で収めます�
 ## QEMU storage
 
 - `storage/virtio_blk.rs`：virtio-mmio v2のblock driverであり、feature negotiation、単一queue、3-desc chainによるsector読み取りと書き込み、used ringのpollを行います。
-- `drivers/virtio_mmio.rs`：register fileへのvolatile 32-bitアクセスを`virtio::Mmio` traitとして実装し、host testはfake deviceへ差し替えます。
+- `drivers/virtio_mmio.rs`：register fileへのvolatile 32-bitアクセスと、config空間の8-bit fieldを読むvolatile 8-bitアクセスを`virtio::Mmio` traitとして実装し、host testはfake deviceへ差し替えます。
 - `MachineSpec::virtio_mmio`：FDTの`virtio,mmio` nodeからMMIOベースを発見し、`with_device_pages`でS-modeの`R+W`へ写像します。
 - `cargo xtask test virtio`：FAT32 disk imageを`virtio-blk-device`として接続し、`HELLO.TXT`のmount・列挙・読み取りをQEMU上で検証します。
 
@@ -250,7 +250,7 @@ queueとrequest bufferはframe poolが払い出した1 pageを`VirtioRegion`と�
 
 ## QEMU network
 
-- `virtio.rs`：virtio-mmio v2のregister offset、`Mmio` trait、desc/avail/used ringとfeature/statusの定数、`begin_init`と`setup_queue`の共通手順を置くshared moduleであり、`virtio_blk`と`virtio_net`の両driverが使います。
+- `virtio.rs`：virtio-mmio v2のregister offset、`Mmio` trait、desc/avail/used ringとfeature/statusの定数、`begin_init`と`setup_queue`の共通手順、`ConfigGeneration`を前後で比べてconfig空間を読み直す`read_config`を置くshared moduleであり、`virtio_blk`と`virtio_net`の両driverが使います。
 - `net/virtio_net.rs`：virtio-mmioのnetwork device driverであり、`VIRTIO_NET_F_MAC`と`VIRTIO_F_VERSION_1`だけをnegotiateし、rx(queue 0)・tx(queue 1)の二つのqueueでethernet frameを送受します。
   rx bufferはMTU+headerを収めるpageを常時deviceへpostしておき（初期化ではDRIVER_OKを立ててからrx queueへnotifyします）、usedの完了を`drain_rx`がframeとして引き渡してから同じdescへ再postします。txは1件ずつsubmitし、used完了をboundedに待ちます。
   virtio_net_hdrは、VERSION_1のdeviceが`VIRTIO_NET_F_MRG_RXBUF`の有無によらず使う12 byte layoutであり、QEMUがTX/RX両方向で同じ長さを仮定することを`net-arp`検査で確認しています。
@@ -259,7 +259,7 @@ queueとrequest bufferはframe poolが払い出した1 pageを`VirtioRegion`と�
 - `net/stack.rs`：`Link` traitでframeの送受を抽象化した最小network stackです。ARP cacheと自分宛ARP requestへのreply、ICMP echoへのreply、socket table（4個、各4 datagram queue）を持ち、`poll`がrxをdrainしてsocket queueへdemuxします。送信ではnext hopのMACをARPで解決し、IP headerの宛先は元の宛先のままethernet frameをnext hopへ送ります。大きなstaging bufferはheapへ置き、`Stack`自体のby-value構築は小さいためsyscall経路でもkernel stackを溢れさせません。
   guestからは`socket`/`sendto`/`recvfrom`で触れ、`recvfrom`の未受信は`BlockedOnIo`へmarkして`EAGAIN`でecallを巻き戻します。virtio-netのused-buffer割り込みがPLIC経由でclaimされるとblkと同じ通知flagでwakeし、再実行された`recvfrom`が`poll`で新着frameをqueueへ取り込みます。stack本体は`proc_runtime.rs`がpayloadのdispatch開始前にFDTのslotからprobeし、QEMU user-net既定の`Ipv4Config::QEMU_USER_NET`（guest 10.0.2.15/24、gateway 10.0.2.2）で作ります（deviceが無ければ`socket`呼び出し時に`borrow_net_stack`がlazyに再試行します）。dispatch前にprobeするのは、device initのコストを最初の`socket`呼び出しのprocess quantumへ乗せないためです。
   socket indexは`socket`を呼んだprocessのpidを所有者として記録し、他processの操作は`EBADF`で拒否します。fd tableと違ってsocket tableはprocess外の共有resourceなので、process回収時に`close_sockets_for`が所有者のsocketをまとめて解放します。
-- `cargo xtask test net-arp`：`-netdev user`を持つ`virtio-net-device`を起動し、仮想networkのgateway 10.0.2.2へARP requestを送ってreplyを受け取ります。reply到達とdeviceのused-buffer割り込みがPLIC経由でclaimされたことを併せて検証します。
+- `cargo xtask test net-arp`：`-netdev user`を持つ`virtio-net-device`を起動し、仮想networkのgateway 10.0.2.2へARP requestを送ってreplyを受け取ります。reply到達とdeviceのused-buffer割り込みがPLIC経由でclaimされたことを併せて検証します。deviceは`status=off`でconfig空間をMACの6 byteだけにし、kernelが読んだMACがQEMUへ与えた`52:54:00:12:34:56`と一致することも確かめます。
 - `cargo xtask test net-ping`：同じ構成でstackをkernel上で組み、ARP解決からICMP echo往復を行います。
 - `cargo xtask test net-udp`：payload経由のguestがsocket syscallsで`10.0.2.2`（slirpのhost alias）:7777のechoと往復します。harness側は`127.0.0.1:7777`でUDP echoを返し、`recvfrom`が実際に割り込み起床でdatagramを受け取ることを検証します。
 - `cargo xtask test smp-boot`：`-smp 2`で起動し、boot hartがSBI HSMの`hart_start`（EID `0x48534D`）でsecondary hartを起こします。secondaryは専用のbss stackへ`sp`を切り替え、`stvec`をpark loopへ向けてから、UART lock経由の`println!`で実行証拠を残し、atomic flagを立てて`wfi`で停車します。boot hartはflag到達をdeadline内に観測します。
