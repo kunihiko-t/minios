@@ -6,8 +6,9 @@
 //! 写す。childのstdoutはconsoleへ出ないため、frame列ではchildのExitが
 //! この写しより先に来る。
 //! 併せて`dup2`の`EBADF`と同一fdの規約、複製したpipe端がすべて閉じるまで
-//! EOFにならないこと、fd 2の`close`、16個目までの`open`と17個目の
-//! `EMFILE`も確かめ、`dup verified`を出して42で終了する。
+//! EOFにならないこと、複製したfileのfdがoffsetを共有すること、fd 2の
+//! `close`、16個目までの`open`と17個目の`EMFILE`も確かめ、
+//! `dup verified`を出して42で終了する。
 //! 失敗時はpanicし、70で終了する。E2Eのuser-dup検査が使う。
 
 #![no_std]
@@ -18,7 +19,7 @@ use minios_abi::syscall::{
 };
 use minios_guest::{
     Args, Errno,
-    fs::File,
+    fs::{File, SeekFrom, unlink},
     io, println,
     process::{dup2, pipe, spawn, wait},
     sys::{sys_close, sys_write},
@@ -35,6 +36,8 @@ const CHILD_PATH: &[u8] = b"DOCS/CHILD.ELF";
 const CHILD_PID: usize = 1;
 const CHILD_OUTPUT: &[u8] = b"spawn-child\n";
 const OPEN_PATH: &[u8] = b"HELLO.TXT";
+/// 複製したfdのoffset共有を確かめるために作り、最後に消すfile。
+const DUP_PATH: &[u8] = b"DUP.TXT";
 
 minios_guest::entry!(main);
 
@@ -77,6 +80,23 @@ fn main(_args: Args) -> i32 {
     assert_eq!(copy.write(b"x"), Err(Errno(EBADF)));
     copy.close().unwrap();
     reader.close().unwrap();
+
+    // fileのfdを複製すると、2個のfdは1個のopen file descriptionを共有する。
+    // 片方の書き込みで進んだoffsetをもう片方も使うので、続けて書いた内容は
+    // 上書きし合わずに並ぶ。
+    let mut file = File::create(DUP_PATH).unwrap();
+    assert_eq!(dup2(file.as_raw_fd(), COPY_FD), Ok(COPY_FD));
+    let mut copy = File::from_raw_fd(COPY_FD);
+    assert_eq!(file.write(b"ab"), Ok(2));
+    assert_eq!(copy.write(b"cd"), Ok(2));
+    assert_eq!(file.seek(SeekFrom::Current(0)), Ok(4));
+    copy.close().unwrap();
+    file.close().unwrap();
+    let mut file = File::open(DUP_PATH).unwrap();
+    assert_eq!(file.read(&mut buffer), Ok(4));
+    assert_eq!(&buffer[..4], b"abcd");
+    file.close().unwrap();
+    unlink(DUP_PATH).unwrap();
 
     // fd 2も普通のslotなので閉じられ、consoleをdup2で戻せる。閉じたfdへの
     // probeは生のsyscallで行う。

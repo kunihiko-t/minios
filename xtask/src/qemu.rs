@@ -2215,7 +2215,7 @@ const USER_SHELL_LAST_LINE_OVER_LIMIT: [u8; USER_SHELL_LINE_MAX + 1] =
 
 /// user-shell検査でshellへ送るscript。Stdin frame 1個ずつの中身で、
 /// 1 frameに2行を詰めた場合と、1行を2 frameへ分けた場合を含める。
-const USER_SHELL_SCRIPT: [&[u8]; 75] = [
+const USER_SHELL_SCRIPT: [&[u8]; 76] = [
     b"echo hello world\ncat HELLO.TXT\n",
     b"cat HELLO",
     b".TXT | wc\n",
@@ -2258,6 +2258,9 @@ const USER_SHELL_SCRIPT: [&[u8]; 75] = [
     // `sh FILE`はfileをscriptとして1行ずつ実行し、`exit`かEOFで終わる。EOFでは
     // 最後に実行したcommandの終了statusを返す。
     b"sh DOCS/DEMO.SH; echo $?\n",
+    // scriptの出力をfileへredirectすると、scriptのcommandはどれも外のshellが
+    // 開いた1個のopen file descriptionを共有するので、出力は上書きし合わずに並ぶ。
+    b"sh DOCS/DEMO.SH > demo.txt; cat demo.txt; rm demo.txt\n",
     b"echo false > f.sh\n",
     b"sh f.sh; echo $?\n",
     b"rm f.sh\n",
@@ -2480,6 +2483,16 @@ fn user_shell_expected_frames() -> Vec<Vec<u8>> {
         exit(),
         control_frame(FrameKind::Exit, &3u32.to_le_bytes()),
         stdout(b"3\n"),
+        exit(),
+        // sh DOCS/DEMO.SH > demo.txt; cat demo.txt; rm demo.txt：scriptの4個の
+        // commandの出力はfileへ入り、`cat`がscript全体の出力を1回で出す。
+        exit(),
+        exit(),
+        exit(),
+        exit(),
+        control_frame(FrameKind::Exit, &3u32.to_le_bytes()),
+        stdout(b"script start\n1 3 18\nrecovered\n"),
+        exit(),
         exit(),
         // echo false > f.sh
         exit(),
@@ -3155,8 +3168,8 @@ fn verify_file_exec_result(
 
 /// file-fdinherit検証: parentがopenしてoffset 4へ進めたfdを継承した
 /// childが`" inside docs\n"`をstdoutへ写してExit(42)し、parentが
-/// 継承のsnapshot semanticsを確かめて`fd-inherit verified`とExit(42)を
-/// 出す。waitpidのblockによりframe順は確定的である。
+/// childのreadで進んだ共有offsetを確かめて`fd-inherit verified`と
+/// Exit(42)を出す。waitpidのblockによりframe順は確定的である。
 fn verify_file_fdinherit_result(
     command: &str,
     status: Option<i32>,
@@ -4496,7 +4509,7 @@ fn payload_file_exec_bundle_bytes(elf: &[u8]) -> Result<Vec<u8>, QemuError> {
 /// file-fdinherit検査用bundle: file_fdinherit guestのELFと引数なしmanifestを
 /// 組み立てる。guestは`DOCS/NOTE.TXT`を開きoffsetを進めてから
 /// `DOCS/FDCHILD.ELF`をspawnし、waitpidでblockされてchildのexit(42)を
-/// 回収し、parent側でsnapshot semanticsを確かめて`fd-inherit verified`
+/// 回収し、parent側でchildと共有したoffsetを確かめて`fd-inherit verified`
 /// をstdoutへ書きexit(42)する。
 fn payload_file_fdinherit_bundle_bytes(elf: &[u8]) -> Result<Vec<u8>, QemuError> {
     const MANIFEST: &[u8] = b"version=1\nname=file-fdinherit\n";

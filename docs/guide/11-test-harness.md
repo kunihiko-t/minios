@@ -216,7 +216,7 @@ optionは`--smp`と`--repeat`のどちらもtest名の前後どちらにも置�
 `file-fd`ではfile_fd guestが同じfileを`open`して分割`read`でoffsetを進め、EOF、二重`close`と未割り当てfdの`EBADF`、存在しないfileの`ENOENT`を確かめてから終了コード42を返すことを要求します。
 `file-write`ではfile_write guestが`GUEST.TXT`を`create`して内容を`write`し、閉じてから`open`で読み直して内容を往復させます。
 writable fdへの`read`とread-only fdへの`write`の`EBADF`、directoryへの`create`の`EISDIR`も確かめます。
-既存の`GUEST.TXT`への`create`が長さ0へ切り詰め、先に開いていたfdの`read`が0を返すこと、短い内容で書き直すと古い内容の後半が残らないことも確かめてから、最初に書いた内容を標準出力へ出し終了コード42を返すことを要求します。
+既存の`GUEST.TXT`への`create`が長さ0へ切り詰め、先に開いていたfdの`read`が0を返すこと、短い内容で書き直すと古い内容の後半が残らず、先に開いていたfdからも新しい内容を読めることも確かめてから、最初に書いた内容を標準出力へ出し終了コード42を返すことを要求します。
 `file-unlink`ではfile_unlink guestが`UNLINK.TXT`を作成して`unlink`し、削除したentryを指すfdが`EBADF`で失効すること、再`open`と再`unlink`が`ENOENT`、directoryへの`unlink`が`EISDIR`を返すことを確かめます。
 その後、同名で作り直して新しい内容を読み戻し、標準出力へ出して終了コード42を返すことを要求します。
 `file-seek`ではfile_seek guestが`pread`/`pwrite`がfdのoffsetを動かさないこと、`lseek`のSET/CUR/ENDとEOF越えseek、負になる結果や未知のwhenceの`EINVAL`、方向性fdへの`pread`/`pwrite`の`EBADF`、consoleを指すfdへの`lseek`の`ESPIPE`を確かめます。
@@ -246,7 +246,7 @@ execに成功するとguest imageは置き換わるため戻らず、差し替�
 pid 0を保持したまま差し替わったことの証明として終了コード41を要求します。
 `file-fdinherit`ではfile_fdinherit guestが`DOCS/NOTE.TXT`を`open`して`lseek`でoffset 4へ進めてから`DOCS/FDCHILD.ELF`を`spawn`します。
 disk image内のFDCHILD.ELFは継承したfd 3からoffset 4以降の13 byte（`" inside docs\n"`）を読んで標準出力へ写し、42で終了します。
-parentは`waitpid`でblockしてchildのexitを回収し、自分のfd 3のoffsetがchildのreadに影響されず4のままであること（継承はcopyのsnapshot semantics）を同じ13 byteの再読で確かめます。
+parentは`waitpid`でblockしてchildのexitを回収し、継承したfdが共有するoffsetをchildのreadがfile末尾の17まで進め、parentの続きの`read`が0を返すことを確かめてから、offset 4へ戻して同じ13 byteを再読します。
 続けてparentはfd 3へclose-on-execの印を立てて同じFDCHILD.ELFをもう一度`spawn`し、fd 3を継承しなかったchildが`exit(70)`することを`waitpid`で確かめます。
 親がblockするためchildのframe列は親の`fd-inherit verified`より必ず先に出る、確定的なexact照合を要求します。
 `file-pipe`ではfile_pipe guestが`pipe`でread/write両端のfdを得て、`spawn`した`DOCS/PIPECH.ELF`へ両端を継承させ、parent→childへ11 byteを流します。
@@ -266,7 +266,7 @@ harnessはQEMUへ`-rtc base=2001-02-03T04:05:06`を渡し、guestは`realtime`�
 processが一つだけなので、sleep中はrun loopのidle待ちがtimer tickを進めて起こす経路も通ります。
 `user-dup`ではuser_dup guestが`pipe`のwrite端を`dup2`でfd 1へ移してから`DOCS/CHILD.ELF`を`spawn`し、退避しておいたconsoleでfd 1を戻します。
 childの`spawn-child`はpipeへ入るため、parentは`waitpid`の後にread端から読んで照合し、自分の標準出力へ写します。
-複製したwrite端がすべて閉じるまでEOFにならないこと、fd 2の`close`、範囲外や未割り当てのfdへの`dup2`の`EBADF`、同じfdへの`dup2`、16個目までの`open`と17個目の`EMFILE`も確かめてから、`dup verified`を出して終了コード42を返すことを要求します。
+複製したwrite端がすべて閉じるまでEOFにならないこと、`dup2`で複製したfileのfdへ交互に書いた`ab`と`cd`が上書きし合わずに`abcd`と並ぶこと、fd 2の`close`、範囲外や未割り当てのfdへの`dup2`の`EBADF`、同じfdへの`dup2`、16個目までの`open`と17個目の`EMFILE`も確かめてから、`dup verified`を出して終了コード42を返すことを要求します。
 childのExit frameが写した`spawn-child`より先に来る順序のexact照合が、childの出力がconsoleを通らなかったことの直接証拠です。
 `spawn-args`ではspawn_args guestが、build済みの`minios-guest`をharnessがdisk imageへ置いた`DOCS/ECHO.ELF`をargv付きで`spawn`します。
 `argc`の上限超過と長すぎる文字列の`EINVAL`、読めないargvの`EFAULT`がchildを作らないことを確かめてから、`argc`が0のspawnと`echoargs`、`alpha`、`beta gamma`を渡したspawnを順に`waitpid`します。
@@ -277,7 +277,7 @@ frame列のexact照合と最後のdiagnosticで、argvの中身と順序、frame
 QEMUへは`-rtc base=2001-02-03T04:05:00`を渡し、scriptが作ったfileの更新日時を`2001-02-03 04:05`へ揃えます。
 fixtureのentryの日時は1980-01-01 00:00に固定されています。
 Ready frameの後にscriptをStdin frameとして送り、最後に長さ0のStdin frameでEOFを伝えます。
-scriptは`echo hello world`、`cat HELLO.TXT`、`cat HELLO.TXT | wc`、小文字だけの8.3名として作り一覧にも小文字で出る`echo redirected > out.txt`とその`cat`、fixtureのfileと作ったfileのsize・更新日時を出す`ls -l HELLO.TXT out.txt DOCS/NOTE.TXT`、`wc < HELLO.TXT`、二つのfileの合計を出す`wc HELLO.TXT DOCS/NOTE.TXT`、`echo a b c | cat | wc`、shellを含めてprocess上限の8個を使い切る7段のpipeline、上限を越える8段のpipeline、`head`による先頭の行の表示と複数fileの見出し、読み手の`head`が先に終わって書き手の`cat`と`ls`が`EPIPE`を受け取り141で終わるpipeline、読めない行数を渡した`head -n x`、`grep`によるfileとstdinからの行の選択と複数fileの`名前:`、`-v`で1行も選ばない場合の終了status 1、`grep`を先頭に置いた`grep 05 DOCS/LINES.TXT | wc`、開けないfileとpatternの無い`grep`の終了code 2、commentだけの行と語の途中の`#`を残す`echo a#b # trailing comment`、`exit 3`で終わる`DEMO.SH`とEOFで最後の終了statusを返すscriptを実行して`echo $?`で確かめる`sh FILE`、存在しないscriptを渡した`sh nosuch.sh`、`$0`、`$#`、`$1`から`$3`を出すscriptと`$1`へredirectするscriptへの引数渡し、redirect先の`$1`が無いときのambiguous redirect、8.3へ正規化できないためLFNで作る`echo saved > notes.backup`とその`cat`、引用符で囲んだ空白入りの名前へのredirectと`cat`・`rm`、引用符の中の`|`、閉じていない引用符、日本語の名前`メモ.txt`へのredirectと`ls`・`cat`・`rm`、`mkdir`・LFN名への`mv`・`cd`と`pwd`・作業directoryでの`ls`・`cat`・`rm`・`cd ..`・`rmdir`・rootの`ls`によるfile操作、存在しないdirectoryへの`cd`、不在fileへの`rm`、その終了statusを出す`echo $?`、`;`・`&&`・`||`で並べたcommand、引用符の中の`;`と`$?`、`&`で起動した`sleep 1`を`wait`で待つ行、stdinが閉じたpipeになるbackgroundの`cat`、backgroundで起動できないbuilt-inの`cd`、`$!`へのbuilt-inの`kill`と`wait $!`が残す終了code 75、存在しない`nosuch`の順です。
+scriptは`echo hello world`、`cat HELLO.TXT`、`cat HELLO.TXT | wc`、小文字だけの8.3名として作り一覧にも小文字で出る`echo redirected > out.txt`とその`cat`、fixtureのfileと作ったfileのsize・更新日時を出す`ls -l HELLO.TXT out.txt DOCS/NOTE.TXT`、`wc < HELLO.TXT`、二つのfileの合計を出す`wc HELLO.TXT DOCS/NOTE.TXT`、`echo a b c | cat | wc`、shellを含めてprocess上限の8個を使い切る7段のpipeline、上限を越える8段のpipeline、`head`による先頭の行の表示と複数fileの見出し、読み手の`head`が先に終わって書き手の`cat`と`ls`が`EPIPE`を受け取り141で終わるpipeline、読めない行数を渡した`head -n x`、`grep`によるfileとstdinからの行の選択と複数fileの`名前:`、`-v`で1行も選ばない場合の終了status 1、`grep`を先頭に置いた`grep 05 DOCS/LINES.TXT | wc`、開けないfileとpatternの無い`grep`の終了code 2、commentだけの行と語の途中の`#`を残す`echo a#b # trailing comment`、`exit 3`で終わる`DEMO.SH`とEOFで最後の終了statusを返すscriptを実行して`echo $?`で確かめる`sh FILE`、scriptの全commandの出力がredirect先のfileへ順に残ることを`cat`で確かめる`sh DOCS/DEMO.SH > demo.txt`、存在しないscriptを渡した`sh nosuch.sh`、`$0`、`$#`、`$1`から`$3`を出すscriptと`$1`へredirectするscriptへの引数渡し、redirect先の`$1`が無いときのambiguous redirect、8.3へ正規化できないためLFNで作る`echo saved > notes.backup`とその`cat`、引用符で囲んだ空白入りの名前へのredirectと`cat`・`rm`、引用符の中の`|`、閉じていない引用符、日本語の名前`メモ.txt`へのredirectと`ls`・`cat`・`rm`、`mkdir`・LFN名への`mv`・`cd`と`pwd`・作業directoryでの`ls`・`cat`・`rm`・`cd ..`・`rmdir`・rootの`ls`によるfile操作、存在しないdirectoryへの`cd`、不在fileへの`rm`、その終了statusを出す`echo $?`、`;`・`&&`・`||`で並べたcommand、引用符の中の`;`と`$?`、`&`で起動した`sleep 1`を`wait`で待つ行、stdinが閉じたpipeになるbackgroundの`cat`、backgroundで起動できないbuilt-inの`cd`、`$!`へのbuilt-inの`kill`と`wait $!`が残す終了code 75、存在しない`nosuch`の順です。
 8段の行は何も起動されず、`too many commands`の標準エラー1行だけになります。
 1 frameに2行を詰めた送り方と、1行を2 frameへ分けた送り方も含めます。
 shellは行ごとにchildを起動順に`waitpid`し、pipelineでconsoleへ書くのは最後のcommandだけです。

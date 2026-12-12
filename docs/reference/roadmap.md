@@ -69,7 +69,7 @@ guestからの動的process生成も完了しており、`spawn`はFAT32上のEL
 file metadataの公開も完了しており、`stat`はpathで解決したfileまたはdirectoryの`Stat`（sizeとkind）をuser bufferへ、`fstat`はopen中のfdのmetadataを同じ形式で返します（`cargo xtask test file-stat`で検証）。
 `readdir`はdirectoryの中身をindex順の`DirEnt`（nameとkind）として返し、空pathはroot directoryを指します（`cargo xtask test file-readdir`で検証）。
 `exec`は呼び出しprocessのimageをFAT32上のELFで置き替え、pidとfd tableを引き継いだまま新imageのentryから再開します（`cargo xtask test file-exec`で検証）。
-`spawn`したchildは呼び出し側のfd tableのsnapshotを引き継ぎ、parentが開いたfileを同じfd番号とoffsetで読めます（`cargo xtask test file-fdinherit`で検証）。
+`spawn`したchildは呼び出し側のfd tableのsnapshotを引き継ぎ、parentが開いたfileを同じfd番号で読めます。継承したfdと`dup2`で複製したfdはPOSIXと同じくopen file descriptionを共有し、offsetも共有します（`cargo xtask test file-fdinherit`と`user-dup`で検証）。
 `spawn`と`exec`はELFをfile全体ではなく`ElfSource`越しにheader、program header表、`PT_LOAD`のpageだけ読み、kernel heapへfileをcopyしません。
 `fcntl`の`FD_CLOEXEC`を立てたfdはsnapshotへ写らず、`exec`の成功時に閉じられます（同じ`file-fdinherit`で検証）。user shellはこの印で、childへfd 0、1、2だけを渡します。
 `pipe`はkernel所有の256 byte ring bufferのread/write両端をfdとして返し、継承した端経由でprocess間へbyteを流せます。空のreadと満杯のwriteは`BlockedOnPipe`で待ち、端のcloseやprocess終了がwaiterを起こします（`cargo xtask test file-pipe`で検証）。

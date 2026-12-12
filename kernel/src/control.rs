@@ -147,23 +147,28 @@ impl ControlSource for UartControlSource<'_> {
 
         // Safety: dispatch経由でtrap handlerの実行窓から呼ばれる。
         let entry = unsafe { crate::fd_entry_mut(fd) }.ok_or(EBADF)?;
-        let file = match entry {
-            FdEntry::File(file) => file,
+        let id = match *entry {
+            FdEntry::File { id } => id,
             // consoleはdispatchが`console_fd`で先に振り分ける。
             FdEntry::Console(_) | FdEntry::Pipe { write: true, .. } => return Err(EBADF),
             // Safety: 同上。table借用はこの呼び出し内で完結する。
-            FdEntry::Pipe { id, .. } => return unsafe { crate::pipe_read(*id, output) },
+            FdEntry::Pipe { id, .. } => return unsafe { crate::pipe_read(id, output) },
         };
-        if file.writable() {
-            return Err(EBADF);
+        // Safety: 同上。記述の借用とsession借用は同じtrap窓内で完結する。
+        unsafe {
+            crate::with_open_file(id, |file| {
+                if file.writable() {
+                    return Err(EBADF);
+                }
+                let session = crate::borrow_file_storage().map_err(storage_errno)?;
+                let count = session
+                    .read_range(file.desc(), file.offset(), output)
+                    .map_err(fat_errno)?;
+                file.advance(count as u64);
+                Ok(count)
+            })
         }
-        // Safety: 同上。session借用とfd借用は同じtrap窓内で完結する。
-        let session = unsafe { crate::borrow_file_storage() }.map_err(storage_errno)?;
-        let count = session
-            .read_range(file.desc(), file.offset(), output)
-            .map_err(fat_errno)?;
-        file.advance(count as u64);
-        Ok(count)
+        .unwrap_or(Err(EBADF))
     }
 
     /// guestの`close`をpid別fd tableへ委譲する。
@@ -361,9 +366,9 @@ impl ControlSource for UartControlSource<'_> {
         })
     }
 
-    /// guestの`fstat`をfdのentryから返す。file fdのsizeは`FileDesc`が保持する
-    /// 値（open時の値を`write_range`が更新する）で、更新日時だけはsessionから
-    /// directory recordを読む。pipe端とconsoleはsize 0・mtime 0でそれぞれの
+    /// guestの`fstat`をfdのentryから返す。file fdのsizeはopen file descriptionの
+    /// `FileDesc`が保持する値（open時の値を`write_range`が更新し、同じfileの
+    /// 記述どうしで共有する）で、更新日時だけはsessionからdirectory recordを読む。pipe端とconsoleはsize 0・mtime 0でそれぞれの
     /// `STAT_KIND_*`を返す。未割当fdは`EBADF`。
     #[cfg(target_arch = "riscv64")]
     fn fstat(&mut self, fd: usize) -> Result<minios_abi::syscall::Stat, isize> {
@@ -373,9 +378,11 @@ impl ControlSource for UartControlSource<'_> {
 
         // Safety: dispatch経由でtrap handlerの実行窓から呼ばれる。
         let entry = unsafe { crate::fd_entry_mut(fd) }.ok_or(EBADF)?;
-        Ok(match entry {
-            FdEntry::File(file) => {
-                let desc = *file.desc();
+        Ok(match *entry {
+            FdEntry::File { id } => {
+                // Safety: 同上。記述の借用はこの呼び出し内で完結する。
+                let desc =
+                    unsafe { crate::with_open_file(id, |file| *file.desc()) }.ok_or(EBADF)?;
                 // Safety: dispatch経由でtrap handlerの実行窓から呼ばれる。
                 let session = unsafe { crate::borrow_file_storage() }.map_err(storage_errno)?;
                 Stat {
@@ -495,24 +502,22 @@ impl ControlSource for UartControlSource<'_> {
     /// `EINVAL`で拒否する。
     #[cfg(target_arch = "riscv64")]
     fn seek_fd(&mut self, fd: usize, offset: isize, whence: usize) -> Result<u64, isize> {
-        use minios_abi::syscall::{EBADF, EINVAL, ESPIPE, SEEK_CUR, SEEK_END, SEEK_SET};
+        use minios_abi::syscall::{EINVAL, ESPIPE, SEEK_CUR, SEEK_END, SEEK_SET};
 
-        // Safety: dispatch経由でtrap handlerの実行窓から呼ばれる。
-        let Some(entry) = unsafe { crate::fd_entry_mut(fd) }.ok_or(EBADF)?.file_mut() else {
-            return Err(ESPIPE);
-        };
-        let base: u64 = match whence {
-            SEEK_SET => 0,
-            SEEK_CUR => entry.offset(),
-            SEEK_END => entry.desc().size() as u64,
-            _ => return Err(EINVAL),
-        };
-        let next = base as i128 + offset as i128;
-        if next < 0 || next > u64::MAX as i128 {
-            return Err(EINVAL);
-        }
-        entry.set_offset(next as u64);
-        Ok(entry.offset())
+        with_file_fd(fd, ESPIPE, |file| {
+            let base: u64 = match whence {
+                SEEK_SET => 0,
+                SEEK_CUR => file.offset(),
+                SEEK_END => file.desc().size() as u64,
+                _ => return Err(EINVAL),
+            };
+            let next = base as i128 + offset as i128;
+            if next < 0 || next > u64::MAX as i128 {
+                return Err(EINVAL);
+            }
+            file.set_offset(next as u64);
+            Ok(file.offset())
+        })
     }
 
     /// guestの`pread`をfdのfileの明示offsetから読む。fd保持のoffsetと
@@ -521,18 +526,16 @@ impl ControlSource for UartControlSource<'_> {
     fn pread_fd(&mut self, fd: usize, offset: u64, output: &mut [u8]) -> Result<usize, isize> {
         use minios_abi::syscall::{EBADF, ESPIPE};
 
-        // Safety: dispatch経由でtrap handlerの実行窓から呼ばれる。
-        let Some(entry) = unsafe { crate::fd_entry_mut(fd) }.ok_or(EBADF)?.file_mut() else {
-            return Err(ESPIPE);
-        };
-        if entry.writable() {
-            return Err(EBADF);
-        }
-        // Safety: 同上。session借用とfd借用は同じtrap窓内で完結する。
-        let session = unsafe { crate::borrow_file_storage() }.map_err(storage_errno)?;
-        session
-            .read_range(entry.desc(), offset, output)
-            .map_err(fat_errno)
+        with_file_fd(fd, ESPIPE, |file| {
+            if file.writable() {
+                return Err(EBADF);
+            }
+            // Safety: dispatch経由でtrap handlerの実行窓から呼ばれる。
+            let session = unsafe { crate::borrow_file_storage() }.map_err(storage_errno)?;
+            session
+                .read_range(file.desc(), offset, output)
+                .map_err(fat_errno)
+        })
     }
 
     /// guestの`pwrite`をfdのfileの明示offsetへ書く。fd保持のoffsetと
@@ -542,19 +545,17 @@ impl ControlSource for UartControlSource<'_> {
     fn pwrite_fd(&mut self, fd: usize, offset: u64, data: &[u8]) -> Result<usize, isize> {
         use minios_abi::syscall::{EBADF, ESPIPE};
 
-        // Safety: dispatch経由でtrap handlerの実行窓から呼ばれる。
-        let Some(entry) = unsafe { crate::fd_entry_mut(fd) }.ok_or(EBADF)?.file_mut() else {
-            return Err(ESPIPE);
-        };
-        if !entry.writable() {
-            return Err(EBADF);
-        }
-        without_io_block(|| {
-            // Safety: 同上。session借用とfd借用は同じtrap窓内で完結する。
-            let session = unsafe { crate::borrow_file_storage() }.map_err(storage_errno)?;
-            session
-                .write_range(entry.desc_mut(), offset, data)
-                .map_err(fat_errno)
+        with_file_fd(fd, ESPIPE, |file| {
+            if !file.writable() {
+                return Err(EBADF);
+            }
+            without_io_block(|| {
+                // Safety: dispatch経由でtrap handlerの実行窓から呼ばれる。
+                let session = unsafe { crate::borrow_file_storage() }.map_err(storage_errno)?;
+                session
+                    .write_range(file.desc_mut(), offset, data)
+                    .map_err(fat_errno)
+            })
         })
     }
 
@@ -569,26 +570,31 @@ impl ControlSource for UartControlSource<'_> {
 
         // Safety: dispatch経由でtrap handlerの実行窓から呼ばれる。
         let entry = unsafe { crate::fd_entry_mut(fd) }.ok_or(EBADF)?;
-        let file = match entry {
-            FdEntry::File(file) => file,
+        let id = match *entry {
+            FdEntry::File { id } => id,
             // consoleはdispatchが`console_fd`で先に振り分ける。
             FdEntry::Console(_) | FdEntry::Pipe { write: false, .. } => return Err(EBADF),
             // Safety: 同上。table借用はこの呼び出し内で完結する。
-            FdEntry::Pipe { id, .. } => return unsafe { crate::pipe_write(*id, data) },
+            FdEntry::Pipe { id, .. } => return unsafe { crate::pipe_write(id, data) },
         };
-        if !file.writable() {
-            return Err(EBADF);
+        // Safety: 同上。記述の借用とsession借用は同じtrap窓内で完結する。
+        unsafe {
+            crate::with_open_file(id, |file| {
+                if !file.writable() {
+                    return Err(EBADF);
+                }
+                without_io_block(|| {
+                    let session = crate::borrow_file_storage().map_err(storage_errno)?;
+                    let offset = file.offset();
+                    let count = session
+                        .write_range(file.desc_mut(), offset, data)
+                        .map_err(fat_errno)?;
+                    file.advance(count as u64);
+                    Ok(count)
+                })
+            })
         }
-        without_io_block(|| {
-            // Safety: 同上。session借用とfd借用は同じtrap窓内で完結する。
-            let session = unsafe { crate::borrow_file_storage() }.map_err(storage_errno)?;
-            let offset = file.offset();
-            let count = session
-                .write_range(file.desc_mut(), offset, data)
-                .map_err(fat_errno)?;
-            file.advance(count as u64);
-            Ok(count)
-        })
+        .unwrap_or(Err(EBADF))
     }
 
     /// guestの`pipe`をpipe tableとfd tableへ委譲する。両端のfdを
@@ -776,6 +782,23 @@ impl minios_kernel::elf::ElfSource for FatElfSource<'_> {
         }
         Ok(())
     }
+}
+
+/// 現在processの`fd`が指すopen file descriptionを`f`へ貸す。未割当fdは
+/// `EBADF`、fileでないfd（pipe端とconsole）は`not_file`を返す。
+#[cfg(target_arch = "riscv64")]
+fn with_file_fd<T>(
+    fd: usize,
+    not_file: isize,
+    f: impl FnOnce(&mut minios_kernel::process::FileFd) -> Result<T, isize>,
+) -> Result<T, isize> {
+    use minios_abi::syscall::EBADF;
+
+    // Safety: dispatch経由でtrap handlerの実行窓から呼ばれる。
+    let entry = unsafe { crate::fd_entry_mut(fd) }.ok_or(EBADF)?;
+    let id = entry.file_id().ok_or(not_file)?;
+    // Safety: 同上。記述の借用はこの呼び出し内で完結する。
+    unsafe { crate::with_open_file(id, f) }.unwrap_or(Err(EBADF))
 }
 
 /// FSを変更するopは`WouldBlock`で途中退避できない。部分commitを残した

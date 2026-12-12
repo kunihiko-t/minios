@@ -2,8 +2,9 @@
 //!
 //! `open`したfileのfdを`lseek`でoffset 4へ進めてから`spawn`し、childが
 //! 継承したfd 3からoffset以降の13 byte（`" inside docs\n"`）をstdoutへ
-//! 写すことを確認する。child側のreadがparentのoffsetを動かさないこと
-//! （snapshot semantics）もparent側の再読で確かめて42で終了する。
+//! 写すことを確認する。継承したfdはPOSIXの`fork`と同じくparentとopen file
+//! descriptionを共有するため、child側のreadで進んだoffset（file末尾の17）が
+//! parentからも見え、parentの続きの`read`がEOFになることも確かめる。
 //! childはdisk image fixtureの`DOCS/FDCHILD.ELF`で、fd 3をreadして
 //! 内容をstdoutへ出す。parentが`waitpid`でblockするため、childの
 //! stdoutとexit frameは必ずparentの`fd-inherit verified`より先に出る
@@ -42,7 +43,7 @@ const EXPECTED: &[u8] = b" inside docs\n";
 minios_guest::entry!(main);
 
 fn main(_args: Args) -> i32 {
-    // NOTE.TXTを開いてoffset 4へ進める。childはこの位置をsnapshotで引き継ぐ。
+    // NOTE.TXTを開いてoffset 4へ進める。childはこの記述をparentと共有する。
     let mut note = File::open(NOTE_PATH).unwrap();
     assert_eq!(note.as_raw_fd(), FIRST_FILE_FD);
     let offset = (NOTE_LEN - EXPECTED.len()) as u64;
@@ -55,13 +56,16 @@ fn main(_args: Args) -> i32 {
     // frameが先に出てからcode 42を回収する。
     assert_eq!(wait(CHILD_PID), Ok(SUCCESS_EXIT));
 
-    // child側のreadがparentのoffsetを動かさないこと（snapshot semantics）
-    // をparent側の再読で確かめる。
+    // childのreadが共有のoffsetをfile末尾まで進めたので、parentの続きの
+    // readはEOFになる。offset 4へ戻すと同じ13 byteを読める。
     let mut buffer = [0u8; 64];
+    assert_eq!(note.seek(SeekFrom::Current(0)), Ok(NOTE_LEN as u64));
+    assert_eq!(note.read(&mut buffer), Ok(0));
+    assert_eq!(note.seek(SeekFrom::Start(offset)), Ok(4));
     assert_eq!(note.read(&mut buffer[..EXPECTED.len()]), Ok(EXPECTED.len()));
     assert_eq!(&buffer[..EXPECTED.len()], EXPECTED);
 
-    // close-on-execのfdはsnapshotへ写らない。印はfdの属性なので読み戻せ、
+    // close-on-execのfdはchildへ継承されない。印はfdの属性なので読み戻せ、
     // parent側ではfd 3を引き続き使える。
     assert_eq!(note.cloexec(), Ok(false));
     note.set_cloexec(true).unwrap();

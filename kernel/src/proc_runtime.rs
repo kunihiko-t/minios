@@ -201,9 +201,10 @@ pub(crate) unsafe fn set_process_table(table: *mut ProcessTable) {
     unsafe { *&raw mut PROC_TABLE_PTR = table };
 }
 
-/// 現在processへfile記述子を割り当て、fd番号を返す。`writable`のfdは
-/// `write`だけを受理し、それ以外のfdは`read`だけを受理する。
-/// process未設定なら`ENOSYS`、空きslotがなければ`EMFILE`を返す。
+/// 現在processへ`desc`を指す新しいopen file descriptionとfdを割り当て、
+/// fd番号を返す。`writable`のfdは`write`だけを受理し、それ以外のfdは
+/// `read`だけを受理する。tableかprocessが未設定なら`ENOSYS`、空きslotが
+/// なければ`EMFILE`を返す。
 ///
 /// # Safety
 ///
@@ -214,16 +215,38 @@ pub(crate) unsafe fn alloc_file_fd(
     desc: minios_kernel::storage::fat32::FileDesc,
     writable: bool,
 ) -> Result<usize, isize> {
-    let process = hart::current().current_process();
-    let Some(process) = (unsafe { process.as_mut() }) else {
-        return Err(minios_abi::syscall::ENOSYS);
+    use minios_abi::syscall::ENOSYS;
+
+    let Some(pid) = (unsafe { current_pid() }) else {
+        return Err(ENOSYS);
     };
-    process.alloc_fd(desc, writable)
+    let table = unsafe { *&raw const PROC_TABLE_PTR };
+    let Some(table) = (unsafe { table.as_mut() }) else {
+        return Err(ENOSYS);
+    };
+    table.alloc_file_fd(pid, desc, writable)
+}
+
+/// `id`のopen file descriptionを`f`へ貸す。戻った後、tableが先頭clusterと
+/// sizeを同じfileの他の記述へ写す。記述かtableが無ければ`None`。
+///
+/// # Safety
+///
+/// trap handlerの実行窓からのみ呼び、借用をtrapの外へ持ち出さないこと。
+/// `f`の中から再びprocess tableへ触れないこと。
+#[cfg(target_arch = "riscv64")]
+#[allow(clippy::deref_addrof)]
+pub(crate) unsafe fn with_open_file<T>(
+    id: usize,
+    f: impl FnOnce(&mut minios_kernel::process::FileFd) -> T,
+) -> Option<T> {
+    let table = unsafe { *&raw const PROC_TABLE_PTR };
+    unsafe { table.as_mut() }?.with_open_file(id, f)
 }
 
 /// 現在processの`fd`に対応するentryを借りる。未割り当てやprocess未設定なら`None`。
-/// file fdとpipe端の両方を返すため、file専用の操作は`FdEntry::file_mut`で
-/// 絞り込むこと。
+/// file fdとpipe端の両方を返すため、file専用の操作は`FdEntry::file_id`で
+/// 記述のidを取り出し、`with_open_file`へ渡すこと。
 ///
 /// # Safety
 ///
@@ -481,7 +504,7 @@ pub(crate) unsafe fn revoke_file_fds(dir_cluster: u32, dir_index: u32) {
     }
 }
 
-/// `(dir_cluster, dir_index)`のdir entryを指すfdを全processで長さ0の
+/// `(dir_cluster, dir_index)`のdir entryを指すopen file descriptionを長さ0の
 /// fileとして扱わせる。`create`が既存fileを切り詰めるとcluster chainは
 /// 解放されるため、古い記述子のまま解放済みclusterを読み書きさせない。
 ///

@@ -120,12 +120,12 @@ ELF loaderが返す`LoadedImage`は、実行前は**inactive**です。
 ### 複数processとスケジューリング
 
 - `path.rs`：processの作業directoryとpathの連結です。`resolve`は`/`始まりの絶対pathと作業directory基準の相対pathを、`.`と`..`を解決したFAT32 layerのroot相対pathへ直し、pathを受ける全syscallが`ControlSource`の手前でこれを通ります。
-- `process/`（`mod.rs`、host testは`tests/`）：再入可能な実行単位`Process`と、heap-backed `Vec`上のround-robin`ProcessTable`を定義します。
+- `process/`（`mod.rs`、`open_file.rs`、host testは`tests/`）：再入可能な実行単位`Process`と、heap-backed `Vec`上のround-robin`ProcessTable`を定義します。
   各`Process`は`LoadedImage`（user address spaceとその所有frame）、guard page付きの専用kernel trap stack、前回中断時の`UserContext`、file descriptor table、採番されたpidを所有します。
   allocatorやframe memoryへの参照は保持しないため、生存中のprocess同士がborrowを共有しません。
   fd tableはprocess内に閉じるため他processのfdを構造的に参照できず、`take`されたprocessとともに死ぬので、終了時の明示的なclose処理は要りません。
-  `spawn` syscallはcallerのfd tableのsnapshotをchildの初期tableとして渡すため、childはparentが開いたfileを同じfd番号とその時点のoffsetで読めます（継承はcopyで、後のseekやcloseは互いに影響しません）。
-  fdのentryは`FdEntry` enumで、file fdは`FileDesc`とoffsetをcopyされ、pipe端は`ProcessTable`所有の`PipeTable`内pipe idと方向だけを持つため、snapshot継承でcopy先が同じpipeを指します。pipe本体のbufferは共有される一方、fd entry自体は各processのtableへ閉じます。
+  `spawn` syscallはcallerのfd tableのsnapshotをchildの初期tableとして渡すため、childはparentが開いたfileを同じfd番号で読み書きできます。
+  fdのentryは`FdEntry` enumで、file fdは`ProcessTable`所有の`OpenFileTable`（`open_file.rs`）内のid、pipe端は同じく`PipeTable`内のpipe idと方向だけを持つため、snapshot継承や`dup2`の複製先は同じopen file descriptionやpipeを指します。open file descriptionの`FileDesc`とoffset、pipe本体のbufferは共有される一方、fd entry自体は各processのtableへ閉じるため、`close`は互いに影響しません。両tableのslotは参照計数を持たず、生死は全processのfd tableの走査から決まります。
   pidは`insert`のたびに`next_pid`から単調採番され再利用されないため、終了frameが参照するpidと後続processのpidは衝突しません。tableは`Vec`なのでメモリーはlive process数に比例し、admission capは`MAX_PROCS`（8）です。manifestのimage上限（4）より大きいため、manifestの全imageを起動した後も`spawn`の枠が残ります。
 - manifest v2のbundleは`image=`sectionごとに`elf=<offset>,<len>`で共有ELF領域内のrangeを宣言し、初回spawn列はmanifest順にpid 0から採番されます。
 - U-mode実行中のsupervisor timer割り込みは`user/trap.rs`が`TrapAction::Timer`へ分類し、trap handlerはtickを再アームしてから`Preempted`のoutcomeでkernelへ戻ります。

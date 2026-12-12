@@ -1,102 +1,211 @@
-//! processごとのfd tableの割り当て・継承・`dup2`・close-on-execのtest。
+//! processごとのfd tableと、process横断のopen file tableの割り当て・継承・
+//! `dup2`・close-on-execのtest。
 
 use super::*;
 
+/// `table`の`pid`へ`desc`を指す記述とfdを割り当てる。
+fn open(table: &mut ProcessTable, pid: usize, desc: FileDesc, writable: bool) -> usize {
+    table
+        .alloc_file_fd(pid, desc, writable)
+        .expect("fd slot must be free")
+}
+
+/// `pid`の`fd`が指すopen file descriptionのid。
+fn file_id(table: &ProcessTable, pid: usize, fd: usize) -> usize {
+    table
+        .get(pid)
+        .and_then(|process| process.fd(fd))
+        .and_then(FdEntry::file_id)
+        .expect("fd must point to an open file")
+}
+
+/// `pid`の`fd`が指す記述のcopy。fdが閉じていれば`None`。
+fn file_of(table: &ProcessTable, pid: usize, fd: usize) -> Option<FileFd> {
+    let id = table.get(pid)?.fd(fd)?.file_id()?;
+    table.files.get(id).copied()
+}
+
+/// `id`の記述が全processのfd tableのどこかから参照されているか。
+fn is_live(table: &ProcessTable, id: usize) -> bool {
+    table.live_files()[id]
+}
+
 // Catches fd numbering or capacity drifting: a fresh process must
 // allocate fds upward from FIRST_FILE_FD and reject the allocation past
-// MAX_OPEN_FILES with EMFILE.
+// MAX_OPEN_FILES with EMFILE, and an unknown pid must not get a slot.
 #[test]
 fn process_allocates_fds_up_to_the_table_limit() {
-    use minios_abi::syscall::{EMFILE, FIRST_FILE_FD, MAX_OPEN_FILES};
+    use minios_abi::syscall::{EMFILE, ENOSYS, FIRST_FILE_FD, MAX_OPEN_FILES};
 
     let mut fixture = SpawnFixture::new();
-    let mut process = fixture.spawn("fd-proc");
+    let mut table = ProcessTable::new();
+    let pid = table.insert(fixture.spawn("fd-proc")).expect("insert");
 
     for index in 0..MAX_OPEN_FILES {
-        let fd = process
-            .alloc_fd(FileDesc::for_test(9, index as u32), false)
-            .expect("slot must be free");
+        let fd = open(&mut table, pid, FileDesc::for_test(9, index as u32), false);
         assert_eq!(fd, FIRST_FILE_FD + index);
     }
     assert_eq!(
-        process.alloc_fd(FileDesc::for_test(9, 99), false),
+        table.alloc_file_fd(pid, FileDesc::for_test(9, 99), false),
         Err(EMFILE)
+    );
+    assert_eq!(
+        table.alloc_file_fd(pid + 1, FileDesc::for_test(9, 0), false),
+        Err(ENOSYS)
     );
 }
 
 // Catches fd state leaking between processes: each process must see only
-// its own table, so the same fd number resolves to different descriptors
+// its own table, so the same fd number resolves to different descriptions
 // and one process's allocation must not occupy another's slots.
 #[test]
 fn fd_tables_are_isolated_per_process() {
     use minios_abi::syscall::FIRST_FILE_FD;
 
     let mut fixture = SpawnFixture::new();
-    let mut p0 = fixture.spawn("fd-a");
-    let mut p1 = fixture.spawn("fd-b");
+    let mut table = ProcessTable::new();
+    let p0 = table.insert(fixture.spawn("fd-a")).expect("insert p0");
+    let p1 = table.insert(fixture.spawn("fd-b")).expect("insert p1");
 
-    let fd0 = p0
-        .alloc_fd(FileDesc::for_test(9, 0), false)
-        .expect("p0 slot must be free");
-    let fd1 = p1
-        .alloc_fd(FileDesc::for_test(8, 7), true)
-        .expect("p1 slot must be free");
+    let fd0 = open(&mut table, p0, FileDesc::for_test(9, 0), false);
+    let fd1 = open(&mut table, p1, FileDesc::for_test(8, 7), true);
     assert_eq!(fd0, FIRST_FILE_FD);
     assert_eq!(fd1, FIRST_FILE_FD);
+    assert_ne!(file_id(&table, p0, fd0), file_id(&table, p1, fd1));
 
-    assert_eq!(
-        p0.fd_mut(fd0)
-            .and_then(FdEntry::file_mut)
-            .map(|fd| fd.desc().dir_location()),
-        Some((9, 0))
-    );
-    assert_eq!(
-        p1.fd_mut(fd1)
-            .and_then(FdEntry::file_mut)
-            .map(|fd| fd.desc().dir_location()),
-        Some((8, 7))
-    );
-    assert!(p1.fd_mut(fd1 + 1).is_none());
+    let file = file_of(&table, p0, fd0).expect("p0 fd is live");
+    assert_eq!(file.desc().dir_location(), (9, 0));
+    let file = file_of(&table, p1, fd1).expect("p1 fd is live");
+    assert_eq!(file.desc().dir_location(), (8, 7));
+    assert!(file.writable());
+    assert!(table.get(p1).unwrap().fd(fd1 + 1).is_none());
 }
 
-// Catches spawn losing the caller's fd snapshot: a child spawned with the
-// parent's table must see the same fd numbers, descriptors, and offsets,
-// while later parent-side seeks and closes leave the child's copy intact.
+// Catches spawn handing the child a private copy of a file: like POSIX
+// fork, the inherited fd must share the parent's open file description,
+// so I/O through either moves one offset, and the description must stay
+// usable until the last fd that points to it closes.
 #[test]
-fn spawn_inherits_fd_table_snapshot() {
+fn spawn_shares_open_file_descriptions_with_the_parent() {
     let mut fixture = SpawnFixture::new();
-    let mut parent = fixture.spawn("fd-parent");
-    let fd = parent
-        .alloc_fd(FileDesc::for_test(5, 0), false)
-        .expect("slot must be free");
-    parent
-        .fd_mut(fd)
-        .and_then(FdEntry::file_mut)
-        .expect("parent fd is live")
-        .set_offset(4);
+    let mut table = ProcessTable::new();
+    let parent = table.insert(fixture.spawn("fd-parent")).expect("insert");
+    let fd = open(&mut table, parent, FileDesc::for_test(5, 0), false);
+    let id = file_id(&table, parent, fd);
+    table.with_open_file(id, |file| file.set_offset(4));
 
-    let mut child = fixture.spawn_with_fds("fd-child", parent.file_fds_snapshot());
-
-    let inherited = child
-        .fd_mut(fd)
-        .and_then(FdEntry::file_mut)
-        .expect("child inherits the fd");
+    let snapshot = table.get(parent).unwrap().file_fds_snapshot();
+    let child = table
+        .insert(fixture.spawn_with_fds("fd-child", snapshot))
+        .expect("insert child");
+    assert_eq!(file_id(&table, child, fd), id);
+    let inherited = file_of(&table, child, fd).expect("child inherits the fd");
     assert_eq!(inherited.desc().dir_location(), (5, 0));
     assert_eq!(inherited.offset(), 4);
     assert!(!inherited.writable());
 
-    parent
-        .fd_mut(fd)
-        .and_then(FdEntry::file_mut)
-        .expect("parent fd is live")
-        .set_offset(100);
-    assert!(parent.close_fd(fd));
-    let still = child
-        .fd_mut(fd)
-        .and_then(FdEntry::file_mut)
-        .expect("child copy survives parent edits");
-    assert_eq!(still.offset(), 4);
-    assert_eq!(still.desc().dir_location(), (5, 0));
+    // childのreadで進んだoffsetはparentからも見える。
+    table.with_open_file(file_id(&table, child, fd), |file| file.advance(13));
+    assert_eq!(
+        file_of(&table, parent, fd).map(|file| file.offset()),
+        Some(17)
+    );
+
+    // parentが閉じてもchildの参照で記述は生き続け、最後のcloseで死ぬ。
+    assert!(table.get_mut(parent).unwrap().close_fd(fd));
+    assert!(is_live(&table, id));
+    assert_eq!(
+        file_of(&table, child, fd).map(|file| file.offset()),
+        Some(17)
+    );
+    assert!(table.get_mut(child).unwrap().close_fd(fd));
+    assert!(!is_live(&table, id));
+}
+
+// Catches dup2 copying the description instead of sharing it: both fds
+// must move one offset, and closing the original must leave the copy open.
+#[test]
+fn dup2_shares_the_file_offset() {
+    use minios_abi::syscall::STDOUT;
+
+    let mut fixture = SpawnFixture::new();
+    let mut table = ProcessTable::new();
+    let pid = table.insert(fixture.spawn("fd-dup")).expect("insert");
+    let fd = open(&mut table, pid, FileDesc::for_test(5, 0), true);
+    let replaced = table.get_mut(pid).unwrap().dup2(fd, STDOUT).expect("dup2");
+    assert_eq!(
+        replaced.as_ref().and_then(FdEntry::console),
+        Some(ConsoleFd::Stdout)
+    );
+    let id = file_id(&table, pid, fd);
+    assert_eq!(file_id(&table, pid, STDOUT), id);
+
+    table.with_open_file(id, |file| file.advance(6));
+    assert_eq!(
+        file_of(&table, pid, STDOUT).map(|file| file.offset()),
+        Some(6)
+    );
+    assert!(table.get_mut(pid).unwrap().close_fd(fd));
+    assert_eq!(
+        file_of(&table, pid, STDOUT).map(|file| file.offset()),
+        Some(6)
+    );
+    assert!(is_live(&table, id));
+}
+
+// Catches dead descriptions never being reclaimed or live ones being
+// reused: a slot no fd points to must be handed out again, while a slot a
+// child still holds must not.
+#[test]
+fn open_file_slots_are_reused_only_after_the_last_reference_closes() {
+    let mut fixture = SpawnFixture::new();
+    let mut table = ProcessTable::new();
+    let parent = table.insert(fixture.spawn("fd-reuse")).expect("insert");
+    let first = open(&mut table, parent, FileDesc::for_test(5, 0), false);
+    let id = file_id(&table, parent, first);
+    assert!(table.get_mut(parent).unwrap().close_fd(first));
+    assert!(!is_live(&table, id));
+
+    let again = open(&mut table, parent, FileDesc::for_test(6, 0), false);
+    assert_eq!(file_id(&table, parent, again), id);
+    let snapshot = table.get(parent).unwrap().file_fds_snapshot();
+    let child = table
+        .insert(fixture.spawn_with_fds("fd-holder", snapshot))
+        .expect("insert child");
+    assert!(table.get_mut(parent).unwrap().close_fd(again));
+
+    let other = open(&mut table, parent, FileDesc::for_test(7, 0), false);
+    assert_ne!(file_id(&table, parent, other), id);
+    let held = file_of(&table, child, again).expect("the child still holds it");
+    assert_eq!(held.desc().dir_location(), (6, 0));
+}
+
+// Catches separate opens of one file drifting apart: after a write grows
+// the chain through one description, every other description of the same
+// entry must see the new first cluster and size, or a second writer would
+// allocate a fresh chain and orphan the first one. Other files and the
+// offsets stay as they were.
+#[test]
+fn writes_through_one_open_reach_other_opens_of_the_same_file() {
+    let mut fixture = SpawnFixture::new();
+    let mut table = ProcessTable::new();
+    let p0 = table.insert(fixture.spawn("fd-w0")).expect("insert p0");
+    let p1 = table.insert(fixture.spawn("fd-w1")).expect("insert p1");
+    let reader = open(&mut table, p0, FileDesc::for_test(4, 2), false);
+    let other = open(&mut table, p0, FileDesc::for_test(9, 1), false);
+    let writer = open(&mut table, p1, FileDesc::for_test(4, 2), true);
+    table.with_open_file(file_id(&table, p0, reader), |file| file.set_offset(3));
+
+    let grown = FileDesc::for_test(4, 2).with_content_for_test(7, 600);
+    table.with_open_file(file_id(&table, p1, writer), |file| {
+        *file.desc_mut() = grown;
+        file.advance(600);
+    });
+
+    let seen = file_of(&table, p0, reader).expect("the reader stays open");
+    assert_eq!((*seen.desc(), seen.offset()), (grown, 3));
+    let untouched = file_of(&table, p0, other).expect("another file stays open");
+    assert_eq!(*untouched.desc(), FileDesc::for_test(9, 1));
 }
 
 // Catches close leaving a slot stuck or double-close reporting success:
@@ -107,11 +216,11 @@ fn close_fd_frees_the_slot_and_rejects_unknown_fds() {
     use minios_abi::syscall::FIRST_FILE_FD;
 
     let mut fixture = SpawnFixture::new();
-    let mut process = fixture.spawn("fd-close");
+    let mut table = ProcessTable::new();
+    let pid = table.insert(fixture.spawn("fd-close")).expect("insert");
 
-    let fd = process
-        .alloc_fd(FileDesc::for_test(9, 0), false)
-        .expect("slot must be free");
+    let fd = open(&mut table, pid, FileDesc::for_test(9, 0), false);
+    let process = table.get_mut(pid).unwrap();
     assert!(process.close_fd(fd));
     assert!(!process.close_fd(fd));
     assert!(process.fd_mut(fd).is_none());
@@ -121,144 +230,129 @@ fn close_fd_frees_the_slot_and_rejects_unknown_fds() {
     assert!(process.close_fd(0));
     assert!(!process.close_fd(0));
 
-    let again = process
-        .alloc_fd(FileDesc::for_test(9, 1), false)
-        .expect("closed slot must be reusable");
+    let again = open(&mut table, pid, FileDesc::for_test(9, 1), false);
     assert_eq!(again, fd);
 }
 
-// Catches fd bookkeeping losing the position or direction: offset must
-// advance by I/O counts, lseek must overwrite it, and the writable flag
-// must survive.
+// Catches description bookkeeping losing the position or direction:
+// offset must advance by I/O counts, lseek must overwrite it, and the
+// writable flag must survive.
 #[test]
 fn fd_tracks_offset_and_direction() {
     let mut fixture = SpawnFixture::new();
-    let mut process = fixture.spawn("fd-io");
-    let fd = process
-        .alloc_fd(FileDesc::for_test(9, 0), true)
-        .expect("slot must be free");
+    let mut table = ProcessTable::new();
+    let pid = table.insert(fixture.spawn("fd-io")).expect("insert");
+    let fd = open(&mut table, pid, FileDesc::for_test(9, 0), true);
+    let id = file_id(&table, pid, fd);
 
-    let entry = process
-        .fd_mut(fd)
-        .and_then(FdEntry::file_mut)
-        .expect("fd is live");
-    assert!(entry.writable());
-    assert_eq!(entry.offset(), 0);
-    entry.advance(5);
-    assert_eq!(entry.offset(), 5);
-    entry.set_offset(100);
-    assert_eq!(entry.offset(), 100);
-    assert_eq!(entry.desc().dir_location(), (9, 0));
+    table.with_open_file(id, |file| {
+        assert!(file.writable());
+        assert_eq!(file.offset(), 0);
+        file.advance(5);
+        assert_eq!(file.offset(), 5);
+        file.set_offset(100);
+        assert_eq!(file.offset(), 100);
+        assert_eq!(file.desc().dir_location(), (9, 0));
+    });
+    assert_eq!(table.with_open_file(id + 1, |file| file.offset()), None);
 }
 
 // Catches unlink revoking only the caller's table or skipping writable
 // fds: revocation must cross every live process and every direction,
-// while descriptors for other entries stay open.
+// while descriptions of other entries stay open.
 #[test]
 fn revoke_file_fds_crosses_process_boundaries() {
     let mut fixture = SpawnFixture::new();
     let mut table = ProcessTable::new();
-    let mut p0 = fixture.spawn("fd-r0");
-    let mut p1 = fixture.spawn("fd-r1");
+    let p0 = table.insert(fixture.spawn("fd-r0")).expect("insert p0");
+    let p1 = table.insert(fixture.spawn("fd-r1")).expect("insert p1");
 
-    let keep0 = p0
-        .alloc_fd(FileDesc::for_test(9, 1), false)
-        .expect("p0 slot must be free");
-    let gone0 = p0
-        .alloc_fd(FileDesc::for_test(4, 2), false)
-        .expect("p0 slot must be free");
-    let gone1 = p1
-        .alloc_fd(FileDesc::for_test(4, 2), true)
-        .expect("p1 slot must be free");
-    let keep1 = p1
-        .alloc_fd(FileDesc::for_test(9, 3), false)
-        .expect("p1 slot must be free");
-    table.insert(p0).expect("insert p0");
-    table.insert(p1).expect("insert p1");
+    let keep0 = open(&mut table, p0, FileDesc::for_test(9, 1), false);
+    let gone0 = open(&mut table, p0, FileDesc::for_test(4, 2), false);
+    let gone1 = open(&mut table, p1, FileDesc::for_test(4, 2), true);
+    let keep1 = open(&mut table, p1, FileDesc::for_test(9, 3), false);
+    let gone_id = file_id(&table, p0, gone0);
 
     table.revoke_file_fds(4, 2);
 
-    let p0 = table.get_mut(0).expect("p0 is live");
-    assert!(p0.fd_mut(gone0).is_none());
-    assert!(p0.fd_mut(keep0).is_some());
-    let p1 = table.get_mut(1).expect("p1 is live");
-    assert!(p1.fd_mut(gone1).is_none());
-    assert!(p1.fd_mut(keep1).is_some());
+    let p0 = table.get(p0).expect("p0 is live");
+    assert!(p0.fd(gone0).is_none());
+    assert!(p0.fd(keep0).is_some());
+    let p1 = table.get(p1).expect("p1 is live");
+    assert!(p1.fd(gone1).is_none());
+    assert!(p1.fd(keep1).is_some());
+    assert!(!is_live(&table, gone_id));
 }
 
 // Catches create's truncation closing other descriptors or leaving them
-// on the freed chain: every process's fd on the truncated entry must stay
-// open at its offset but see an empty file, while fds on other entries
-// keep their content.
+// on the freed chain: every description of the truncated entry must stay
+// open at its offset but see an empty file, while descriptions of other
+// entries keep their content.
 #[test]
-fn truncate_file_fds_empties_matching_fds_across_processes() {
+fn truncate_file_fds_empties_matching_descriptions() {
     let mut fixture = SpawnFixture::new();
     let mut table = ProcessTable::new();
-    let mut p0 = fixture.spawn("fd-t0");
-    let mut p1 = fixture.spawn("fd-t1");
+    let p0 = table.insert(fixture.spawn("fd-t0")).expect("insert p0");
+    let p1 = table.insert(fixture.spawn("fd-t1")).expect("insert p1");
     let content = |cluster, index| FileDesc::for_test(cluster, index).with_content_for_test(7, 600);
 
-    let reader = p0
-        .alloc_fd(content(4, 2), false)
-        .expect("p0 slot must be free");
-    let keep = p0
-        .alloc_fd(content(9, 1), false)
-        .expect("p0 slot must be free");
-    let writer = p1
-        .alloc_fd(content(4, 2), true)
-        .expect("p1 slot must be free");
-    p0.fd_mut(reader)
-        .and_then(FdEntry::file_mut)
-        .expect("fd is live")
-        .set_offset(100);
-    table.insert(p0).expect("insert p0");
-    table.insert(p1).expect("insert p1");
+    let reader = open(&mut table, p0, content(4, 2), false);
+    let keep = open(&mut table, p0, content(9, 1), false);
+    let writer = open(&mut table, p1, content(4, 2), true);
+    table.with_open_file(file_id(&table, p0, reader), |file| file.set_offset(100));
 
     table.truncate_file_fds(4, 2);
 
-    let p0 = table.get_mut(0).expect("p0 is live");
-    let entry = p0
-        .fd_mut(reader)
-        .and_then(FdEntry::file_mut)
-        .expect("the reader stays open");
-    assert_eq!((entry.desc().size(), entry.offset()), (0, 100));
-    let entry = p0
-        .fd_mut(keep)
-        .and_then(FdEntry::file_mut)
-        .expect("an fd on another entry stays open");
-    assert_eq!(entry.desc().size(), 600);
-    let p1 = table.get_mut(1).expect("p1 is live");
-    let entry = p1
-        .fd_mut(writer)
-        .and_then(FdEntry::file_mut)
-        .expect("the writer stays open");
-    assert!(entry.writable());
-    assert_eq!(entry.desc().size(), 0);
+    let file = file_of(&table, p0, reader).expect("the reader stays open");
+    assert_eq!((file.desc().size(), file.offset()), (0, 100));
+    let file = file_of(&table, p0, keep).expect("another file stays open");
+    assert_eq!(file.desc().size(), 600);
+    let file = file_of(&table, p1, writer).expect("the writer stays open");
+    assert!(file.writable());
+    assert_eq!(file.desc().size(), 0);
+}
+
+// Catches a cross-directory move stranding open fds on the old slot:
+// every description of the moved entry must write back to the new dir
+// location, while descriptions of other entries stay where they were.
+#[test]
+fn relocate_file_fds_moves_every_description_of_the_entry() {
+    let mut fixture = SpawnFixture::new();
+    let mut table = ProcessTable::new();
+    let p0 = table.insert(fixture.spawn("fd-m0")).expect("insert p0");
+    let p1 = table.insert(fixture.spawn("fd-m1")).expect("insert p1");
+    let moved0 = open(&mut table, p0, FileDesc::for_test(4, 2), false);
+    let moved1 = open(&mut table, p1, FileDesc::for_test(4, 2), true);
+    let other = open(&mut table, p1, FileDesc::for_test(4, 3), false);
+
+    table.relocate_file_fds(4, 2, 11, 5);
+
+    let location = |pid, fd| file_of(&table, pid, fd).map(|file| file.desc().dir_location());
+    assert_eq!(location(p0, moved0), Some((11, 5)));
+    assert_eq!(location(p1, moved1), Some((11, 5)));
+    assert_eq!(location(p1, other), Some((4, 3)));
 }
 
 // Catches the fd table outliving its process: a process spawned after a
-// predecessor exited must start with an empty table instead of
-// inheriting the predecessor's descriptors.
+// predecessor exited must start with an empty table, and the
+// predecessor's descriptions must become reusable.
 #[test]
 fn fresh_process_starts_with_empty_fd_table() {
     use minios_abi::syscall::{FIRST_FILE_FD, MAX_OPEN_FILES};
 
     let mut fixture = SpawnFixture::new();
     let mut table = ProcessTable::new();
-    let mut p0 = fixture.spawn("fd-old");
-    p0.alloc_fd(FileDesc::for_test(9, 0), false)
-        .expect("slot must be free");
-    p0.alloc_fd(FileDesc::for_test(9, 1), false)
-        .expect("slot must be free");
-    table.insert(p0).expect("insert p0");
+    let old = table.insert(fixture.spawn("fd-old")).expect("insert p0");
+    open(&mut table, old, FileDesc::for_test(9, 0), false);
+    open(&mut table, old, FileDesc::for_test(9, 1), false);
 
-    let mut exited = table.take(0).expect("pid 0 is live");
+    let mut exited = table.take(old).expect("pid 0 is live");
     exited
         .reclaim(&mut fixture.frames)
         .unwrap_or_else(|error| panic!("reclaim must succeed: {error:?}"));
+    assert!(!table.live_files().contains(&true));
 
-    let p1 = fixture.spawn("fd-new");
-    let pid = table.insert(p1).expect("insert p1");
+    let pid = table.insert(fixture.spawn("fd-new")).expect("insert p1");
     let fresh = table.get_mut(pid).expect("p1 is live");
     for fd in FIRST_FILE_FD..FIRST_FILE_FD + MAX_OPEN_FILES {
         assert!(fresh.fd_mut(fd).is_none());
@@ -313,10 +407,8 @@ fn cloexec_slots_skip_spawn_and_close_on_exec() {
     let mut table = ProcessTable::new();
     table.insert(fixture.spawn("cloexec")).expect("insert");
     let id = table.pipe_alloc().expect("slot is free");
+    let file_fd = open(&mut table, 0, FileDesc::for_test(5, 0), false);
     let process = table.get_mut(0).unwrap();
-    let file_fd = process
-        .alloc_fd(FileDesc::for_test(5, 0), false)
-        .expect("file slot");
     let read_fd = process.alloc_pipe_fd(id, false).expect("read end");
     let write_fd = process.alloc_pipe_fd(id, true).expect("write end");
 
@@ -353,18 +445,20 @@ fn cloexec_slots_skip_spawn_and_close_on_exec() {
 }
 
 // Catches the cloexec bit sticking to a slot after its entry changes:
-// dup2 into a marked slot, close, and reallocation must all yield an
-// unmarked fd, matching POSIX where FD_CLOEXEC belongs to the fd.
+// dup2 into a marked slot, close, revocation, and reallocation must all
+// yield an unmarked fd, matching POSIX where FD_CLOEXEC belongs to the fd.
 #[test]
 fn cloexec_resets_on_dup2_close_and_reuse() {
     use minios_abi::syscall::STDOUT;
 
     let mut fixture = SpawnFixture::new();
-    let mut process = fixture.spawn("cloexec-reset");
-    let fd = process
-        .alloc_fd(FileDesc::for_test(5, 0), false)
-        .expect("file slot");
+    let mut table = ProcessTable::new();
+    let pid = table
+        .insert(fixture.spawn("cloexec-reset"))
+        .expect("insert");
+    let fd = open(&mut table, pid, FileDesc::for_test(5, 0), false);
 
+    let process = table.get_mut(pid).unwrap();
     process.set_cloexec(STDOUT, true).expect("mark stdout");
     process.dup2(fd, STDOUT).expect("dup2 succeeds");
     assert_eq!(process.cloexec(STDOUT), Ok(false));
@@ -373,17 +467,14 @@ fn cloexec_resets_on_dup2_close_and_reuse() {
     assert!(process.dup2(fd, fd).expect("same fd").is_none());
     assert_eq!(process.cloexec(fd), Ok(true));
     assert!(process.close_fd(fd));
-    let reused = process
-        .alloc_fd(FileDesc::for_test(6, 0), false)
-        .expect("reuse slot");
+    let reused = open(&mut table, pid, FileDesc::for_test(6, 0), false);
     assert_eq!(reused, fd);
+    let process = table.get_mut(pid).unwrap();
     assert_eq!(process.cloexec(reused), Ok(false));
 
     process.set_cloexec(reused, true).expect("mark again");
-    process.revoke_fd_at(6, 0);
-    let again = process
-        .alloc_fd(FileDesc::for_test(7, 0), false)
-        .expect("slot after revoke");
+    table.revoke_file_fds(6, 0);
+    let again = open(&mut table, pid, FileDesc::for_test(7, 0), false);
     assert_eq!(again, reused);
-    assert_eq!(process.cloexec(again), Ok(false));
+    assert_eq!(table.get(pid).unwrap().cloexec(again), Ok(false));
 }
