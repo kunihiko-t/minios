@@ -40,6 +40,7 @@ virtio-mmioのslot数やPLICのsource番号とcontext番号がPLIC仕様など�
 `fat32-write`の入力は「little-endianの4 byte LBAと512 byteのsector」の繰り返しで、recordに無いsectorは0として読みます。
 FAT32 volumeは最小でも約32 MiBあるため、使っているsectorだけを入力に載せる形にしています。
 復元したvolumeへ、fileとdirectoryの作成、書き込み、rename、削除を順に流します。
+作る名前には、LFN名の上限である255 byteのものも二つ含めます。1 cluster 1 sectorの組み込みseedでは、二つ目を置くためにdirectoryへ新しいclusterを二つつなぎます。
 組み込みseedはQEMU検査が使うdisk imageで、corpusにはMBRのpartitionの中に作った、1 clusterが4 sectorのmkfs.fatのimageを置いています。
 書き込んだsectorはmemory上に残すため、小さな操作が大量のsectorを書く増幅は、allocation上限の超過としてfindingになります。
 操作列の後で、kernelが書いたsectorがmountしたboot sectorのBPBから求めた領域に収まるかも確かめます。

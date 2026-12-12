@@ -2,7 +2,9 @@
 //!
 //! `fat32` targetはmountと読み出しまでを試す。こちらは入力から復元したvolumeへ
 //! fileとdirectoryの作成、書き込み、rename、削除を順に流し、kernelがvolumeを
-//! 書き換える経路を検査する。
+//! 書き換える経路を検査する。作る名前には、LFN名の上限である255 byteのものも
+//! 含める。1 cluster 1 sectorのvolumeでは、その二つ目を置くためにdirectoryへ
+//! 新しいclusterを二つつなぐ。
 //!
 //! 入力は「little-endianの4 byte LBAと512 byteのsector」の繰り返しで、recordに
 //! 無いsectorは0として読む。FAT32はdata cluster数が65,525以上でなければならず、
@@ -67,6 +69,9 @@ const FUZZDIR_FILES: usize = 20;
 const PAYLOAD_LEN: usize = 1300;
 /// 既存のfileへ書く長さ。sectorの境界をまたぐ。
 const PATCH_LEN: usize = 700;
+/// harnessが`FUZZDIR`に作る、255 byteの名前を持つfile。名前の書き出しと中身の
+/// 組で、名前は[`very_long_name`]で伸ばす。
+const VERY_LONG_FILES: [(&str, &[u8]); 2] = [("First", b"first"), ("Second", b"second")];
 /// harnessが作るentryのうち、rootへ置く名前。どれかが元からあるvolumeでは、
 /// harnessのentryへの操作が失敗しても、書いた中身を読み直せなくても、
 /// findingにしない。
@@ -586,6 +591,18 @@ fn script_payload() -> Vec<u8> {
     (0..PAYLOAD_LEN).map(|index| (index % 251) as u8).collect()
 }
 
+/// `lead`で始まる255 byte（LFN名の上限）の名前。LFN recordを20個使い、8.3名の
+/// recordと合わせて21 slotを占めるため、1 cluster 1 sectorのvolumeでは
+/// 1 cluster（16 slot）に収まらない。
+fn very_long_name(lead: &str) -> String {
+    let mut name = format!("{lead} very long name ");
+    while name.len() < 251 {
+        name.push(char::from(b'0' + (name.len() % 10) as u8));
+    }
+    name.push_str(".txt");
+    name
+}
+
 /// harnessのentryを作ってrenameし終えた時点で残るfileと、その中身。
 fn own_file_contents(payload: &[u8]) -> Vec<(String, Vec<u8>)> {
     // `NEW.TXT`はpayloadを書いた後、2番目のsectorを先頭の512 byteで上書きした。
@@ -596,6 +613,15 @@ fn own_file_contents(payload: &[u8]) -> Vec<(String, Vec<u8>)> {
         ("Another long name.txt".to_owned(), b"long".to_vec()),
         // `F0.TXT`はrenameで`F1.TXT`を置き換えた。
         ("RENAMED/F1.TXT".to_owned(), vec![0]),
+        (
+            format!("RENAMED/{}", very_long_name("First")),
+            b"first".to_vec(),
+        ),
+        // `Second`で始まる名前は`Third`で始まる名前へrenameした。
+        (
+            format!("RENAMED/{}", very_long_name("Third")),
+            b"second".to_vec(),
+        ),
     ];
     files.extend(
         (2..FUZZDIR_FILES).map(|index| (format!("RENAMED/F{index}.TXT"), vec![index as u8])),
@@ -674,6 +700,19 @@ fn create_own_entries(fs: &mut Volume<'_>, steps: &mut Steps, payload: &[u8]) {
         "create a long directory name",
         fs.create_dir("FUZZDIR/Sub Dir").is_ok(),
     );
+    // 255 byteの名前は21 slotを使う。1 cluster 1 sectorのvolumeでは、二つ目を
+    // 作るときdirectoryの末尾に3 slotしか残っておらず、新しいclusterを二つ
+    // つなぐ。
+    for (lead, content) in VERY_LONG_FILES {
+        let made = fs.create_file(&format!("FUZZDIR/{}", very_long_name(lead)));
+        steps.expect("create a very long name", made.is_ok());
+        if let Ok(mut file) = made {
+            steps.expect(
+                "write a very long name",
+                fs.write_range(&mut file, 0, content).is_ok(),
+            );
+        }
+    }
 }
 
 /// harness自身のentryを、同じdirectory内と別directoryへrenameする。
@@ -697,6 +736,14 @@ fn rename_own_entries(fs: &mut Volume<'_>, steps: &mut Steps) {
     steps.expect(
         "move a directory to the root",
         fs.rename("RENAMED/Sub Dir", "Moved Sub Dir").is_ok(),
+    );
+    steps.expect(
+        "rename a very long name",
+        fs.rename(
+            &format!("RENAMED/{}", very_long_name("Second")),
+            &format!("RENAMED/{}", very_long_name("Third")),
+        )
+        .is_ok(),
     );
     steps.expect(
         "refuse to move a directory into itself",
@@ -754,6 +801,13 @@ fn remove_all(fs: &mut Volume<'_>, steps: &mut Steps, files: &[String], dirs: &[
         "unlink the moved file",
         fs.unlink_file("RENAMED/MOVED.TXT").is_ok(),
     );
+    for lead in ["First", "Third"] {
+        steps.expect(
+            "unlink a very long name",
+            fs.unlink_file(&format!("RENAMED/{}", very_long_name(lead)))
+                .is_ok(),
+        );
+    }
     steps.expect("remove RENAMED", fs.remove_dir("RENAMED").is_ok());
     steps.expect(
         "remove the moved directory",
@@ -1046,6 +1100,56 @@ mod tests {
             fsck_volume(&volume, &layout).expect("fsck.fat accepts the seed after the script");
             execute(&seed);
         }
+    }
+
+    /// 組み込みseed（1 cluster 1 sector、clusterのLBAは1108 + cluster番号）で、
+    /// `first`から始まるdirectoryのcluster数と、chainの順に並べた全record。
+    fn builtin_dir_records(volume: &mut SparseVolume, first: usize) -> (usize, Vec<[u8; 32]>) {
+        let fat = fat_entries(volume, 0, 0);
+        let mut chain = vec![first];
+        while fat[*chain.last().unwrap()] < 0x0fff_fff8 {
+            chain.push(fat[*chain.last().unwrap()] as usize);
+        }
+        let records = chain
+            .iter()
+            .flat_map(|&cluster| {
+                volume
+                    .sector(1108 + cluster as u32)
+                    .as_chunks::<32>()
+                    .0
+                    .to_vec()
+            })
+            .collect();
+        (chain.len(), records)
+    }
+
+    /// 組み込みseedでは、255 byteの名前の一つ目が`FUZZDIR`のslot 24..=44を
+    /// 使い、3つ目のclusterに3 slotが残る。21 slotの二つ目はslot 45..=65を
+    /// 使い、新しいclusterを二つつなぐ。harnessの操作を変えてこの経路から
+    /// 外れれば、ここで食い違う。
+    #[test]
+    fn the_second_very_long_name_links_two_new_clusters_on_the_builtin_seed() {
+        let mut volume = SparseVolume::from_records(&builtin_seed());
+        let mut steps = Steps::default();
+        {
+            let mut fs = Fat32::mount(&mut volume).unwrap().with_clock(fixed_clock);
+            create_own_entries(&mut fs, &mut steps, &script_payload());
+        }
+        assert!(steps.0.is_empty(), "failed steps: {:?}", steps.0);
+
+        let (_, root) = builtin_dir_records(&mut volume, 2);
+        let fuzzdir = root
+            .iter()
+            .find(|record| &record[..11] == b"FUZZDIR    ")
+            .expect("the root holds FUZZDIR");
+        let high = u16::from_le_bytes([fuzzdir[20], fuzzdir[21]]);
+        let low = u16::from_le_bytes([fuzzdir[26], fuzzdir[27]]);
+        let first = (usize::from(high) << 16) | usize::from(low);
+        let (clusters, records) = builtin_dir_records(&mut volume, first);
+        let slot = |short: &[u8; 11]| records.iter().position(|record| &record[..11] == short);
+        assert_eq!(slot(b"FIRSTV~1TXT"), Some(44));
+        assert_eq!(slot(b"SECOND~1TXT"), Some(65));
+        assert_eq!(clusters, 5);
     }
 
     /// 途中の検査が受け取るvolumeには、harnessのentryがそろい、書いた中身が
