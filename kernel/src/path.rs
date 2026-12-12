@@ -65,12 +65,17 @@ mod tests {
         assert_eq!(resolve("work", "/").as_deref(), Ok(""));
     }
 
-    // Catches a joined path exceeding what the FAT32 layer accepts.
+    // Catches a joined path exceeding what the FAT32 layer accepts, or a
+    // result of exactly MAX_PATH_LEN bytes being refused.
     #[test]
     fn resolve_rejects_results_longer_than_the_path_limit() {
         let long = "a".repeat(MAX_PATH_LEN - 1);
         assert!(resolve("", &long).is_ok());
         assert_eq!(resolve("dir", &long), Err(EINVAL));
+        // `d/`と合わせてちょうど上限になる結果は受理し、1 byte超えれば拒否する。
+        let rest = "a".repeat(MAX_PATH_LEN - 2);
+        assert_eq!(resolve("d", &rest).map(|path| path.len()), Ok(MAX_PATH_LEN));
+        assert_eq!(resolve("dd", &rest), Err(EINVAL));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
 use super::*;
-use crate::storage::fat32::stamp::FatStamp;
+use crate::storage::fat32::stamp::{FatStamp, fat_to_unix_seconds};
 
 std::thread_local! {
     /// testごとの時計。各testは自分のthreadで走るため、互いに干渉しない。
@@ -20,6 +20,8 @@ fn set_now(unix_millis: u64) {
 const AT_2001: u64 = 981_173_106_789;
 /// 2026-11-07 16:00:01.250 UTC。
 const AT_2026: u64 = 1_794_067_201_250;
+/// 2107-06-15 12:34:56 UTC。FATが表せる最後の年の中の瞬間。
+const AT_2107: u64 = 4_337_584_496_000;
 
 /// FATの日付`(年, 月, 日)`と時刻`(時, 分, 秒)`を組む。秒は2秒単位へ落ちる。
 fn fat_date(year: u16, month: u16, day: u16) -> u16 {
@@ -74,6 +76,32 @@ fn unix_milliseconds_encode_to_fat_date_and_time() {
             tenths: 199,
         }
     );
+    // 2107年の中の瞬間は寄せずにそのまま表す。
+    assert_eq!(
+        FatStamp::from_unix_millis(AT_2107),
+        FatStamp {
+            date: fat_date(2107, 6, 15),
+            time: fat_time(12, 34, 56),
+            tenths: 0,
+        }
+    );
+}
+
+// Catches the modification fields being decoded from the wrong bits: the
+// minute sits above bit 5 of the time and the seconds field counts
+// two-second steps, so 04:05:06 must come back exactly, and an entry
+// without a date must read as 0.
+#[test]
+fn fat_date_and_time_decode_to_unix_seconds() {
+    assert_eq!(
+        fat_to_unix_seconds(fat_date(2001, 2, 3), fat_time(4, 5, 6)),
+        AT_2001 / 1_000
+    );
+    assert_eq!(
+        fat_to_unix_seconds(fat_date(2107, 6, 15), fat_time(12, 34, 56)),
+        AT_2107 / 1_000
+    );
+    assert_eq!(fat_to_unix_seconds(0, fat_time(4, 5, 6)), 0);
 }
 
 // Catches created entries keeping zero (invalid) dates or the clock being

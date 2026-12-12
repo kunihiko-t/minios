@@ -135,6 +135,15 @@ fn mounted_malformed_name_fixture() -> Fat32<MemoryReader<3>> {
     let mut root = [0; 512];
     write_directory_entry(&mut root, 0, b"BAD.NAME   ", 0x20, 4, 0);
     write_directory_entry(&mut root, 1, b"GOOD    TXT", 0x20, 4, 0);
+    // 8.3の欄として読めない名前。baseの制御文字とOEM文字、拡張子の`.`と
+    // 途中の空白、空白だけのbase。
+    write_directory_entry(&mut root, 2, b"BAD\x05    TXT", 0x20, 4, 0);
+    write_directory_entry(&mut root, 3, b"BAD\xe9    TXT", 0x20, 4, 0);
+    write_directory_entry(&mut root, 4, b"BAD     T.X", 0x20, 4, 0);
+    write_directory_entry(&mut root, 5, b"BAD     T X", 0x20, 4, 0);
+    write_directory_entry(&mut root, 6, b"        TXT", 0x20, 4, 0);
+    // 小文字のraw byteは大文字で見せる。
+    write_directory_entry(&mut root, 7, b"lower   txt", 0x20, 4, 0);
     Fat32::mount(MemoryReader::with_sectors([
         (0, valid_boot_sector()),
         (32, fat),
@@ -191,14 +200,18 @@ fn root_listing_stops_at_the_directory_end_marker() {
     assert_eq!(entries[0].name(), "HELLO.TXT");
 }
 
+// Catches raw short names that are not valid 8.3 fields being listed:
+// a dot, a control or OEM byte, a space inside the base or extension and an
+// all-space base each hide the entry, and lowercase raw bytes are shown in
+// uppercase like the rest of the 8.3 name.
 #[test]
-fn root_listing_ignores_dots_inside_raw_short_name_fields() {
+fn root_listing_skips_raw_short_names_that_are_not_8_3_fields() {
     let mut volume = mounted_malformed_name_fixture();
     let mut names = Vec::new();
     volume
         .for_each_entry("", |entry| names.push(String::from(entry.name())))
         .unwrap();
-    assert_eq!(names, ["GOOD.TXT"]);
+    assert_eq!(names, ["GOOD.TXT", "LOWER.TXT"]);
 }
 
 #[test]
@@ -293,7 +306,12 @@ fn lfn_name_appears_in_listing_and_resolves_for_reads() {
     assert_eq!(names, ["Long File Name.txt"]);
 
     // LFN名でも8.3 aliasでも読める。大小文字は区別しない。
-    for name in ["Long File Name.txt", "long file name.txt", "LONGFI~1.TXT"] {
+    for name in [
+        "Long File Name.txt",
+        "long file name.txt",
+        "LONGFI~1.TXT",
+        "longfi~1.txt",
+    ] {
         let mut output = Vec::new();
         volume
             .read_file(name, |bytes| output.extend_from_slice(bytes))
@@ -319,6 +337,31 @@ fn lfn_falls_back_to_the_short_name_on_a_bad_checksum() {
 #[test]
 fn lfn_falls_back_when_a_deleted_entry_severs_the_association() {
     let mut volume = mounted_severed_lfn_fixture();
+    let mut names = Vec::new();
+    volume
+        .for_each_entry("", |entry| names.push(String::from(entry.name())))
+        .unwrap();
+    assert_eq!(names, ["LONGFI~1.TXT"]);
+}
+
+// Catches an LFN record with sequence number 0 being taken as a fragment
+// when no sequence is open: the record is corrupt, so it must neither
+// underflow the fragment offset nor rename the entry after it.
+#[test]
+fn an_lfn_record_with_sequence_zero_is_ignored() {
+    let mut fat = [0; 512];
+    write_fat_entry(&mut fat, 2, 0x0fff_ffff);
+    let mut root = [0; 512];
+    write_lfn_records(&mut root, 0, "Long File Name.txt", b"LONGFI~1TXT");
+    // 先頭のrecord（末尾のchunk）を、終端の印を持たないsequence 0にする。
+    root[0] = 0x20;
+    write_directory_entry(&mut root, 2, b"LONGFI~1TXT", 0x20, 0, 0);
+    let mut volume = Fat32::mount(MemoryReader::with_sectors([
+        (0, valid_boot_sector()),
+        (32, fat),
+        (288, root),
+    ]))
+    .unwrap();
     let mut names = Vec::new();
     volume
         .for_each_entry("", |entry| names.push(String::from(entry.name())))
@@ -423,9 +466,14 @@ fn rejects_malformed_or_unsupported_bpb_values() {
     let mut boot = valid_boot_sector();
     boot[13] = 0;
     assert!(Fat32::mount(MemoryReader::with_sector(0, boot)).is_err());
+    // 3 sectorのclusterは、FAT32に足るcluster数を持つvolumeでも不正である。
     let mut boot = valid_boot_sector();
     boot[13] = 3;
-    assert!(Fat32::mount(MemoryReader::with_sector(0, boot)).is_err());
+    write_u32(&mut boot, 32, 288 + 65_600 * 3);
+    assert!(matches!(
+        Fat32::mount(MemoryReader::with_sector(0, boot)),
+        Err(FatError::InvalidFilesystem)
+    ));
     let mut boot = valid_boot_sector();
     boot[16] = 0;
     assert!(Fat32::mount(MemoryReader::with_sector(0, boot)).is_err());
@@ -444,6 +492,84 @@ fn rejects_checked_arithmetic_overflow() {
         Fat32::mount(reader),
         Err(FatError::InvalidFilesystem)
     ));
+}
+
+// Catches the BPB checks being off by one at their limits: 128 sectors per
+// cluster, exactly 65 525 data clusters and a root cluster equal to the
+// last data cluster are valid, and one step past each is refused.
+#[test]
+fn accepts_bpb_values_at_their_limits() {
+    let mount = |boot: [u8; 512]| Fat32::mount(MemoryReader::with_sector(0, boot));
+
+    // 128 sector（64 KiB）のclusterでも、65 529個のdata clusterを持てる。
+    let mut boot = valid_boot_sector();
+    boot[13] = 128;
+    write_u32(&mut boot, 32, 288 + 65_529 * 128);
+    assert!(mount(boot).is_ok());
+
+    // FAT32はdata clusterが65 525個以上のvolumeで、1個少なければFAT16の大きさ。
+    let mut boot = valid_boot_sector();
+    write_u32(&mut boot, 32, 288 + 65_525);
+    assert!(mount(boot).is_ok());
+    write_u32(&mut boot, 32, 288 + 65_524);
+    assert!(matches!(mount(boot), Err(FatError::Unsupported)));
+
+    // `valid_boot_sector`は69 712個のdata clusterを持ち、最後は69 713番である。
+    let mut boot = valid_boot_sector();
+    write_u32(&mut boot, 44, 69_713);
+    assert_eq!(mount(boot).unwrap().root_cluster(), 69_713);
+    write_u32(&mut boot, 44, 69_714);
+    assert!(matches!(mount(boot), Err(FatError::InvalidFilesystem)));
+}
+
+// Catches a FAT that ends exactly at the volume end being reported as a
+// corrupt layout: it fits, but leaves no data clusters, so the volume is
+// too small for FAT32. One sector more no longer fits.
+#[test]
+fn a_fat_that_fills_the_volume_is_too_small_rather_than_corrupt() {
+    let mut boot = valid_boot_sector();
+    boot[16] = 1;
+    write_u32(&mut boot, 36, 70_000 - 32);
+    assert!(matches!(
+        Fat32::mount(MemoryReader::with_sector(0, boot)),
+        Err(FatError::Unsupported)
+    ));
+    write_u32(&mut boot, 36, 70_000 - 31);
+    assert!(matches!(
+        Fat32::mount(MemoryReader::with_sector(0, boot)),
+        Err(FatError::InvalidFilesystem)
+    ));
+}
+
+// Catches the FSInfo field being trusted outside the reserved area: an
+// unset field (0) and one at or past the reserved sector count mean no
+// FSInfo, and a valid one is counted from the partition start.
+#[test]
+fn the_fsinfo_sector_must_lie_inside_the_reserved_area() {
+    for (field, expected) in [(0u16, 0u32), (1, 2049), (31, 2079), (32, 0), (40, 0)] {
+        let mut boot = valid_boot_sector();
+        write_u16(&mut boot, 48, field);
+        let volume = Fat32::mount(MemoryReader::with_mbr_volume(2048, 70_000, boot)).unwrap();
+        assert_eq!(volume.fsinfo_lba, expected, "FSInfo field {field}");
+    }
+}
+
+// Catches an extended partition being skipped over to a later FAT32 entry:
+// MBRs with logical partitions are not supported, so mount refuses them
+// before choosing a partition.
+#[test]
+fn rejects_mbrs_with_an_extended_partition() {
+    for partition_type in [0x05, 0x0f, 0x85] {
+        let mut mbr = [0; 512];
+        write_partition(&mut mbr, 0, partition_type, 1, 10);
+        write_partition(&mut mbr, 1, 0x0c, 2048, 70_000);
+        mbr[510..512].copy_from_slice(&[0x55, 0xaa]);
+        let reader = MemoryReader::with_sectors([(0, mbr), (2048, valid_boot_sector())]);
+        assert!(
+            matches!(Fat32::mount(reader), Err(FatError::Unsupported)),
+            "partition type {partition_type:#x} unexpectedly mounted"
+        );
+    }
 }
 
 #[test]
