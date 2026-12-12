@@ -92,6 +92,8 @@ closeやexitでfdが消えれば走査結果も減るため、incrementとdecrem
 `ProcessTable::pipe_read`は、dataがあれば読んで待機processを起こし、空でwrite端が残っていればcallerを`BlockedOnPipe(id)`へ移します。
 空でwrite端が0なら`Eof`となり、`read`は0を返します。
 `pipe_write`は、read端が0なら`Broken`を返し、guestには`EPIPE`が届きます。
+MiniOSにはsignalがないため、`EPIPE`を受け取った後にどうするかはguestが決めます。
+guest libraryの`print!`系macroと`io::write_stdout`は、panicせずに`BROKEN_PIPE_EXIT`（141）で静かに終了します（[第23章](23-process-syscalls.md)の`head`の例）。
 満杯ならcallerを`BlockedOnPipe(id)`へ移し、空きがあれば書ける分だけ書いて待機processを起こします。
 長さ0の`write`は、pipeの状態に関わらず0を返します。
 

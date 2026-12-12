@@ -151,8 +151,9 @@ pathを受けるsyscallは[`kernel/src/path.rs`](../../kernel/src/path.rs)の`re
 `spawn`したchildは呼び出し側の作業directoryを引き継ぐため、`cd work`の後の`ls`や`cat a.txt`は`work`の中で動きます。
 shellはcommandを`/BIN/NAME.ELF`という絶対pathへ解決するので、作業directoryを変えてもtoolは見つかります。
 `cd`と`pwd`は1段のcommandでredirectがない場合だけbuilt-inとして扱います。
-起動されるtoolは[`cat.rs`](../../guest/src/bin/cat.rs)、[`wc/main.rs`](../../guest/src/bin/wc/main.rs)、[`echo.rs`](../../guest/src/bin/echo.rs)と、file操作の[`ls.rs`](../../guest/src/bin/ls.rs)、[`mkdir.rs`](../../guest/src/bin/mkdir.rs)、[`rmdir.rs`](../../guest/src/bin/rmdir.rs)、[`rm.rs`](../../guest/src/bin/rm.rs)、[`mv.rs`](../../guest/src/bin/mv.rs)、実時刻を出す[`date.rs`](../../guest/src/bin/date.rs)、指定した秒数だけ待つ[`sleep.rs`](../../guest/src/bin/sleep.rs)、process一覧を出す[`ps.rs`](../../guest/src/bin/ps.rs)です。
+起動されるtoolは[`cat.rs`](../../guest/src/bin/cat.rs)、[`wc/main.rs`](../../guest/src/bin/wc/main.rs)、[`echo.rs`](../../guest/src/bin/echo.rs)と、file操作の[`ls.rs`](../../guest/src/bin/ls.rs)、[`mkdir.rs`](../../guest/src/bin/mkdir.rs)、[`rmdir.rs`](../../guest/src/bin/rmdir.rs)、[`rm.rs`](../../guest/src/bin/rm.rs)、[`mv.rs`](../../guest/src/bin/mv.rs)、実時刻を出す[`date.rs`](../../guest/src/bin/date.rs)、指定した秒数だけ待つ[`sleep.rs`](../../guest/src/bin/sleep.rs)、process一覧を出す[`ps.rs`](../../guest/src/bin/ps.rs)、先頭の行だけを出す[`head/main.rs`](../../guest/src/bin/head/main.rs)です。
 `wc`は引数のfile（なければstdin）の行数、単語数、byte数の合計を1行で出します。単語はfileの境界をまたがないため、合計はfileごとの数の和です。数え方は[`count.rs`](../../guest/src/bin/wc/count.rs)へ分けてあり、`syntax.rs`と同じくhost上の`cargo test -p minios-guest --lib`が検査します。
+`head [-n lines] [file...]`は引数のfile（なければstdin）の先頭`lines`行（既定は10行）を出し、fileが2個以上なら各fileの前に`==> 名前 <==`の見出しを付けます。必要な行を出したら残りは読みません。引数の読み方と行の切り出しは[`lines.rs`](../../guest/src/bin/head/lines.rs)へ分けてあり、これも`cargo test -p minios-guest --lib`が検査します。
 file操作のtoolはそれぞれ`readdir`、`mkdir`、`rmdir`、`unlink`、`rename`を1回ずつ呼ぶだけの薄いprogramで、`ls`はdirectoryの名前に`/`を付けます。
 `ls -l`は`DirEnt`の`size`と`mtime`から`- 18 1980-01-01 00:00 HELLO.TXT`の形の行を作り、fileを指す引数には`stat`の値を使います。
 `"…"`か`'…'`で囲んだ語は、中の空白や`|`、`<`、`>`を文字として含む1語になるため、LFNの`"my notes.txt"`のような名前もtoolへ渡せます。
@@ -171,6 +172,17 @@ pipeのEOFは全processのfd tableからwrite端が消えたときに決まる�
 一つでも残っていれば、読み手のchildは書き手が終了してもEOFを得られず、shellの`waitpid`とともに止まります。
 shellは退避したconsole、pipeの両端、redirect先のfdへclose-on-execの印を立てるため、childへ渡るのは手順1から3で付け替えたfd 0、1、2だけです。
 印がなければ、書き手のchildは次段へのpipeのread端も3以上のfdで継承し、読み手が先に終了しても自分のread端が残るため`EPIPE`を受け取れません。
+
+読み手が先に終わる例が`head`です。
+`cat DOCS/LINES.TXT | head -n 2`では、`head`は2行を書いた時点で残りを読まずに終了します。
+`LINES.TXT`は900 byteあり、pipeの容量（256 byte）に`head`が1回のreadで受け取る量（最大256 byte）を足しても収まりません。
+このため`cat`は書き終える前に、満杯のpipeでblockするか、`head`の終了後の`write`で`EPIPE`を受け取ります。
+blockしていた場合も、`head`の終了で`wake_on_exit`が`cat`を起こし、やり直した`write`が`EPIPE`になります。
+Unixではこの書き手を`SIGPIPE`の既定動作が終わらせますが、MiniOSにはsignalがありません。
+代わりにguest libraryの`print!`系macroと`io::write_stdout`が、`EPIPE`を受け取るとpanicせずに`BROKEN_PIPE_EXIT`で静かに終了します。
+値の141は、Unixのshellが`SIGPIPE`で終わったprocessへ付ける128+13に合わせています。
+`cat`もstdoutへは`io::write_stdout`で書くため、stderrへpanicの内容を出さずに141で終わります。
+pipelineの終了statusは最後のcommandの終了codeなので、続けて`echo $?`を実行すると`head`の`0`が出ます。
 
 全員を起動してから、shellは起動順にpidを`waitpid`し、最後のcommandの終了codeを覚えます。
 前段が後段より先に終わるとは限りませんが、終了したprocessの記録は台帳に残るため、順に待てば全員を回収できます。
@@ -282,6 +294,12 @@ wc HELLO.TXT DOCS/NOTE.TXT
 echo a b c | cat | wc
 echo a b c | cat | cat | cat | cat | cat | wc
 echo a | cat | cat | cat | cat | cat | cat | wc
+head -n 2 DOCS/LINES.TXT
+head < HELLO.TXT
+head -n 1 HELLO.TXT DOCS/NOTE.TXT
+cat DOCS/LINES.TXT | head -n 2; echo $?
+ls -l DOCS BIN | head -n 1
+head -n x
 echo saved > notes.backup
 cat notes.backup
 echo "quoted words" > "my notes.txt"
@@ -321,10 +339,14 @@ sleep 5 & kill $!; wait $!; echo $?
 nosuch
 ```
 
-標準出力には`hello world`、`hello from virtio`、`1 3 18`、`redirected`、`ls -l`の3行、`1 3 18`、`1 3 6`、`1 3 6`、`saved`、`quoted words`、`a | b`が順に届き、日本語の名前で作った`メモ.txt`を含むrootの一覧と`こんにちは`、続いて`pwd`の`/work`、作業directoryを一覧する`ls`の`saved.notes`、`saved`、`cd ..`の後の`pwd`の`/`、片付け後の`ls`が出すrootの一覧、`rm`の終了statusを出す`echo $?`の`1`、`yes`、`a`、`b`、`a;b && c $?`、backgroundの`sleep`より先に終わる`now`、killした`sleep`の終了code`75`が届きます。
-標準エラーには、8段のpipelineへの`sh: too many commands in a pipeline (max 7)`、閉じていない引用符への`sh: unterminated quote`、257 byteの行への`sh: line too long (max 256 bytes)`、存在しないdirectoryへの`sh: cd: nosuchdir: cannot change directory (errno -2)`、`rm nosuch.txt`の`rm: nosuch.txt: cannot remove (errno -2)`（終了code 1）、`cd / &`への`sh: cd: built-in commands cannot run in the background`、`sh: nosuch: not found (errno -2)`が届きます。
+標準出力には`hello world`、`hello from virtio`、`1 3 18`、`redirected`、`ls -l`の3行、`1 3 18`、`2 6 35`、`1 3 6`、`1 3 6`が順に届きます。
+続いて`head`が出す`line 001`と`line 002`、`hello from virtio`、見出しを付けた`hello from virtio`と`note inside docs`、pipelineの`head`が出す`line 001`と`line 002`、`echo $?`の`0`、`ls -l DOCS BIN`の1行目が届きます。
+その後に`saved`、`quoted words`、`a | b`が順に届き、日本語の名前で作った`メモ.txt`を含むrootの一覧と`こんにちは`、続いて`pwd`の`/work`、作業directoryを一覧する`ls`の`saved.notes`、`saved`、`cd ..`の後の`pwd`の`/`、片付け後の`ls`が出すrootの一覧、`rm`の終了statusを出す`echo $?`の`1`、`yes`、`a`、`b`、`a;b && c $?`、backgroundの`sleep`より先に終わる`now`、killした`sleep`の終了code`75`が届きます。
+標準エラーには、8段のpipelineへの`sh: too many commands in a pipeline (max 7)`、`head -n x`への`usage: head [-n lines] [file...]`（終了code 2）、閉じていない引用符への`sh: unterminated quote`、257 byteの行への`sh: line too long (max 256 bytes)`、存在しないdirectoryへの`sh: cd: nosuchdir: cannot change directory (errno -2)`、`rm nosuch.txt`の`rm: nosuch.txt: cannot remove (errno -2)`（終了code 1）、`cd / &`への`sh: cd: built-in commands cannot run in the background`、`sh: nosuch: not found (errno -2)`が届きます。
 pipelineでconsoleへ書くのは最後のcommandだけで、そのcommandは前段が全員終了してwrite端が消えた後にEOFを読んでから出力します。
 このため前段のExit frameは必ず最後のcommandの出力より前に並び、harnessはframe列を完全一致で照合できます。
+前段より先に終わる`head`では順序が逆になり、`head`の出力とExit frameの後に、`EPIPE`を受け取った書き手の終了code 141のExit frameが並びます。
+書き手は`head`のread端が消えた後にしか`EPIPE`を受け取れないため、この順序も2 hartで変わりません。
 EOFを読んだshellは0で終了します。
 
 `cargo xtask run`は従来どおりkernel shellを起動します。
@@ -364,6 +386,7 @@ secondary hartもschedulerへ参加するため、pipelineの各commandやbackgr
 - `exec`の中で旧imageを`destroy`する：trap窓では旧page tableが`satp`に載っているため、解放はrun loopがkernel `satp`へ戻った後に行います。
 - pipelineでshellのwrite端を残す：`spawn`の後にfd 1をconsoleへ戻さないと、shellがwrite端を持ち続けるため、読み手のchildはEOFを得られません。
 - 継承したfdのoffsetが共有されると考える：fd tableはsnapshotのcopyであり、共有されるのはpipe端のbufferだけです。
+- pipelineの書き手で`write`の`EPIPE`を`unwrap`する：読み手が先に終わると、panicの内容がstderrへ出て70で終わります。stdoutへは`print!`系macroか`io::write_stdout`で書きます。
 
 ## 演習
 
@@ -373,6 +396,10 @@ secondary hartもschedulerへ参加するため、pipelineの各commandやbackgr
 [`guest/src/bin/file_exec.rs`](../../guest/src/bin/file_exec.rs)を変え、`DOCS/NOTE.TXT`を`open`してから`DOCS/FDCHILD.ELF`へ`exec`させてください。
 `exec`がfd tableを引き継ぐなら、差し替え後のimageはfd 3の先頭13 byteである`note inside d`をstdoutへ出して42で終了します。
 期待frame列と合わなくなるため`cargo xtask test file-exec`は失敗しますが、失敗時の診断に含まれる受信出力でこのstdout frameを確認できます。
+
+[`guest/src/bin/cat.rs`](../../guest/src/bin/cat.rs)の`io::write_stdout`を`io::write_all(STDOUT, ...)`へ戻したとき、`cargo xtask test user-shell`の`cat DOCS/LINES.TXT | head -n 2`のframe列がどう変わるかを予想してください。
+`write_all`は`EPIPE`を`Err`で返すだけで、`copy`の`?`と`main`の`unwrap`がそれをpanicへ変える点が手がかりです。
+予想をtestの失敗時の診断で確かめてから、`io::write_stdout`へ戻します。
 
 ## 次の章
 

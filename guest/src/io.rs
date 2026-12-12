@@ -4,12 +4,17 @@
 //! 書式化を何度もの`write_str`へ分けるため、`print!`は1回分を
 //! `PRINT_BUFFER_LEN` byteのstack bufferへ溜めてから`write`する。
 //! bufferに収まる出力は1 frameになる。
+//!
+//! 読み手が先に終わったpipeへの書き込み（`EPIPE`）では、`print!`系macroと
+//! [`write_stdout`]は何も出さずに[`BROKEN_PIPE_EXIT`]で終了する。Unixでは
+//! `SIGPIPE`の既定動作が書き手を終わらせるが、MiniOSにはsignalがないため、
+//! library側で同じ扱いにしている。
 
 use core::fmt::{self, Write};
 
-use minios_abi::syscall::{EIO, STDERR, STDOUT};
+use minios_abi::syscall::{EIO, EPIPE, STDERR, STDOUT};
 
-use crate::{Errno, Result, check, sys};
+use crate::{BROKEN_PIPE_EXIT, Errno, Result, check, sys};
 
 /// `print!` 1回分を溜めるstack bufferの長さ。超えた分は満杯ごとに`write`する。
 pub const PRINT_BUFFER_LEN: usize = 256;
@@ -34,17 +39,45 @@ pub fn write_all(fd: usize, mut bytes: &[u8]) -> Result<()> {
     }
 }
 
+/// 読み手のいないpipeへの書き込みなら、何も出さずに[`BROKEN_PIPE_EXIT`]で終了する。
+fn exit_if_broken_pipe(error: Errno) {
+    if error == Errno(EPIPE) {
+        crate::process::exit(BROKEN_PIPE_EXIT);
+    }
+}
+
+/// stdoutへ`bytes`を全部書く。読み手のいないpipe（`EPIPE`）なら、panicせずに
+/// [`BROKEN_PIPE_EXIT`]で静かに終了する。それ以外の失敗は`Err`で返す。
+/// [`write_all`]と同じく、空の`bytes`も`write`を1回呼ぶ。
+pub fn write_stdout(bytes: &[u8]) -> Result<()> {
+    write_all(STDOUT, bytes).inspect_err(|&error| exit_if_broken_pipe(error))
+}
+
 struct LineBuffer {
     fd: usize,
     len: usize,
     bytes: [u8; PRINT_BUFFER_LEN],
+    /// 失敗した`write`のerrno。`fmt::Error`は理由を運べないため、ここへ残す。
+    failed: Option<Errno>,
 }
 
 impl LineBuffer {
+    fn new(fd: usize) -> Self {
+        Self {
+            fd,
+            len: 0,
+            bytes: [0; PRINT_BUFFER_LEN],
+            failed: None,
+        }
+    }
+
     fn flush(&mut self) -> fmt::Result {
         let pending = self.len;
         self.len = 0;
-        write_all(self.fd, &self.bytes[..pending]).map_err(|_| fmt::Error)
+        write_all(self.fd, &self.bytes[..pending]).map_err(|error| {
+            self.failed = Some(error);
+            fmt::Error
+        })
     }
 }
 
@@ -65,16 +98,15 @@ impl Write for LineBuffer {
 
 #[doc(hidden)]
 pub fn _print(fd: usize, args: fmt::Arguments<'_>) {
-    let mut buffer = LineBuffer {
-        fd,
-        len: 0,
-        bytes: [0; PRINT_BUFFER_LEN],
-    };
+    let mut buffer = LineBuffer::new(fd);
     if buffer
         .write_fmt(args)
         .and_then(|()| buffer.flush())
         .is_err()
     {
+        if let Some(error) = buffer.failed {
+            exit_if_broken_pipe(error);
+        }
         panic!("print failed");
     }
 }
@@ -90,11 +122,7 @@ pub fn _report_panic(info: &core::panic::PanicInfo<'_>) {
     if REPORTED.swap(true, Ordering::Relaxed) {
         return;
     }
-    let mut buffer = LineBuffer {
-        fd: STDERR,
-        len: 0,
-        bytes: [0; PRINT_BUFFER_LEN],
-    };
+    let mut buffer = LineBuffer::new(STDERR);
     let _ = writeln!(buffer, "{info}").and_then(|()| buffer.flush());
 }
 
@@ -103,7 +131,8 @@ pub const _STDOUT: usize = STDOUT;
 #[doc(hidden)]
 pub const _STDERR: usize = STDERR;
 
-/// stdoutへ書式化して書く。失敗はpanic（終了code70）になる。
+/// stdoutへ書式化して書く。読み手のいないpipeへは`BROKEN_PIPE_EXIT`（141）で
+/// 静かに終了し、それ以外の失敗はpanic（終了code70）になる。
 #[macro_export]
 macro_rules! print {
     ($($arg:tt)*) => {

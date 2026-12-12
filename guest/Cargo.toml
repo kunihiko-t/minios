@@ -243,6 +243,13 @@ bench = false
 doctest = false
 
 [[bin]]
+name = "minios-guest-head"
+path = "src/bin/head/main.rs"
+test = false
+bench = false
+doctest = false
+
+[[bin]]
 name = "minios-guest-echo"
 path = "src/bin/echo.rs"
 test = false

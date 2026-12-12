@@ -654,15 +654,19 @@ pub fn run_kernel() -> Result<(), QemuError> {
     }
 }
 
-/// user shellの`BIN/`へ置く`SHELL_TOOLS`の全toolを`(disk上のpath, ELF)`で返す。
+/// user shellのdiskへ置くfileを`(disk上のpath, 中身)`で返す。`BIN/`には
+/// `SHELL_TOOLS`の全toolのELFを、`DOCS/`には`head`で先頭だけを読む
+/// 100行の`LINES.TXT`を置く。
 fn shell_tool_files() -> Result<Vec<(&'static str, Vec<u8>)>, QemuError> {
-    crate::guest::SHELL_TOOLS
+    let mut files = crate::guest::SHELL_TOOLS
         .iter()
         .map(|&(path, bin)| Ok((path, built_bin_elf_bytes(bin)?)))
-        .collect()
+        .collect::<Result<Vec<_>, QemuError>>()?;
+    files.push(("DOCS/LINES.TXT", crate::disk::lines_txt()));
+    Ok(files)
 }
 
-/// user shellの`BIN/`へ`SHELL_TOOLS`の全toolを置いたdisk imageを作る。
+/// user shellの`BIN/`へ`SHELL_TOOLS`の全toolを、`DOCS/`へ`LINES.TXT`を置いたdisk imageを作る。
 /// `persist`が`Some(path)`なら、そのpathのimageを使うか新しく作り、終了後も
 /// 残す。無ければtemp dirへ作り、終了時に消す。`cargo xtask sh`とuser-shell
 /// 検査が同じ中身のimageを使う。
@@ -2210,7 +2214,7 @@ const USER_SHELL_LAST_LINE_OVER_LIMIT: [u8; USER_SHELL_LINE_MAX + 1] =
 
 /// user-shell検査でshellへ送るscript。Stdin frame 1個ずつの中身で、
 /// 1 frameに2行を詰めた場合と、1行を2 frameへ分けた場合を含める。
-const USER_SHELL_SCRIPT: [&[u8]; 49] = [
+const USER_SHELL_SCRIPT: [&[u8]; 55] = [
     b"echo hello world\ncat HELLO.TXT\n",
     b"cat HELLO",
     b".TXT | wc\n",
@@ -2227,6 +2231,17 @@ const USER_SHELL_SCRIPT: [&[u8]; 49] = [
     // shellを含めprocess tableの上限8個ちょうどを使う7段と、8段の拒否。
     b"echo a b c | cat | cat | cat | cat | cat | wc\n",
     b"echo a | cat | cat | cat | cat | cat | cat | wc\n",
+    // `head`は先頭の行だけを出す（既定は10行）。file引数が複数なら見出しを付ける。
+    b"head -n 2 DOCS/LINES.TXT\n",
+    b"head < HELLO.TXT\n",
+    b"head -n 1 HELLO.TXT DOCS/NOTE.TXT\n",
+    // 読み手の`head`が2行を出して先に終わると、書き手の`cat`は次の`write`で
+    // `EPIPE`を受け取り、何も出さずに141で終わる。pipelineの終了statusは最後の`head`の0。
+    b"cat DOCS/LINES.TXT | head -n 2; echo $?\n",
+    // `println!`で書く`ls`も同じく141で終わる。`ls -l DOCS BIN`の出力は628 byteで、
+    // pipeの容量と`head`が1回のreadで受け取る量の和（512 byte）より長い。
+    b"ls -l DOCS BIN | head -n 1\n",
+    b"head -n x\n",
     // 8.3へ正規化できない名前はLFNで作られ、同じ名前で読み戻せる。
     b"echo saved > notes.backup\n",
     b"cat notes.backup\n",
@@ -2308,6 +2323,9 @@ fn user_shell_stdin() -> Vec<u8> {
 /// から出力するが、EOFは前段が全員終了してwrite端が消えた後にしか来ない。
 /// このため前段のExitは必ず最後のcommandの出力より前に並ぶ。Exit frameは
 /// pidを含まず全員0で終わるので、前段同士の終了順はframe列に現れない。
+/// `head`のように前段より先に終わる読み手では、前段の書き手は読み手の
+/// read端が消えた後にしか`EPIPE`を受け取れないため、読み手のExitが書き手の
+/// Exit（141）より前に並ぶ。
 /// これらにより、並行に走るpipelineでもframe列はexact照合できる。
 fn user_shell_expected_frames() -> Vec<Vec<u8>> {
     let stdout = |text: &[u8]| control_frame(FrameKind::Stdout, text);
@@ -2363,6 +2381,32 @@ fn user_shell_expected_frames() -> Vec<Vec<u8>> {
             FrameKind::Stderr,
             b"sh: too many commands in a pipeline (max 7)\n",
         ),
+        // head -n 2 DOCS/LINES.TXT
+        stdout(b"line 001\nline 002\n"),
+        exit(),
+        // head < HELLO.TXT：10行に満たない入力はEOFまで出す。
+        stdout(crate::disk::HELLO_TXT),
+        exit(),
+        // head -n 1 HELLO.TXT DOCS/NOTE.TXT：fileごとに見出しを付ける。
+        stdout(b"==> HELLO.TXT <==\n"),
+        stdout(crate::disk::HELLO_TXT),
+        stdout(b"\n==> DOCS/NOTE.TXT <==\n"),
+        stdout(crate::disk::NOTE_TXT),
+        exit(),
+        // cat DOCS/LINES.TXT | head -n 2; echo $?：`head`のExitの後に、
+        // `EPIPE`を受け取った`cat`が141で終わる。`$?`は`head`の0。
+        stdout(b"line 001\nline 002\n"),
+        exit(),
+        control_frame(FrameKind::Exit, &141u32.to_le_bytes()),
+        stdout(b"0\n"),
+        exit(),
+        // ls -l DOCS BIN | head -n 1：`println!`の`EPIPE`でも`ls`は141で終わる。
+        stdout(b"-       17 1980-01-01 00:00 NOTE.TXT\n"),
+        exit(),
+        control_frame(FrameKind::Exit, &141u32.to_le_bytes()),
+        // head -n x：読めない行数は使い方を出して2で終わる。
+        control_frame(FrameKind::Stderr, b"usage: head [-n lines] [file...]\n"),
+        control_frame(FrameKind::Exit, &2u32.to_le_bytes()),
         // echo saved > notes.backup
         exit(),
         // cat notes.backup
