@@ -664,7 +664,7 @@ pub fn run_kernel() -> Result<(), QemuError> {
 }
 
 /// user shellのdiskへ置くfileを`(disk上のpath, 中身)`で返す。`BIN/`には
-/// `SHELL_TOOLS`の全toolのELFを、`DOCS/`には`head`で先頭だけを読む
+/// `SHELL_TOOLS`の全toolのELFを、`DOCS/`には`head`と`tail`で先頭と末尾だけを読む
 /// 100行の`LINES.TXT`と、`sh`で実行するscriptの`DEMO.SH`を置く。
 fn shell_tool_files() -> Result<Vec<(&'static str, Vec<u8>)>, QemuError> {
     let mut files = crate::guest::SHELL_TOOLS
@@ -2246,7 +2246,7 @@ const USER_SHELL_LAST_LINE_OVER_LIMIT: [u8; USER_SHELL_LINE_MAX + 1] =
 
 /// user-shell検査でshellへ送るscript。Stdin frame 1個ずつの中身で、
 /// 1 frameに2行を詰めた場合と、1行を2 frameへ分けた場合を含める。
-const USER_SHELL_SCRIPT: [&[u8]; 87] = [
+const USER_SHELL_SCRIPT: [&[u8]; 90] = [
     b"echo hello world\ncat HELLO.TXT\n",
     b"cat HELLO",
     b".TXT | wc\n",
@@ -2274,6 +2274,13 @@ const USER_SHELL_SCRIPT: [&[u8]; 87] = [
     // pipeの容量と`head`が1回のreadで受け取る量の和（512 byte）より長い。
     b"ls -l DOCS BIN | head -n 1\n",
     b"head -n x\n",
+    // `tail`は最後の行だけを出す（既定は10行）。最後の行は入力の終わりまで決まらないため、
+    // 900 byteの`LINES.TXT`もEOFまで読み、読みながら前の行を捨てる。pipelineでは前段の
+    // 書き手が終わってEOFが届いてから書く。開けないfileがあれば最後に1で終わり、
+    // 出す行が無い`-n 0`は長さ0のStdout frameも書かない。
+    b"tail DOCS/LINES.TXT; cat DOCS/LINES.TXT | tail -n 2\n",
+    b"tail -n 1 DOCS/LINES.TXT DOCS/NOTE.TXT nosuch.txt; echo $?\n",
+    b"tail -n 0 HELLO.TXT; tail -n\n",
     // `grep`はpatternを含む行を出す。複数fileなら`名前:`を付け、`-v`は含まない行を選ぶ。
     // 1行ずつ書くため、前段の終了とframeの順が揺れないよう`grep`をpipelineの先頭に置く。
     b"grep note DOCS/NOTE.TXT\n",
@@ -2489,6 +2496,34 @@ fn user_shell_expected_frames() -> Vec<Vec<u8>> {
         control_frame(FrameKind::Exit, &141u32.to_le_bytes()),
         // head -n x：読めない行数は使い方を出して2で終わる。
         control_frame(FrameKind::Stderr, b"usage: head [-n lines] [file...]\n"),
+        control_frame(FrameKind::Exit, &2u32.to_le_bytes()),
+        // tail DOCS/LINES.TXT：既定の10行を1回で書く。
+        stdout(
+            b"line 091\nline 092\nline 093\nline 094\nline 095\n\
+              line 096\nline 097\nline 098\nline 099\nline 100\n",
+        ),
+        exit(),
+        // cat DOCS/LINES.TXT | tail -n 2：`tail`はEOFを待って書くため、`cat`のExitが先に届く。
+        exit(),
+        stdout(b"line 099\nline 100\n"),
+        exit(),
+        // tail -n 1 DOCS/LINES.TXT DOCS/NOTE.TXT nosuch.txt; echo $?：開けたfileごとに
+        // 見出しを付け、開けないfileはstderrへ出して1で終わる。
+        stdout(b"==> DOCS/LINES.TXT <==\n"),
+        stdout(b"line 100\n"),
+        stdout(b"\n==> DOCS/NOTE.TXT <==\n"),
+        stdout(crate::disk::NOTE_TXT),
+        control_frame(
+            FrameKind::Stderr,
+            b"tail: nosuch.txt: cannot open (errno -2)\n",
+        ),
+        control_frame(FrameKind::Exit, &1u32.to_le_bytes()),
+        stdout(b"1\n"),
+        exit(),
+        // tail -n 0 HELLO.TXT：出す行が無ければ何も書かずに0で終わる。
+        exit(),
+        // tail -n：行数が無ければ使い方を出して2で終わる。
+        control_frame(FrameKind::Stderr, b"usage: tail [-n lines] [file...]\n"),
         control_frame(FrameKind::Exit, &2u32.to_le_bytes()),
         // grep note DOCS/NOTE.TXT
         stdout(crate::disk::NOTE_TXT),
