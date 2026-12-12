@@ -333,7 +333,9 @@ impl<const WORDS: usize> FrameSource for FrameAllocator<WORDS> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameAllocator, FrameError, FrameStats, PhysFrame, advance_allocator_id};
+    use super::{
+        FrameAllocator, FrameError, FrameSource, FrameStats, PhysFrame, advance_allocator_id,
+    };
 
     fn allocator_fixture<const WORDS: usize>(
         base: usize,
@@ -492,6 +494,36 @@ mod tests {
         assert!(!allocator.allocate_contiguous(&mut frames));
         assert!(frames.iter().all(Option::is_none));
         assert_eq!(allocator.stats(), before);
+    }
+
+    // Catches requiring a run longer than the request: a hole of exactly the
+    // requested length is the first run that fits and must be taken.
+    #[test]
+    fn allocate_contiguous_takes_a_hole_of_exactly_the_requested_length() {
+        let mut allocator = allocator_fixture::<1>(0x4000, 0xc000).unwrap();
+        let _low = allocator.allocate_at(0x4000).unwrap();
+        let _split = allocator.allocate_at(0x7000).unwrap();
+        let mut frames = [const { None }; 2];
+
+        // 0x5000..0x7000の2枚は要求とちょうど同じ長さで、0x8000からの
+        // 4枚より手前にある。
+        assert!(allocator.allocate_contiguous(&mut frames));
+        let starts: [usize; 2] = core::array::from_fn(|i| frames[i].as_ref().unwrap().start());
+        assert_eq!(starts, [0x5000, 0x6000]);
+        assert_eq!(allocator.stats().allocated, 4);
+    }
+
+    // Catches the FrameSource impl dropping allocate_at: a caller holding
+    // the allocator as `dyn FrameSource` must still claim the exact frame
+    // it names.
+    #[test]
+    fn frame_source_allocate_at_reaches_the_allocator() {
+        let mut allocator = allocator_fixture::<1>(0x4000, 0x8000).unwrap();
+        let source: &mut dyn FrameSource = &mut allocator;
+
+        assert_eq!(source.allocate_at(0x6000).unwrap().start(), 0x6000);
+        assert!(source.allocate_at(0x6000).is_none());
+        assert_eq!(allocator.stats().allocated, 1);
     }
 
     #[test]
