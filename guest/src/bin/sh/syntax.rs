@@ -1259,6 +1259,25 @@ mod tests {
         );
     }
 
+    // Catches a closing quote that does not end the quoted part: a connector
+    // after it splits the line again, while the other quote character inside
+    // the quotes stays plain text.
+    #[test]
+    fn connectors_after_a_closing_quote_split_the_list() {
+        assert_eq!(
+            segments("echo \"a;b\"; echo 'c|d' || e"),
+            vec![
+                ("echo \"a;b\"", Some(Connector::Then)),
+                (" echo 'c|d' ", Some(Connector::Or)),
+                (" e", None),
+            ]
+        );
+        assert_eq!(
+            segments("echo \"it's; fine\" && x"),
+            vec![("echo \"it's; fine\" ", Some(Connector::And)), (" x", None)]
+        );
+    }
+
     // Catches a `#` inside a word or inside quotes starting a comment, or a
     // comment after an operator being kept as a command.
     #[test]

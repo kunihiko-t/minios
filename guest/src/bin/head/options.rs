@@ -47,6 +47,15 @@ mod tests {
         assert_eq!(parse_options(&[b"-n", b"0"]), Ok((0, 2)));
     }
 
+    // Catches any first word being read as `-n`: with two or more file
+    // names and no flag, every word stays a file name, even one that looks
+    // like a count.
+    #[test]
+    fn several_file_names_without_a_flag_keep_the_default_count() {
+        assert_eq!(parse_options(&[b"A.TXT", b"B.TXT"]), Ok((DEFAULT_LINES, 0)));
+        assert_eq!(parse_options(&[b"A.TXT", b"3"]), Ok((DEFAULT_LINES, 0)));
+    }
+
     #[test]
     fn options_reject_a_missing_or_malformed_count() {
         assert_eq!(parse_options(&[b"-n"]), Err(Usage));
