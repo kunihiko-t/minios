@@ -329,3 +329,117 @@ fn renaming_to_a_long_name_that_needs_two_new_clusters_keeps_the_file() {
     assert_eq!(fs.read_range(&renamed, 0, &mut data), Ok(7));
     assert_eq!(&data, b"keep me");
 }
+
+// Catches the reservation counting one slot too many: a name of two LFN
+// records and its alias need three slots, so with two left in root the
+// alias must go to the start of a newly linked cluster.
+#[test]
+fn a_long_entry_one_slot_larger_than_the_free_tail_links_a_cluster() {
+    let mut fs = mounted_writable_fixture();
+    leave_two_root_slots(&mut fs, "");
+    let desc = fs.create_file("long name twenty").unwrap();
+    assert_eq!((desc.dir_cluster, desc.dir_index), (3, 0));
+    let listed = names(&mut fs, "");
+    assert_eq!(listed.len(), 15);
+    assert_eq!(listed.last().map(String::as_str), Some("long name twenty"));
+}
+
+// Catches the end marker not following an append: a record left behind
+// after the old end marker must stay hidden, so the slot right after the
+// new records is cleared.
+#[test]
+fn an_append_clears_the_slot_after_its_records() {
+    let mut sectors = writable_sectors();
+    // rootの終端印はslot 2。2 slotの名前はslot 2と3へ入り、slot 4が次の終端になる。
+    write_directory_entry(&mut sectors[2].1, 4, b"STALE   TXT", 0x20, 0, 0);
+    let mut fs = Fat32::mount(MemoryReader::with_sectors(sectors)).unwrap();
+    fs.create_file("long name").unwrap();
+    assert_eq!(names(&mut fs, ""), ["HELLO.TXT", "SUBDIR", "long name"]);
+    assert_eq!(sector_of(&fs, 33)[4 * 32], 0x00);
+}
+
+// Catches stale records in the directory's next cluster surfacing when an
+// append ends exactly at a cluster boundary: the next cluster of the chain
+// becomes the end of the directory and is cleared.
+#[test]
+fn an_append_that_fills_a_cluster_clears_the_next_cluster() {
+    let mut sectors = writable_sectors();
+    // rootをcluster 2 → 3のchainにし、cluster 3（lba 34）へ古いrecordを残す。
+    write_fat_entry(&mut sectors[1].1, 2, 3);
+    write_fat_entry(&mut sectors[1].1, 3, 0x0fff_ffff);
+    write_directory_entry(&mut sectors[3].1, 0, b"STALE   TXT", 0x20, 0, 0);
+    let mut fs = Fat32::mount(MemoryReader::with_sectors(sectors)).unwrap();
+    leave_two_root_slots(&mut fs, "");
+    fs.create_file("long name").unwrap();
+    let listed = names(&mut fs, "");
+    assert_eq!(listed.len(), 15);
+    assert!(!listed.iter().any(|name| name == "STALE.TXT"));
+    assert!(sector_of(&fs, 34).iter().all(|&byte| byte == 0));
+}
+
+/// 1 clusterが2 sector（32 slot）のvolume。`fat_count=1`、`fat_sectors=1`で
+/// data領域はlba 33から始まり、cluster `n`はlba `33 + 2 * (n - 2)`からの
+/// 2 sectorである。rootはcluster 2（lba 33と34）の1 clusterだけを持つ。
+fn mounted_two_sector_cluster_fixture(
+    first: [u8; 512],
+    second: [u8; 512],
+) -> Fat32<MemoryReader<4>> {
+    let mut boot = valid_boot_sector();
+    boot[13] = 2;
+    boot[16] = 1;
+    write_u32(&mut boot, 36, 1);
+    write_u32(&mut boot, 32, 33 + 2 * 65_600);
+    let mut fat = [0; 512];
+    write_fat_entry(&mut fat, 2, 0x0fff_ffff);
+    Fat32::mount(MemoryReader::with_sectors([
+        (0, boot),
+        (32, fat),
+        (33, first),
+        (34, second),
+    ]))
+    .unwrap()
+}
+
+/// `count`個の8.3名（`E00.TXT`から）を`sector`のslot 0から並べる。
+fn short_entries(count: usize) -> [u8; 512] {
+    let mut sector = [0; 512];
+    for index in 0..count {
+        let mut name = *b"E00     TXT";
+        name[1] = b'0' + (index / 10) as u8;
+        name[2] = b'0' + (index % 10) as u8;
+        write_directory_entry(&mut sector, index, &name, 0x20, 0, 0);
+    }
+    sector
+}
+
+// Catches the end marker being kept in the wrong place when records end at
+// a sector boundary inside a cluster: the next sector of the same cluster
+// becomes the end of the directory and is cleared, and the sector that
+// holds the new records keeps every earlier entry.
+#[test]
+fn an_append_that_fills_a_sector_clears_the_next_sector_of_the_cluster() {
+    let mut second = [0; 512];
+    write_directory_entry(&mut second, 0, b"STALE   TXT", 0x20, 0, 0);
+    let mut fs = mounted_two_sector_cluster_fixture(short_entries(14), second);
+    let desc = fs.create_file("long name").unwrap();
+    assert_eq!((desc.dir_cluster, desc.dir_index), (2, 15));
+    let listed = names(&mut fs, "");
+    assert_eq!(listed.len(), 15);
+    assert_eq!(listed[0], "E00.TXT");
+    assert_eq!(listed.last().map(String::as_str), Some("long name"));
+    assert!(sector_of(&fs, 34).iter().all(|&byte| byte == 0));
+}
+
+// Catches the free slot being located by the wrong index in a cluster of
+// several sectors: an end marker at the start of the second sector is
+// slot 16, so the new records go after the sixteen existing entries.
+#[test]
+fn an_end_marker_in_a_later_sector_of_the_cluster_is_found_by_its_slot() {
+    let mut fs = mounted_two_sector_cluster_fixture(short_entries(16), [0; 512]);
+    let desc = fs.create_file("long name").unwrap();
+    assert_eq!((desc.dir_cluster, desc.dir_index), (2, 17));
+    let listed = names(&mut fs, "");
+    assert_eq!(listed.len(), 17);
+    assert_eq!(listed[0], "E00.TXT");
+    assert_eq!(listed.last().map(String::as_str), Some("long name"));
+}

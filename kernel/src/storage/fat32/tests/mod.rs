@@ -8,6 +8,7 @@ use std::{string::String, vec::Vec};
 mod case;
 mod dir;
 mod lfn;
+mod parse;
 mod read;
 mod rename;
 mod stamp;
