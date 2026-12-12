@@ -36,6 +36,11 @@ mod head_lines;
 #[path = "bin/grep/select.rs"]
 mod grep_select;
 
+// `cp`（`CP.ELF`）の複製先と一時fileのpathの組み立て方。binの`mod paths`をhost上で検査する。
+#[cfg(test)]
+#[path = "bin/cp/paths.rs"]
+mod cp_paths;
+
 use core::{ffi::CStr, iter::FusedIterator};
 
 /// panic時の終了code。全sample guestが失敗時に使う値と同じ。

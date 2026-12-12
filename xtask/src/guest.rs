@@ -54,6 +54,7 @@ pub const GUEST_MKDIR: &str = "minios-guest-mkdir";
 pub const GUEST_RMDIR: &str = "minios-guest-rmdir";
 pub const GUEST_RM: &str = "minios-guest-rm";
 pub const GUEST_MV: &str = "minios-guest-mv";
+pub const GUEST_CP: &str = "minios-guest-cp";
 pub const GUEST_DATE: &str = "minios-guest-date";
 pub const GUEST_SLEEP: &str = "minios-guest-sleep";
 pub const GUEST_PS: &str = "minios-guest-ps";
@@ -61,7 +62,7 @@ pub const GUEST_HEAD: &str = "minios-guest-head";
 pub const GUEST_GREP: &str = "minios-guest-grep";
 /// user shellの`BIN/`へ置くtool。`(disk上のpath, guest bin名)`。shell自身も
 /// `BIN/SH.ELF`として置き、`sh FILE`でscriptを実行できるようにする。
-pub const SHELL_TOOLS: [(&str, &str); 14] = [
+pub const SHELL_TOOLS: [(&str, &str); 15] = [
     ("BIN/CAT.ELF", GUEST_CAT),
     ("BIN/WC.ELF", GUEST_WC),
     ("BIN/ECHO.ELF", GUEST_ECHO),
@@ -70,6 +71,7 @@ pub const SHELL_TOOLS: [(&str, &str); 14] = [
     ("BIN/RMDIR.ELF", GUEST_RMDIR),
     ("BIN/RM.ELF", GUEST_RM),
     ("BIN/MV.ELF", GUEST_MV),
+    ("BIN/CP.ELF", GUEST_CP),
     ("BIN/DATE.ELF", GUEST_DATE),
     ("BIN/SLEEP.ELF", GUEST_SLEEP),
     ("BIN/PS.ELF", GUEST_PS),

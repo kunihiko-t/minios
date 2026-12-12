@@ -2215,7 +2215,7 @@ const USER_SHELL_LAST_LINE_OVER_LIMIT: [u8; USER_SHELL_LINE_MAX + 1] =
 
 /// user-shell検査でshellへ送るscript。Stdin frame 1個ずつの中身で、
 /// 1 frameに2行を詰めた場合と、1行を2 frameへ分けた場合を含める。
-const USER_SHELL_SCRIPT: [&[u8]; 76] = [
+const USER_SHELL_SCRIPT: [&[u8]; 80] = [
     b"echo hello world\ncat HELLO.TXT\n",
     b"cat HELLO",
     b".TXT | wc\n",
@@ -2291,6 +2291,12 @@ const USER_SHELL_SCRIPT: [&[u8]; 76] = [
     b"ls\n",
     "cat メモ.txt\n".as_bytes(),
     "rm メモ.txt\n".as_bytes(),
+    // `cp`は内容を写し、既存のdirectoryへは同じ名前で写す。同じfileへの`cp`も、
+    // 一時fileへ写してから置き換えるため内容を失わない。
+    b"cp HELLO.TXT copy.txt; cp copy.txt ./copy.txt; cat copy.txt\n",
+    b"cp copy.txt DOCS; cat DOCS/copy.txt; rm copy.txt DOCS/copy.txt\n",
+    b"cp nosuch.txt copy.txt; echo $?\n",
+    b"cp\n",
     // file操作のtool。LFN名へのmoveと一覧、片付け後のrootを確かめる。
     // `cd`の後は相対pathも、spawnしたtoolのpathも作業directory基準になる。
     b"mkdir work\n",
@@ -2564,6 +2570,28 @@ fn user_shell_expected_frames() -> Vec<Vec<u8>> {
         exit(),
         // rm メモ.txt
         exit(),
+        // cp HELLO.TXT copy.txt; cp copy.txt ./copy.txt; cat copy.txt：同じfileへの
+        // `cp`の後も内容が残る。
+        exit(),
+        exit(),
+        stdout(b"hello from virtio\n"),
+        exit(),
+        // cp copy.txt DOCS; cat DOCS/copy.txt; rm copy.txt DOCS/copy.txt
+        exit(),
+        stdout(b"hello from virtio\n"),
+        exit(),
+        exit(),
+        // cp nosuch.txt copy.txt; echo $?：開けないfileは1で終わる。
+        control_frame(
+            FrameKind::Stderr,
+            b"cp: nosuch.txt: cannot open (errno -2)\n",
+        ),
+        control_frame(FrameKind::Exit, &1u32.to_le_bytes()),
+        stdout(b"1\n"),
+        exit(),
+        // cp：引数の数が違えば使い方を出して2で終わる。
+        control_frame(FrameKind::Stderr, b"usage: cp <from> <to>\n"),
+        control_frame(FrameKind::Exit, &2u32.to_le_bytes()),
         // mkdir work
         exit(),
         // mv notes.backup work/saved.notes
@@ -2583,7 +2611,7 @@ fn user_shell_expected_frames() -> Vec<Vec<u8>> {
         stdout(b"/\n"),
         // rmdir work
         exit(),
-        // ls：fixtureのentryと、scriptが作ったout.txtだけが残る。
+        // ls：fixtureのentryと、scriptが作ったout.txtだけが残る。`cp`の一時fileも残らない。
         stdout(b"HELLO.TXT\n"),
         stdout(b"DOCS/\n"),
         stdout(b"Long File Name.txt\n"),

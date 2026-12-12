@@ -296,6 +296,12 @@ name = "minios-guest-mv"
 path = "src/bin/mv.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "minios-guest-cp"
+path = "src/bin/cp/main.rs"
+test = false
+bench = false
 doctest = false
 
 [[bin]]
