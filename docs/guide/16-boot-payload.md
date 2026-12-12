@@ -19,8 +19,9 @@ payloadはカーネルが所有するコピーではなく、予約windowを借�
 [`BootPayload::from_reserved_window`](../../kernel/src/boot_payload.rs)は最初に固定長headerだけを読みます。
 headerの`total_len`が予約windowを超えないことを確認してから、その長さのbyte sliceを作ります。
 
-[`BootPayload::parse`](../../kernel/src/boot_payload.rs)は二段目でheader、manifest range、ELF range、paddingを検証します。
-`Manifest::parse`が成功し、ELF rangeが検証済みtotal rangeに収まった場合だけ、loaderへ渡すELF sliceを返します。
+二段目では、そのslice内でmanifest range、padding、ELF rangeを確かめます。
+`Manifest::parse`が成功し、v2の各imageの`elf=` rangeがELF領域に収まった場合だけ、loaderへ渡すELF sliceを返します。
+host testは同じ二段の検証を、予約windowの代わりにbyte sliceを受け取る[`BootPayload::parse`](../../kernel/src/boot_payload.rs)で行います。
 
 [`KernelMapPlan::with_payload_pages`](../../kernel/src/vm/kernel.rs)はpayload先頭から使用lengthを4 KiBへ切り上げます。
 そのpageだけを`U=0`かつread-onlyでidentity mapし、予約window全体やwritable mappingを作りません。
