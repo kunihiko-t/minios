@@ -8,8 +8,8 @@ MiniOSでは、OpenSBIが`a0/a1`で渡す起動引数、SBI呼び出しで使う
 ## BKL
 
 **Big Kernel Lock（BKL）**は、kernelの共有状態全体を一つで守るlockです。
-MiniOSは二つのhartでprocessを実行するとき、process table、file storage、network stackなどをticket lock一つで直列化します。
-user trap handlerが入口で取るため、syscallの処理は二つのhartで並行しませんが、U-modeの実行は並行します（[第24章](../guide/24-smp.md)）。
+MiniOSは複数のhartでprocessを実行するとき、process table、file storage、network stackなどをticket lock一つで直列化します。
+user trap handlerが入口で取るため、syscallの処理はhartの間で並行しませんが、U-modeの実行は並行します（[第24章](../guide/24-smp.md)）。
 
 ## BSS
 
@@ -30,8 +30,8 @@ MiniOSは起動時にこれを解析し、RAMの範囲、UARTのアドレス、t
 ## hart
 
 **ハート**は、RISC-Vで命令を独立して実行するハードウェアスレッドです。
-boot payloadを実行するとき、MiniOSはOpenSBIがkernelを起動したhartからSBI HSMで二つ目のhartを起こし、二つのhartでprocessを実行します。
-release gateは、QEMUを`-smp 1`と`-smp 2`の両方で起動して検査します（[第24章](../guide/24-smp.md)）。
+boot payloadを実行するとき、MiniOSはOpenSBIがkernelを起動したhartからSBI HSMで残りのhartを三つまで起こし、全てのhartでprocessを実行します。
+release gateは、QEMUを`-smp 1`と`-smp 2`の両方で起動して検査し、4 hartでの同時実行も`smp-four`で確かめます（[第24章](../guide/24-smp.md)）。
 
 ## IPI
 

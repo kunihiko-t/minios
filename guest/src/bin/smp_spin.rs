@@ -1,9 +1,10 @@
 //! MiniOSのmulti-hart scheduler検証用guest。
 //!
 //! boot以降の経過時間が`SPIN_MS`進むまでsyscallを挟まない計算を続け、
-//! "spin done\n"を出してexit(0)する。同じimageを二つ並べると、二つのhartが
-//! 一つずつを同時に実行し、kernelは`__run_user`中のhartが2に達したことを
-//! 観測する。経過時間は`clock`で読むため、1 hartなら倍の時間がかかる。
+//! "spin done\n"を出してexit(0)する。同じimageをhartの数だけ並べると、
+//! 各hartが一つずつを同時に実行し、kernelは`__run_user`中のhartの数が
+//! hartの数に達したことを観測する。終わりは`clock`で読む経過時間で決めるため、
+//! 1 hartで交互に実行しても、かかる時間はほとんど変わらない。
 
 #![no_std]
 #![no_main]
@@ -16,7 +17,7 @@ minios_guest::entry!(main);
 /// 遅れより十分長く、QEMU testの期限より十分短くする。
 const SPIN_MS: u64 = 400;
 /// `clock`を読む間隔。syscallはkernel lockを取るため、間を空けて
-/// 二つのhartがlockを奪い合わずにU-modeで並ぶようにする。
+/// hartどうしがlockを奪い合わずにU-modeで並ぶようにする。
 const ROUNDS_PER_CHECK: u32 = 50_000;
 
 fn main(_args: Args) -> i32 {

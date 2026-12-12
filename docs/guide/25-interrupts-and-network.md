@@ -125,7 +125,7 @@ dispatch loop（[`kernel/src/payload.rs`](../../kernel/src/payload.rs)の`schedu
 
 第24章のとおり、device割り込みはboot hartのcontextへ集めており、secondary hartは`sie.SEIE`を立てません。
 boot hartがU-modeでprocessを実行中に外部割り込みが入ると、`TrapAction::External`の分岐はclaimを済ませてから`wake_idle_hart`を呼びます。
-もう一方のhartがidleで眠っていればIPIで起き、loopの先頭でblock中のprocessを起こします。
+眠っているhartがあれば、その一つがIPIで起き、loopの先頭でblock中のprocessを起こします。
 
 ### virtio-netのqueue
 
@@ -330,7 +330,7 @@ markerの`irq-uart: ok`は、kernelがUARTの受信割り込みを1回以上clai
 - `virtio_net_hdr`を10 byteとして扱う：deviceは12 byteのheaderを書くため、ethernet frameが2 byteずれ、EtherTypeもaddressも読めなくなります。
 - 受信bufferをavail ringへ戻し忘れる：postした8個を使い切った時点で、deviceはframeを書く場所を失い、受信が止まります。
 - `drain_rx`のclosureの中で応答を送ろうとする：deviceを二重に借用することになり、Rustではcompileが通りません。stagingへ写してから処理します。
-- datagramの到着をtrap handlerの中で待つ：`recvfrom`の中でpollし続けると、BKLを持ったままになり、このhartでは他のprocessが走れず、もう一方のhartも次のsyscallやtrapでBKLを待って止まります。待つprocessは`BlockedOnIo`へ移し、割り込みで起こします。
+- datagramの到着をtrap handlerの中で待つ：`recvfrom`の中でpollし続けると、BKLを持ったままになり、このhartでは他のprocessが走れず、他のhartも次のsyscallやtrapでBKLを待って止まります。待つprocessは`BlockedOnIo`へ移し、割り込みで起こします。
 
 ## 演習
 
@@ -364,4 +364,4 @@ boot hartがU-modeで別のprocessを実行中なら`wake_idle_hart`のIPIで、
 
 このガイドの実装順はここで終わります。
 今後の実装計画は[ロードマップ](../reference/roadmap.md)を、全章の索引は[学習ガイド](README.md)を参照してください。
-前の章は[第24章「二つのhartでprocessを実行する」](24-smp.md)です。
+前の章は[第24章「複数のhartでprocessを実行する」](24-smp.md)です。

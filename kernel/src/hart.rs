@@ -9,8 +9,10 @@
 //!
 //! ここに置くのは、dispatch loopが`__run_user`の直前に書いてそのhartの
 //! trap handlerが読む値と、handlerが書いてdispatch loopが読む値である。
-//! 二つのhartが同時にuser processを実行しても、互いの値を上書きしない。
-//! slot 0はboot hart、slot 1は`smp::start`で起こすsecondary hartである。
+//! 複数のhartが同時にuser processを実行しても、互いの値を上書きしない。
+//! slot 0はboot hart、slot 1以降は`smp::start_all`（probeでは`smp::start`）が
+//! 起こすsecondary hartである。boot hartは起こす前にslotへhart idを書き、
+//! secondary hartは自分のhart idが書かれたslotを探して使う。
 
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
@@ -18,17 +20,20 @@ use minios_kernel::process::Process;
 
 use super::{USER_RUN_OUTCOME_EXIT, USER_RUN_OUTCOME_FATAL_TRAP, USER_RUN_OUTCOME_NONE};
 
-/// kernelが`HartLocal`を持てるhartの数。boot hartとsecondary hart一つ。
-pub(crate) const MAX_HARTS: usize = 2;
+/// kernelが`HartLocal`を持てるhartの数。boot hartと、secondary hart三つまで。
+/// QEMU `virt`をこれより多い`-smp`で起動しても、残りのhartは起こさない。
+pub(crate) const MAX_HARTS: usize = 4;
 
 /// hart 1個分のuser実行状態。各fieldはそのhart自身だけが読み書きするため、
 /// atomicは`static`へ置くためのinterior mutabilityとしてだけ使う。
 /// dispatchの回数だけは、payloadの終わりにboot hartが全slotを読む。
-/// smp-stack検査は、もう一方のhartのdispatch回数とkernel stack topも読む。
+/// 実行中のprocessは、killしたhartがIPIの送り先を探すために読む。
+/// smp-stack検査は、別のhartのdispatch回数とkernel stack topも読む。
 pub(crate) struct HartLocal {
     /// `HARTS`内の位置。0がboot hart。
     slot: usize,
-    /// SBIが渡したhart id。boot hartの値から、起こすsecondary hartを決める。
+    /// SBIが渡したhart id。`usize::MAX`はまだどのhartにも割り当てていない。
+    /// boot hartは自分の値を入口で書き、secondary hartの値は起こす前に書く。
     hart_id: AtomicUsize,
     /// このhartが`__run_user`でprocessを実行した回数。
     dispatches: AtomicUsize,
@@ -36,7 +41,7 @@ pub(crate) struct HartLocal {
     last_pid: AtomicUsize,
     /// このhartが直近の`run_user`で`__run_user`へ渡したkernel stack top。
     /// 0はまだ一度もない。実行窓のS-mode trap診断が、溢れたstackのguard pageを
-    /// この値から求める。hartごとに持つため、もう一方のhartが後から別のstackで
+    /// この値から求める。hartごとに持つため、別のhartが後から別のstackで
     /// 入っても上書きされない。
     kernel_stack_top: AtomicUsize,
     /// 実行中imageのaddress space（`AddressSpace`のaddress）。0は実行窓の外。
@@ -137,7 +142,8 @@ impl HartLocal {
         self.user_memory.load(Ordering::Relaxed)
     }
 
-    /// dispatch loopがこのhartで実行中のprocess。
+    /// dispatch loopがこのhartで実行中のprocess。他のhartも、killした
+    /// processを実行中のhartを探すためにBKLを持って読む。
     pub(crate) fn current_process(&self) -> *mut Process {
         self.current_process.load(Ordering::Relaxed)
     }
@@ -200,29 +206,55 @@ impl HartLocal {
     }
 }
 
-static HARTS: [HartLocal; MAX_HARTS] = [HartLocal::new(0), HartLocal::new(1)];
+static HARTS: [HartLocal; MAX_HARTS] = [
+    HartLocal::new(0),
+    HartLocal::new(1),
+    HartLocal::new(2),
+    HartLocal::new(3),
+];
 
 /// boot hartの`tp`を最初のslotへ向ける。`kernel_main`の最初に呼ぶ。
 pub(crate) fn init_boot(hart_id: usize) {
-    enter(0, hart_id);
+    let local = &HARTS[0];
+    local.hart_id.store(hart_id, Ordering::Relaxed);
+    enter(local);
 }
 
-/// secondary hartの`tp`を二つ目のslotへ向ける。secondary hartの入口で、
-/// `current`を使う他のどの処理よりも先に呼ぶ。
+/// boot hartが`hart_start`の前に呼び、`slot`（1以上）を`hart_id`の
+/// secondary hartへ割り当てる。起こしたhartは`init_secondary`でこのslotを
+/// 見つける。
+pub(crate) fn reserve_secondary(slot: usize, hart_id: usize) {
+    HARTS[slot].hart_id.store(hart_id, Ordering::Release);
+}
+
+/// `hart_start`に失敗したhartの割り当てを取り消す。
+pub(crate) fn release_secondary(slot: usize) {
+    HARTS[slot].hart_id.store(usize::MAX, Ordering::Relaxed);
+}
+
+/// secondary hartの`tp`を、boot hartが`reserve_secondary`で自分のhart idを
+/// 書いたslotへ向ける。secondary hartの入口で、`current`を使う他のどの
+/// 処理よりも先に呼ぶ。
 pub(crate) fn init_secondary(hart_id: usize) {
-    enter(1, hart_id);
+    match HARTS[1..]
+        .iter()
+        .find(|local| local.hart_id.load(Ordering::Acquire) == hart_id)
+    {
+        Some(local) => enter(local),
+        None => super::fatal_payload_error(format_args!(
+            "MiniOS hart: hart {hart_id} started without a reserved slot\r\n"
+        )),
+    }
 }
 
 /// 全slot。IPIの送り先のhart idを引き、payloadの終わりにはboot hartが
-/// dispatchの回数を集める。
+/// dispatchの回数を集める。起こしていないhartのslotも含む。
 pub(crate) fn all() -> &'static [HartLocal] {
     &HARTS
 }
 
-/// 呼び出したhartの`tp`を`slot`番目の`HartLocal`へ向ける。
-fn enter(slot: usize, hart_id: usize) {
-    let local = &HARTS[slot];
-    local.hart_id.store(hart_id, Ordering::Relaxed);
+/// 呼び出したhartの`tp`を`local`へ向ける。
+fn enter(local: &'static HartLocal) {
     // Safety: compilerは`tp`を割り当てず、kernelの他のcodeも書かない。
     // 以後このhartの`current`は`local`を返す。
     unsafe {

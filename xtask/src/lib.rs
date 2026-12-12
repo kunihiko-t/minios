@@ -111,8 +111,9 @@ enum Phase {
     GuestUnitTests,
     XtaskUnitTests,
     Qemu(qemu::TestKind),
-    /// 同じQEMU testを2 hartのQEMU `virt`で実行する（`cargo xtask test --smp 2`）。
-    QemuOnTwoHarts(qemu::TestKind),
+    /// 同じQEMU testを、2以上のhart数のQEMU `virt`で実行する
+    /// （`cargo xtask test --smp 2`など）。
+    QemuOnHarts(qemu::TestKind, usize),
     /// `smp-*`以外の全QEMU testを、2 hartのQEMU `virt`でもう一度実行する。
     QemuAllOnTwoHarts,
 }
@@ -217,7 +218,7 @@ impl Phase {
             Self::KernelUnitTests => Some(&["test", "-p", "minios-kernel", "--lib", "--locked"]),
             Self::GuestUnitTests => Some(&["test", "-p", "minios-guest", "--lib", "--locked"]),
             Self::XtaskUnitTests => Some(&["test", "-p", "xtask", "--locked"]),
-            Self::Qemu(_) | Self::QemuOnTwoHarts(_) | Self::QemuAllOnTwoHarts => None,
+            Self::Qemu(_) | Self::QemuOnHarts(..) | Self::QemuAllOnTwoHarts => None,
         }
     }
 
@@ -229,7 +230,9 @@ impl Phase {
             Self::DocsLinks => "check local Markdown links".to_owned(),
             Self::DocsGuideStructure => "check guide chapter structure".to_owned(),
             Self::DocsPublicationFiles => "check public publication files".to_owned(),
-            Self::QemuOnTwoHarts(kind) => format!("{} on two harts", Self::Qemu(kind).command()),
+            Self::QemuOnHarts(kind, harts) => {
+                format!("{} on {}", Self::Qemu(kind).command(), harts_phrase(harts))
+            }
             Self::QemuAllOnTwoHarts => "QEMU tests on two harts".to_owned(),
             Self::Qemu(qemu::TestKind::Boot) => "QEMU boot test".to_owned(),
             Self::Qemu(qemu::TestKind::Trap) => "QEMU trap test".to_owned(),
@@ -289,8 +292,19 @@ impl Phase {
             Self::Qemu(qemu::TestKind::SmpWake) => "QEMU smp-wake test".to_owned(),
             Self::Qemu(qemu::TestKind::SmpStack) => "QEMU smp-stack test".to_owned(),
             Self::Qemu(qemu::TestKind::SmpKill) => "QEMU smp-kill test".to_owned(),
+            Self::Qemu(qemu::TestKind::SmpFour) => "QEMU smp-four test".to_owned(),
             _ => unreachable!("Cargo phases returned above"),
         }
+    }
+}
+
+/// 段階名に入れるhart数の英語表記。`--smp`の範囲は語で、それ以外は数字で書く。
+fn harts_phrase(harts: usize) -> String {
+    match harts {
+        2 => "two harts".to_owned(),
+        3 => "three harts".to_owned(),
+        4 => "four harts".to_owned(),
+        harts => format!("{harts} harts"),
     }
 }
 
@@ -357,28 +371,29 @@ fn test_phases() -> Vec<Phase> {
         Phase::Qemu(qemu::TestKind::SmpWake),
         Phase::Qemu(qemu::TestKind::SmpStack),
         Phase::Qemu(qemu::TestKind::SmpKill),
+        Phase::Qemu(qemu::TestKind::SmpFour),
     ]
 }
 
-/// 2 hartでもう一度実行するQEMU test。`test all`の順のうち、常に2 hartで
-/// 起動する`smp-*`を除いたものである。
+/// 2 hartでもう一度実行するQEMU test。`test all`の順のうち、hart数が
+/// 決まっている`smp-*`を除いたものである。
 fn two_hart_kinds() -> Vec<qemu::TestKind> {
     test_phases()
         .into_iter()
         .filter_map(|phase| match phase {
-            Phase::Qemu(kind) if !kind.requires_two_harts() => Some(kind),
+            Phase::Qemu(kind) if kind.fixed_harts().is_none() => Some(kind),
             _ => None,
         })
         .collect()
 }
 
-/// 計画のQEMU testを2 hartで実行する段階へ置き換える。`smp-*`は元から
-/// 2 hartなので、そのまま残す。
-fn on_two_harts(phases: Vec<Phase>) -> Vec<Phase> {
+/// 計画のQEMU testを`harts`個のhartで実行する段階へ置き換える。`smp-*`は
+/// 元からhart数が決まっているので、そのまま残す。
+fn on_harts(phases: Vec<Phase>, harts: usize) -> Vec<Phase> {
     phases
         .into_iter()
         .map(|phase| match phase {
-            Phase::Qemu(kind) if !kind.requires_two_harts() => Phase::QemuOnTwoHarts(kind),
+            Phase::Qemu(kind) if kind.fixed_harts().is_none() => Phase::QemuOnHarts(kind, harts),
             phase => phase,
         })
         .collect()
@@ -460,6 +475,7 @@ fn check_phases() -> Vec<Phase> {
         Phase::Qemu(qemu::TestKind::SmpWake),
         Phase::Qemu(qemu::TestKind::SmpStack),
         Phase::Qemu(qemu::TestKind::SmpKill),
+        Phase::Qemu(qemu::TestKind::SmpFour),
         Phase::QemuAllOnTwoHarts,
     ]
 }
@@ -553,8 +569,8 @@ fn execute_phase(phase: Phase) -> Result<String, XtaskError> {
     }
     match phase {
         Phase::Qemu(kind) => qemu::run_test(kind, 1, kind.deadline()).map_err(XtaskError::Qemu),
-        Phase::QemuOnTwoHarts(kind) => {
-            qemu::run_test(kind, 2, kind.deadline()).map_err(XtaskError::Qemu)
+        Phase::QemuOnHarts(kind, harts) => {
+            qemu::run_test(kind, harts, kind.deadline()).map_err(XtaskError::Qemu)
         }
         Phase::QemuAllOnTwoHarts => run_on_two_harts(&two_hart_kinds(), |kind| {
             qemu::run_test(kind, 2, kind.deadline())
@@ -573,7 +589,7 @@ fn run_on_two_harts(
     use std::fmt::Write as _;
     let mut transcript = String::new();
     for &kind in kinds {
-        let test = Phase::QemuOnTwoHarts(kind).command();
+        let test = Phase::QemuOnHarts(kind, 2).command();
         let started = Instant::now();
         let output = run(kind).map_err(|error| XtaskError::OnTwoHarts {
             test: test.clone(),
@@ -608,15 +624,15 @@ fn phase_plan_for(command: &Command) -> Option<Vec<Phase>> {
     }
 }
 
-/// `cargo xtask test`の計画。test名の段階を選び、2 hartなら`smp-*`以外の
-/// QEMU testを2 hartの段階へ置き換えてから、全体を`repeat`回並べる。
+/// `cargo xtask test`の計画。test名の段階を選び、2 hart以上なら`smp-*`以外の
+/// QEMU testをそのhart数の段階へ置き換えてから、全体を`repeat`回並べる。
 fn test_plan(request: &TestRequest) -> Vec<Phase> {
     let phases = match test_kind(request.filter) {
         Some(kind) => vec![Phase::Qemu(kind)],
         None => test_phases(),
     };
-    let phases = if request.harts == 2 {
-        on_two_harts(phases)
+    let phases = if request.harts >= 2 {
+        on_harts(phases, request.harts)
     } else {
         phases
     };
@@ -686,6 +702,7 @@ fn test_kind(filter: TestFilter) -> Option<qemu::TestKind> {
         TestFilter::SmpWake => Kind::SmpWake,
         TestFilter::SmpStack => Kind::SmpStack,
         TestFilter::SmpKill => Kind::SmpKill,
+        TestFilter::SmpFour => Kind::SmpFour,
     })
 }
 
@@ -837,6 +854,7 @@ mod tests {
                 Phase::Qemu(qemu::TestKind::SmpWake),
                 Phase::Qemu(qemu::TestKind::SmpStack),
                 Phase::Qemu(qemu::TestKind::SmpKill),
+                Phase::Qemu(qemu::TestKind::SmpFour),
             ]
         );
     }
@@ -938,6 +956,7 @@ mod tests {
             Phase::Qemu(qemu::TestKind::SmpWake),
             Phase::Qemu(qemu::TestKind::SmpStack),
             Phase::Qemu(qemu::TestKind::SmpKill),
+            Phase::Qemu(qemu::TestKind::SmpFour),
             Phase::QemuAllOnTwoHarts,
         ];
         assert_eq!(check_phases(), expected);
@@ -1028,7 +1047,7 @@ mod tests {
             &plan[host_tests_end + 7..host_tests_end + 7 + expected.len()],
             expected
         );
-        assert_eq!(plan.len(), 75);
+        assert_eq!(plan.len(), 76);
     }
 
     // `check`の2 hart段階は、`check`が1 hartで通す全QEMU testのうち`smp-*`
@@ -1039,7 +1058,7 @@ mod tests {
         let single_hart: Vec<_> = plan
             .iter()
             .filter_map(|phase| match phase {
-                Phase::Qemu(kind) if !kind.requires_two_harts() => Some(*kind),
+                Phase::Qemu(kind) if kind.fixed_harts().is_none() => Some(*kind),
                 _ => None,
             })
             .collect();
@@ -1095,7 +1114,7 @@ mod tests {
         );
         assert_eq!(
             phase_plan_for(&request(TestFilter::NetUdp, 2, 2)),
-            Some(vec![Phase::QemuOnTwoHarts(qemu::TestKind::NetUdp); 2])
+            Some(vec![Phase::QemuOnHarts(qemu::TestKind::NetUdp, 2); 2])
         );
         let single = test_phases();
         let twice = phase_plan_for(&request(TestFilter::All, 1, 2)).expect("a phase command");
@@ -1104,32 +1123,48 @@ mod tests {
         assert_eq!(twice[single.len()..], single[..]);
     }
 
+    // Catches `--smp N` running a plain QEMU test on a different hart count,
+    // or moving an smp test off the hart count it was written for.
     #[test]
-    fn smp_two_runs_the_same_plan_with_qemu_tests_on_two_harts() {
-        let plan = phase_plan_for(&Command::Test(on_harts(TestFilter::All, 2)))
-            .expect("test --smp 2 must be a phase command");
-        let single = test_phases();
-        assert_eq!(plan.len(), single.len());
-        for (two, one) in plan.iter().zip(&single) {
-            match one {
-                Phase::Qemu(kind) if !kind.requires_two_harts() => {
-                    assert_eq!(*two, Phase::QemuOnTwoHarts(*kind));
+    fn smp_n_runs_the_same_plan_with_qemu_tests_on_n_harts() {
+        for harts in 2..=cli::MAX_SMP_HARTS {
+            let plan = phase_plan_for(&Command::Test(on_harts(TestFilter::All, harts)))
+                .expect("test --smp N must be a phase command");
+            let single = test_phases();
+            assert_eq!(plan.len(), single.len());
+            for (many, one) in plan.iter().zip(&single) {
+                match one {
+                    Phase::Qemu(kind) if kind.fixed_harts().is_none() => {
+                        assert_eq!(*many, Phase::QemuOnHarts(*kind, harts));
+                    }
+                    // host testと、元からhart数の決まった`smp-*`はそのまま実行する。
+                    _ => assert_eq!(many, one),
                 }
-                // host testと、元から2 hartで起動する`smp-*`はそのまま実行する。
-                _ => assert_eq!(two, one),
             }
         }
         assert_eq!(
             phase_plan_for(&Command::Test(on_harts(TestFilter::NetUdp, 2))),
-            Some(vec![Phase::QemuOnTwoHarts(qemu::TestKind::NetUdp)])
+            Some(vec![Phase::QemuOnHarts(qemu::TestKind::NetUdp, 2)])
         );
         assert_eq!(
             phase_plan_for(&Command::Test(on_harts(TestFilter::SmpIpi, 2))),
             Some(vec![Phase::Qemu(qemu::TestKind::SmpIpi)])
         );
         assert_eq!(
-            Phase::QemuOnTwoHarts(qemu::TestKind::NetUdp).command(),
+            phase_plan_for(&Command::Test(on_harts(TestFilter::SmpFour, 1))),
+            Some(vec![Phase::Qemu(qemu::TestKind::SmpFour)])
+        );
+        assert_eq!(
+            Phase::QemuOnHarts(qemu::TestKind::NetUdp, 2).command(),
             "QEMU net-udp test on two harts"
+        );
+        assert_eq!(
+            Phase::QemuOnHarts(qemu::TestKind::UserShell, 3).command(),
+            "QEMU user-shell test on three harts"
+        );
+        assert_eq!(
+            Phase::QemuOnHarts(qemu::TestKind::Sched, 4).command(),
+            "QEMU sched test on four harts"
         );
     }
 

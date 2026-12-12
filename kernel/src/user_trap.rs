@@ -16,7 +16,7 @@ unsafe extern "C" {
 
 /// `__run_user`でU-modeへ降りる。入る前に`kernel_stack_top`をこのhartの
 /// `HartLocal`へ記録する。実行窓でkernel stackが溢れたとき、診断はこの値から
-/// guard pageを求める。もう一方のhartが後から別のstackで入っても上書きされない。
+/// guard pageを求める。別のhartが後から別のstackで入っても上書きされない。
 ///
 /// # Safety
 /// `__run_user`の契約を呼び出し側が満たす：`context`は有効な`UserContext`、
@@ -196,7 +196,7 @@ unsafe fn rust_user_trap_handler_impl(context: *mut UserContext) -> RunExit {
     crate::storage::virtio_blk::set_io_block_allowed(false);
     if exit == RunExit::Resume {
         // syscallがprocessを起こしたりspawnしたりして、どのhartも手を付けて
-        // いない仕事が増えていれば、idleで眠るもう一方のhartを起こす。
+        // いない仕事が増えていれば、idleで眠るhartの一つを起こす。
         // `ReturnToKernel`では、このhartのdispatch loopが同じ確認をする。
         // Safety: BKLを持つtrap handlerの実行窓である。
         unsafe { wake_idle_hart_for_waiting_work() };
@@ -220,14 +220,14 @@ unsafe fn handle_user_trap_locked(context: *mut UserContext) -> RunExit {
         TrapAction::Timer => user_trap_timer(),
         // PLICのclaim/dispatchだけを済ませ、同じuser contextへそのまま戻す。
         // stdinやdeviceの完了を待つprocessは、dispatch loopの先頭でしか
-        // 起きないため、idleで眠るもう一方のhartを起こしてloopを回させる。
+        // 起きないため、idleで眠るhartの一つを起こしてloopを回させる。
         TrapAction::External => {
             crate::drivers::plic::handle_external_pending();
             crate::smp::wake_idle_hart(|| true);
             RunExit::Resume
         }
         // killされていないprocessへ届いたIPI。既に起きていたhartへの
-        // `wake_idle_hart`や、対象の回収後に届いた`kick_other_hart`の残りで、
+        // `wake_idle_hart`や、対象の回収後に届いた`kick_hart_running`の残りで、
         // 用がないためpendingを下ろして同じuser contextへそのまま戻す。
         TrapAction::Software => {
             crate::smp::clear_ipi();
@@ -261,7 +261,7 @@ fn user_trap_killed(action: TrapAction) -> RunExit {
             }
         }
         TrapAction::External => crate::drivers::plic::handle_external_pending(),
-        // killしたhartが送ったIPI（`kick_other_hart`）で、次のtickより先に戻った。
+        // killしたhartが送ったIPI（`kick_hart_running`）で、次のtickより先に戻った。
         TrapAction::Software => {
             #[cfg(feature = "qemu-test-smp-kill")]
             crate::smp::note_kill_kick();

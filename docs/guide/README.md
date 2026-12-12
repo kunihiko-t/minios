@@ -28,7 +28,7 @@
 21. [FAT32の読み書き](21-fat32.md)：cluster chain、長いfile名、pathの解決、作成と削除と改名を追う。
 22. [file descriptorとpipe](22-file-descriptors-and-pipes.md)：processごとのfd table、位置指定I/O、metadata、kernel所有のpipeを追う。
 23. [spawn、waitpid、exec](23-process-syscalls.md)：guestからのprocess生成、終了codeの回収、imageの置き換え、fdの継承を追う。
-24. [二つのhartでprocessを実行する](24-smp.md)：secondary hartの起動、hartごとの状態、big kernel lock、実行中processの保護、IPIによるidleのhartの起床を追う。
+24. [複数のhartでprocessを実行する](24-smp.md)：secondary hartの起動、hartごとの状態、big kernel lock、実行中processの保護、IPIによるidleのhartの起床を追う。
 25. [外部割り込みとUDP通信](25-interrupts-and-network.md)：PLICのclaimとcomplete、割り込みで眠り起きるprocess、virtio-netの上の小さなnetwork stackとsocketのsystem callを追う。
 
 ## ガイド内の移動

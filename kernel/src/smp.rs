@@ -1,4 +1,4 @@
-//! 二つのhartでkernelを動かすための仕組み。
+//! 複数のhart（最大`hart::MAX_HARTS`個）でkernelを動かすための仕組み。
 //!
 //! - big kernel lock（BKL）：process table、file storage、network stack、
 //!   stdinのstagingなど、kernelの共有状態を一つのticket lockで直列化する。
@@ -7,19 +7,23 @@
 //!   呼び出し元が次の`__run_user`の前かidleの`wfi`の前に手放す。
 //!   kernel内でlockを持たずに走るのは、`wfi`で眠る間だけである。
 //! - secondary hartの起動：SBI HSMの`hart_start`で、boot側でないhartを
-//!   専用stackとentry stubから起こす。
+//!   一つずつ専用stackとentry stubから起こす。
 //! - idleのhartの起床：選べるprocessがないhartは印を立てて`wfi`で眠る。
-//!   別のhartが仕事を見つけたら、SBI IPIのsupervisor software割り込みで
-//!   起こし、次のtickを待たせない。
+//!   別のhartが仕事を見つけたら、眠っているhartの一つをSBI IPIの
+//!   supervisor software割り込みで起こし、次のtickを待たせない。
 //! - 実行中のprocessのkill：別のhartが実行中のprocessをkillしたら、同じIPIで
-//!   そのhartをU-modeからkernelへ戻らせ、次のtickを待たずに止める。
+//!   そのprocessを実行中のhartをU-modeからkernelへ戻らせ、次のtickを待たずに
+//!   止める。
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use minios_kernel::process::Process;
+
 use super::arch;
+use super::hart::{HartLocal, MAX_HARTS};
 
 /// kernel全体を直列化するticket lock。待ち始めた順にhartへ渡るため、
-/// 片方のhartが取り直し続けても、もう片方が飢えない。
+/// あるhartが取り直し続けても、待っている他のhartが飢えない。
 ///
 /// `owner`は持っているhartのslot番号に1を足した値で、0は空きである。
 /// 同じhartが二重に取ろうとして自分を待ち続ける誤りや、持っていない
@@ -72,13 +76,10 @@ pub(crate) const SOFTWARE_INTERRUPT: usize = 1 << 1;
 /// `sip`のsupervisor timer割り込みのbit（STIP）。
 const TIMER_INTERRUPT: usize = 1 << 5;
 
-// もう一方のhartを`1 - slot`で引くため、hartは二つに限る。
-const _: () = assert!(super::hart::MAX_HARTS == 2);
-
 /// hartごとの「idleの`wfi`で眠っている」印。BKLを手放して眠る直前に立て、
 /// 取り直したら下ろす。読み書きはBKLを持つ間だけなので、順序はBKLが保つ。
-static IDLE: [AtomicBool; super::hart::MAX_HARTS] =
-    [const { AtomicBool::new(false) }; super::hart::MAX_HARTS];
+/// 起こしていないhartのslotの印は立たないため、IPIの送り先に選ばれない。
+static IDLE: [AtomicBool; MAX_HARTS] = [const { AtomicBool::new(false) }; MAX_HARTS];
 
 /// idleのhartが、次のtickより先にIPIで起きた回数。`smp-wake`検査が観測する。
 static IPI_WAKES: AtomicUsize = AtomicUsize::new(0);
@@ -112,20 +113,36 @@ pub(crate) fn clear_ipi() {
     unsafe { core::arch::asm!("csrci sip, 2", options(nomem, nostack)) };
 }
 
-/// BKLを持って呼ぶ。もう一方のhartがidleで眠っていて、`has_work`が`true`を
-/// 返せば、IPIで起こす。同じ眠りへ二度送らないよう、送ったら印を下ろす。
-/// 起きたhartは、dispatch loopの先頭からtableを見直す。
+/// BKLを持って呼ぶ。自分以外にidleで眠っているhartがあり、`has_work`が
+/// `true`を返せば、そのうちslotの若い一つをIPIで起こす。同じ眠りへ二度
+/// 送らないよう、送ったら印を下ろす。眠っているhartがなければ`has_work`は
+/// 呼ばない。
+///
+/// 起きたhartは、dispatch loopの先頭からtableを見直す。processを選んだ後も
+/// 仕事が残っていれば、`dispatch`がまたここを呼んで次のidleのhartを起こす。
+/// 仕事が一度に増えても、起こすhartは一回に一つで足り、仕事より多くの
+/// hartを起こして空振りさせない。
 pub(crate) fn wake_idle_hart(has_work: impl FnOnce() -> bool) {
-    let harts = super::hart::all();
-    let other = &harts[1 - super::hart::current().slot()];
-    let idle = &IDLE[other.slot()];
-    if !idle.load(Ordering::Relaxed) || !has_work() {
+    let this = super::hart::current().slot();
+    let Some(sleeper) = super::hart::all()
+        .iter()
+        .find(|local| local.slot() != this && IDLE[local.slot()].load(Ordering::Relaxed))
+    else {
+        return;
+    };
+    if !has_work() {
         return;
     }
-    idle.store(false, Ordering::Relaxed);
+    IDLE[sleeper.slot()].store(false, Ordering::Relaxed);
     // SBIがIPIを拒んでも、眠っているhartは遅くとも次のtickで起きて
     // tableを見直すため、payloadは止めない。
-    let _ = arch::riscv64::sbi::send_ipi(1 << other.hart_id(), 0);
+    send_ipi(sleeper);
+}
+
+/// `local`のhartへsupervisor software割り込みを送る。hart maskの基点を
+/// 送り先のhart idに置き、mask 1でそのhartだけを指す。
+fn send_ipi(local: &HartLocal) {
+    let _ = arch::riscv64::sbi::send_ipi(1, local.hart_id());
 }
 
 /// idleのhartが、次のtickより先にIPIで起きた回数。
@@ -134,16 +151,24 @@ pub(crate) fn ipi_wakes() -> usize {
     IPI_WAKES.load(Ordering::Relaxed)
 }
 
-/// BKLを持って呼ぶ。もう一方のhartが実行中のprocessをkillしたとき、そのhartへ
+/// BKLを持って呼ぶ。killした`process`を別のhartが実行中なら、そのhartへ
 /// IPIを送る。U-modeで計算を続けていたhartはすぐにtrapし、trap handlerが
 /// killを見つけてdispatch loopへ戻る。送らなければ、syscallを呼ばずに計算を
 /// 続けるprocessは、次のtick（10 ms）まで走り続ける。kernelの中にいたhartでは
 /// IPIがpendingのまま残り、次にU-modeへ入った直後に届いて同じ確認を通る。
-pub(crate) fn kick_other_hart() {
-    let harts = super::hart::all();
-    let other = &harts[1 - super::hart::current().slot()];
+///
+/// 送り先は、`HartLocal`の実行中processが`process`と同じaddressのhartである。
+/// processはspawnから回収まで同じ`Box`の中にあり、実行中は回収されないため、
+/// addressでhartを特定できる。どのhartも実行していなければ何もしない。
+pub(crate) fn kick_hart_running(process: *const Process) {
+    let this = super::hart::current().slot();
+    let Some(runner) = super::hart::all().iter().find(|local| {
+        local.slot() != this && core::ptr::eq(local.current_process().cast_const(), process)
+    }) else {
+        return;
+    };
     // SBIがIPIを拒んでも、対象のhartは遅くとも次のtickでkillを見つける。
-    let _ = arch::riscv64::sbi::send_ipi(1 << other.hart_id(), 0);
+    send_ipi(runner);
 }
 
 /// killされたprocessのtrapが、次のtickより先に届いたIPIによるものだった回数。
@@ -166,13 +191,14 @@ pub(crate) fn kill_kicks() -> usize {
     KILL_KICKS.load(Ordering::Relaxed)
 }
 
-/// secondary hartの専用stack。HSM entryが`sp`をここへ切り替えるまで
-/// Rustのコードは走らせられないため、bssの領域をそのまま使う。
-/// boot stackと同じ64 KiBで、`u128`要素で16 byte整列を担保する。
+/// secondary hartの専用stack。slot `n`のhartが`[n - 1]`を使う。HSM entryが
+/// `sp`をここへ切り替えるまでRustのコードは走らせられないため、bssの領域を
+/// そのまま使う。boot stackと同じ64 KiBで、`u128`要素で16 byte整列を担保する。
 const SECONDARY_STACK_LEN: usize = 64 * 1024;
-static mut SECONDARY_STACK: [u128; SECONDARY_STACK_LEN / 16] = [0; SECONDARY_STACK_LEN / 16];
+static mut SECONDARY_STACKS: [[u128; SECONDARY_STACK_LEN / 16]; MAX_HARTS - 1] =
+    [[0; SECONDARY_STACK_LEN / 16]; MAX_HARTS - 1];
 
-/// secondary hart側で走らせるRust関数へのentry。`start`が
+/// secondary hart側で走らせるRust関数へのentry。`start`と`start_all`が
 /// `hart_start`の前に書き、asm entryが読んでtail jumpする。
 static SECONDARY_MAIN: AtomicUsize = AtomicUsize::new(0);
 
@@ -198,24 +224,66 @@ unsafe extern "C" fn secondary_entry() -> ! {
 
 /// `-smp 2`でboot側でない方のhart id。OpenSBIはどちらのhartでもkernelを
 /// 起動し得るため、boot hartから決める。
+#[cfg(any(
+    feature = "qemu-test-smp-boot",
+    feature = "qemu-test-smp-timer",
+    feature = "qemu-test-smp-ipi",
+    feature = "qemu-test-smp-irq",
+    feature = "qemu-test-smp-heap"
+))]
 pub(crate) fn secondary_of(boot_hart: usize) -> usize {
     if boot_hart == 0 { 1 } else { 0 }
 }
 
-/// QEMU `virt`でboot側でないhartを起動し、`a0`=hart idを保ったまま
+/// QEMU `virt`でboot側でないhartを一つ起動し、`a0`=hart idを保ったまま
 /// `main`へ入らせる。戻り値は起動したhart id。`-smp 1`ではSBIが
-/// 存在しないhartとしてerrorを返す。secondary hartは一つしか起こさない。
+/// 存在しないhartとしてerrorを返す。secondary hartを一つだけ使うprobeが呼ぶ。
+#[cfg(any(
+    feature = "qemu-test-smp-boot",
+    feature = "qemu-test-smp-timer",
+    feature = "qemu-test-smp-ipi",
+    feature = "qemu-test-smp-irq",
+    feature = "qemu-test-smp-heap"
+))]
 pub(crate) fn start(
     boot_hart: usize,
     main: extern "C" fn(usize) -> !,
 ) -> Result<usize, arch::riscv64::sbi::SbiError> {
     SECONDARY_MAIN.store(main as usize, Ordering::Release);
     let secondary = secondary_of(boot_hart);
-    // Safety: SECONDARY_STACKは起動されるsecondary hartだけがstackとして
-    // 使う静的領域である。参照は作らずraw pointerで渡す。
-    let stack_top = (&raw mut SECONDARY_STACK)
+    start_slot(1, secondary).map(|()| secondary)
+}
+
+/// boot側でないhartを、hart idの小さい順に`MAX_HARTS - 1`個まで起動し、
+/// それぞれ`a0`=hart idを保ったまま`main`へ入らせる。戻り値は起動した
+/// secondary hartの数。
+///
+/// QEMU `virt`のhart idは0から`-smp`の数まで続くため、boot hartを飛ばして
+/// 0から順に試し、SBIが拒んだ最初のhart id（存在しないhart）で止める。
+/// `-smp 1`では一つも起動せず0を返す。
+pub(crate) fn start_all(boot_hart: usize, main: extern "C" fn(usize) -> !) -> usize {
+    SECONDARY_MAIN.store(main as usize, Ordering::Release);
+    let mut started = 0;
+    let candidates = (0..).filter(|&hart_id| hart_id != boot_hart);
+    for (slot, hart_id) in (1..MAX_HARTS).zip(candidates) {
+        if start_slot(slot, hart_id).is_err() {
+            break;
+        }
+        started += 1;
+    }
+    started
+}
+
+/// `slot`を`hart_id`へ割り当て、そのslotの専用stackでhartを起動する。
+/// 起動できなければ割り当てを取り消す。
+fn start_slot(slot: usize, hart_id: usize) -> Result<(), arch::riscv64::sbi::SbiError> {
+    super::hart::reserve_secondary(slot, hart_id);
+    // Safety: `SECONDARY_STACKS[slot - 1]`は`slot`のsecondary hartだけが
+    // stackとして使う静的領域である。参照は作らずraw pointerで渡す。
+    let stack_top = unsafe { (&raw mut SECONDARY_STACKS[slot - 1]) }
         .cast::<u8>()
         .wrapping_add(SECONDARY_STACK_LEN) as usize;
-    arch::riscv64::sbi::hart_start(secondary, secondary_entry as *const () as usize, stack_top)
-        .map(|_| secondary)
+    arch::riscv64::sbi::hart_start(hart_id, secondary_entry as *const () as usize, stack_top)
+        .map(|_| ())
+        .inspect_err(|_| super::hart::release_secondary(slot))
 }

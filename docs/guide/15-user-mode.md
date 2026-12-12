@@ -36,7 +36,7 @@ guard pageがmegapageの中にある場合、`AddressSpace::unmap_identity`は�
 stackが溢れると、隣のframeを壊す代わりにS-modeのpage faultが起きます。
 入口はそのtrapを溢れたstackではなく専用stackへ移して`rust_kernel_trap_in_user_window`へ渡します。
 guard pageの位置は、[`run_user`](../../kernel/src/user_trap.rs)が`__run_user`へ入る前にhartごとの`HartLocal`へ記録したkernel stack topから求めます。
-全hartで一つの変数に置くと、2 hartではもう一方のhartが後から別のprocessのstackで`__run_user`へ入ったときに上書きされ、溢れを見分けられません。
+全hartで一つの変数に置くと、複数のhartでは別のhartが後から別のprocessのstackで`__run_user`へ入ったときに上書きされ、溢れを見分けられません。
 `stval`がguard page内なら`MiniOS kernel stack overflow`を出して停止し、それ以外のS-mode trapも`MiniOS kernel trap`として停止します。
 専用stackは全hartで一つなので、最初に使い始めたhartだけが診断を出し、後から来たhartは停止を待ちます。
 

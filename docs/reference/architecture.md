@@ -50,12 +50,12 @@ NEORV32向けRV32IMカーネルは、M-modeで起動してUARTシェルを実行
 ### hartごとの状態
 
 - `hart.rs`：hartごとのuser実行状態（実行中imageのaddress spaceとprocess、quantumの開始時刻、`ReturnToKernel`の理由と終了code）を`HartLocal`へまとめます。
-  各hartは`tp`で自分の`HartLocal`を指し、dispatch loopとtrap handlerは`hart::current()`から読み書きするため、二つのhartがuser processを実行しても互いの値を上書きしません。
-  slot 0はboot hart、slot 1はsecondary hartで、SBIが渡したhart id、dispatchの回数、直前にdispatchしたpidも持ちます。
-- `smp.rs`：二つのhartでkernelを動かす仕組みです。process table、file storage、network stack、stdinのstagingなど、kernelの共有状態は一つのticket lock（big kernel lock、BKL）で直列化します。
+  各hartは`tp`で自分の`HartLocal`を指し、dispatch loopとtrap handlerは`hart::current()`から読み書きするため、複数のhartがuser processを実行しても互いの値を上書きしません。
+  slot 0はboot hart、slot 1から3はsecondary hartで（`MAX_HARTS`は4）、SBIが渡したhart id、dispatchの回数、直前にdispatchしたpidも持ちます。secondary hartのslotは、boot hartが`hart_start`の前にhart idを書いて割り当て、起きたhartは自分のhart idが書かれたslotを使います。
+- `smp.rs`：複数のhartでkernelを動かす仕組みです。process table、file storage、network stack、stdinのstagingなど、kernelの共有状態は一つのticket lock（big kernel lock、BKL）で直列化します。
   user trap handlerは入口でBKLを取り、`Resume`でU-modeへ戻る直前に手放します。`ReturnToKernel`では持ったまま`__run_user`の呼び出し元へ戻り、dispatch loopが次の`__run_user`かidleの`wfi`の前に手放します。
-  このためsyscallの処理は二つのhartで並行しませんが、U-modeの実行は並行します。secondary hartはSBI HSMの`hart_start`で、専用の64 KiB bss stackとentry stubから起こします。
-  選べるprocessのないhartは、BKLを手放す前にidleの印を立てて`wfi`で眠ります。別のhartがsyscallの後やdispatchで、どのhartも手を付けていない仕事（runnableのprocess、回収待ちの`killed`、期限の来たsleep）を見つけると、SBI IPIのsupervisor software割り込みで眠っているhartを起こします。
+  このためsyscallの処理はhartの間で並行しませんが、U-modeの実行は並行します。`start_all`は、boot側でないhartをhart idの小さい順にSBI HSMの`hart_start`で三つまで起こし、それぞれに専用の64 KiB bss stackとentry stubを与えます。
+  選べるprocessのないhartは、BKLを手放す前にidleの印を立てて`wfi`で眠ります。別のhartがsyscallの後やdispatchで、どのhartも手を付けていない仕事（runnableのprocess、回収待ちの`killed`、期限の来たsleep）を見つけると、SBI IPIのsupervisor software割り込みで眠っているhartを一つ起こします。起きたhartもprocessを選んだ後に同じ確認をするため、仕事が残る限り次のhartへ起床がつながります。実行中のprocessを`kill`したときは、`HartLocal`の実行中processが対象と同じhartへIPIを送ります。
 
 ### 時刻
 
@@ -132,10 +132,10 @@ ELF loaderが返す`LoadedImage`は、実行前は**inactive**です。
 - manifest v2のbundleは`image=`sectionごとに`elf=<offset>,<len>`で共有ELF領域内のrangeを宣言し、初回spawn列はmanifest順にpid 0から採番されます。
 - U-mode実行中のsupervisor timer割り込みは`user/trap.rs`が`TrapAction::Timer`へ分類し、trap handlerはtickを再アームしてから`Preempted`のoutcomeでkernelへ戻ります。
   切り替えはtrap内ではなく`run_boot_payload`のdispatch loopが行うため、kernel trap stackは常に「実行中process専用」の不変条件を保ちます。
-- `-smp 2`では、payloadの開始時にboot hartがsecondary hartを起こし、二つのhartが同じdispatch loop（`schedule`）を回します。
+- `-smp 2`以上では、payloadの開始時にboot hartがsecondary hartを三つまで起こし、全てのhartが同じdispatch loop（`schedule`）を回します。
   各hartは`pick_next`で実行中でないprocessを選び、`on_cpu`を立ててからBKLを手放して`__run_user`へ入ります。`on_cpu`の間は他のhartがそのprocessを選ばず、`take`もそのprocessを取り出しません。
   別のhartで実行中のprocessが`kill`されると、そのprocessは次のtrapでsyscallもfaultも処理せずにkernelへ戻り、`on_cpu`を下ろした後のloopが`EXIT_CODE_KILLED`として回収します。
-  PLICの割り込みはboot hartのcontextへ届きますが、loop先頭の`console::stdin_pending`はどちらのhartからでもBKLの下でclaimします。
+  PLICの割り込みはboot hartのcontextへ届きますが、loop先頭の`console::stdin_pending`はどのhartからでもBKLの下でclaimします。
   idleの`wfi`で眠るhartは、別のhartが仕事を見つけたときのIPIで起き、次のtick（10 ms）を待たずにtableを見直します。U-modeの実行中に届いたIPIは、trap handlerが`sip.SSIP`を下ろして同じprocessへ戻ります。
 - processの`exit`またはfatal trapでtableから取り除き、fd tableごと全所有frameを回収してから次を選びます。
   manifest v2では終了を`PROC_EXIT` frame（pidと終了code）で個別に通知し、v1の単一imageでは従来の`EXIT` frameを維持します。
@@ -206,7 +206,7 @@ ELF loaderが返す`LoadedImage`は、実行前は**inactive**です。
 9. **非同期timer**：シェル実行中もSupervisor timer trapが入り、レジスターの保存、tickの更新、次のdeadline予約、レジスターの復元を経て`sret`で中断位置へ戻ります。
 
 payload bootでは`kernel_main`がMiniBundleを二段階で検証し、manifestの各imageをprocessとしてspawnしてからround-robinでU-modeへ遷移させます。
-`-smp 2`ではsecondary hartも同じdispatch loopへ参加し、二つのprocessを同時にU-modeで実行します。
+`-smp 2`以上ではsecondary hartも同じdispatch loopへ参加し、hartの数までのprocessを同時にU-modeで実行します。
 U-modeの`ecall`は`sscratch`によるstack交換を通り、`write`または`exit`を処理してからkernelへ戻ります。
 U-mode中のtimer割り込みは実行中processのtrap stackへcontextを保存し、kernel側のdispatch loopが次のprocessを選んで再開します。
 
@@ -270,6 +270,7 @@ queueとrequest bufferはframe poolが払い出した1 pageを`VirtioRegion`と�
 - `cargo xtask test smp-wake`：同じ`-smp 2`構成で、stdin待ちへ入るvictim三つと、それらを一つずつkillするkillerをpayloadとして走らせます。killerはvictimのstdin待ちを確かめ、もう一方のhartがidleで眠るのに十分な約30 msずつ計算を挟んでkillし、最後のkillの後も約100 ms計算を続けます。kernelは、idleのhartが次のtickより先にIPIで起きた回数（起床時に`sip`のSSIPが立ち、STIPが立っていない回）を数え、1回以上のときだけmarkerを出します。testはmarkerに加えて、三つのvictimの終了（終了コード75）が全てkillerの終了より先に届くことを確かめます。
 - `cargo xtask test smp-stack`：同じ`-smp 2`構成で、`exit`のsyscallの中でkernel trap stackを使い切るprocessと、`yield`を繰り返すprocessをpayloadとして走らせます。kernelは溢れる前に、もう一方のhartが別のprocessのstackで`__run_user`へ入るのを待ちます。実行窓のS-mode trapの診断は、`run_user`がhartごとの`HartLocal`へ記録したstack topからguard pageを求めるため、溢れたhart自身のstackの溢れとして報告し、markerを出します。
 - `cargo xtask test smp-kill`：同じ`-smp 2`構成で、眠ってからsyscallを挟まずに計算を続けるvictim三つと、それらを計算の途中で一つずつkillするkillerをpayloadとして走らせます。`kill`は、対象が別のhartで実行中ならそのhartへSBI IPIを送り、対象はsupervisor software割り込みでkernelへ戻ってから回収されます。kernelは、killされたprocessのtrapが次のtickより先にIPIで届いた回数（trap時に`sip`のSTIPが立っていない回）を数え、1回以上のときだけmarkerを出します。testはmarkerに加えて、三つのvictimの終了（終了コード75）が全てkillerの終了より先に届くことを確かめます。
-- `cargo xtask test --smp 2 <test>`：`smp-*`以外のQEMU testを2 hartのQEMU `virt`で起動します。payloadを走らせるtestでは、secondary hartもdispatch loopへ参加して二つのhartでprocessを実行します。marker modeのtestではsecondary hartはSBI HSMで止まったまま残り、kernelは1 hartのときと同じ経路を通ります。OpenSBIが抽選でhart 1からkernelを起動した回も、FDTから引いたhart番号とPLIC contextで同じ検査を通ることを確かめます。`cargo xtask check`は最後の段階で全QEMU testをこの構成でもう一度実行します。`--repeat <n>`を足すと同じ計画をn回続けて実行し、OpenSBIがhart 1から起動する回を含めて確かめられます。
+- `cargo xtask test smp-four`：`-smp 4`で、`smp-sched`と同じguestを四つ走らせます。kernelは`smp-sched`と同じtest用のbuildでsecondary hartを三つ起こし、harnessは四つのhartが同時にprocessを実行したことを示す`harts=4 parallel=4`のmarkerと、四つの終了を確かめます。
+- `cargo xtask test --smp 2 <test>`：`smp-*`以外のQEMU testを2 hartのQEMU `virt`で起動します。`--smp`には1から4を指定でき、`--smp 4`なら4 hartで起動します。payloadを走らせるtestでは、secondary hartもdispatch loopへ参加して全てのhartでprocessを実行します。marker modeのtestではsecondary hartはSBI HSMで止まったまま残り、kernelは1 hartのときと同じ経路を通ります。OpenSBIが抽選でhart 0以外からkernelを起動した回も、FDTから引いたhart番号とPLIC contextで同じ検査を通ることを確かめます。`cargo xtask check`は最後の段階で全QEMU testをこの構成でもう一度実行します。`--repeat <n>`を足すと同じ計画をn回続けて実行し、OpenSBIがhart 0以外から起動する回を含めて確かめられます。
 
 addressと占有範囲は[メモリーマップ](memory-map.md)、用語は[用語集](glossary.md)を参照してください。

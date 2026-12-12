@@ -107,7 +107,7 @@ fn reclaim_process_table(table: &mut ProcessTable, frames: &mut dyn FrameSource)
     }
 }
 
-/// 二つのhartが共有するscheduler状態。BKLを持つhartだけが読み書きする。
+/// 全hartが共有するscheduler状態。BKLを持つhartだけが読み書きする。
 /// 戻らない`run_boot_payload`のframeに置き、`SCHEDULER`から指す。
 #[cfg(target_arch = "riscv64")]
 struct Scheduler {
@@ -136,7 +136,7 @@ static SCHEDULER: AtomicPtr<Scheduler> = AtomicPtr::new(core::ptr::null_mut());
 
 /// production payload path: Ready frameを送り、予約窓の全imageをprocessとして
 /// spawnし、timerプリエンプションのround-robinで全processが終了するまで回す。
-/// QEMUが二つ目のhartを持てば、それもschedulerへ参加させる。
+/// QEMUがhartを複数持てば、`hart::MAX_HARTS`個までをschedulerへ参加させる。
 ///
 /// `read`は入力未到着のとき`Blocked`としてkernelへ戻り、processはstdin待ち
 /// 状態で再選対象から外れる。入力が届くとecallがやり直されて完了する。
@@ -277,13 +277,11 @@ pub(crate) fn run_boot_payload(
     SCHEDULER.store(scheduler_ptr, Ordering::Release);
 
     // 最初のdispatchまでBKLを持ったままsecondary hartを起こす。secondaryは
-    // boot hartが最初のprocessをU-modeへ送り出してから次のprocessを選ぶ。
-    // `-smp 1`ではSBIが存在しないhartとして拒み、boot hartだけで回す。
+    // boot hartが最初のprocessをU-modeへ送り出してから、BKLを待った順に
+    // 次のprocessを選ぶ。`-smp 1`ではSBIが存在しないhartとして拒み、
+    // boot hartだけで回す。
     crate::smp::lock();
-    let harts = match crate::smp::start(hart::current().hart_id(), secondary_main) {
-        Ok(_) => 2,
-        Err(_) => 1,
-    };
+    let harts = 1 + crate::smp::start_all(hart::current().hart_id(), secondary_main);
     // Safety: BKLを持ち、`scheduler_ptr`はこのframeの生きた状態を指す。
     unsafe { schedule(scheduler_ptr) };
 
@@ -321,20 +319,23 @@ pub(crate) fn run_boot_payload(
     }
     #[cfg(feature = "qemu-test-smp-sched")]
     {
-        // 二つのhartが同時にprocessを実行した（`__run_user`中のhartが2に
-        // 達した）ことと、両方のhartがdispatchしたことの観測marker。
-        let boot = hart::all()[0].dispatches();
-        let secondary = hart::all()[1].dispatches();
+        // 起こした全hartが同時にprocessを実行した（`__run_user`中のhartが
+        // hart数に達した）ことと、どのhartもdispatchしたことの観測marker。
+        // dispatchの回数は、slotの順にcommaで区切って出す。
+        let started = &hart::all()[..harts];
         let parallel = scheduler.max_running;
-        if harts == 2 && parallel == 2 && boot > 0 && secondary > 0 {
-            crate::println!(
-                "[MINIOS_TEST] smp-sched: ok harts={harts} parallel={parallel} dispatches={boot},{secondary}"
-            );
+        let verdict = if harts >= 2
+            && parallel == harts
+            && started.iter().all(|local| local.dispatches() > 0)
+        {
+            "ok"
         } else {
-            crate::println!(
-                "[MINIOS_TEST] smp-sched: failed harts={harts} parallel={parallel} dispatches={boot},{secondary}"
-            );
-        }
+            "failed"
+        };
+        crate::println!(
+            "[MINIOS_TEST] smp-sched: {verdict} harts={harts} parallel={parallel} dispatches={}",
+            DispatchCounts(started)
+        );
     }
     #[cfg(feature = "qemu-test-smp-wake")]
     {
@@ -342,7 +343,7 @@ pub(crate) fn run_boot_payload(
         // tickより先に起きたことの観測marker。tickでしか起きない実装では
         // 0のままになる。
         let wakes = crate::smp::ipi_wakes();
-        if harts == 2 && wakes > 0 {
+        if harts >= 2 && wakes > 0 {
             crate::println!("[MINIOS_TEST] smp-wake: ok harts={harts} ipi_wakes={wakes}");
         } else {
             crate::println!("[MINIOS_TEST] smp-wake: failed harts={harts} ipi_wakes={wakes}");
@@ -354,7 +355,7 @@ pub(crate) fn run_boot_payload(
         // IPIで届いたことの観測marker。IPIを送らない実装では、killされた
         // processはtickでしかkernelへ戻らず、0のままになる。
         let kicks = crate::smp::kill_kicks();
-        if harts == 2 && kicks > 0 {
+        if harts >= 2 && kicks > 0 {
             crate::println!("[MINIOS_TEST] smp-kill: ok harts={harts} kicks={kicks}");
         } else {
             crate::println!("[MINIOS_TEST] smp-kill: failed harts={harts} kicks={kicks}");
@@ -389,7 +390,24 @@ pub(crate) fn run_boot_payload(
     successful_payload_shutdown()
 }
 
-/// secondary hartのentry。`smp::start`のstubが専用stackを立ててから入る。
+/// smp-sched検査のmarkerで、各hartのdispatch回数をslotの順にcommaで区切って書く。
+#[cfg(feature = "qemu-test-smp-sched")]
+struct DispatchCounts<'a>(&'a [hart::HartLocal]);
+
+#[cfg(feature = "qemu-test-smp-sched")]
+impl core::fmt::Display for DispatchCounts<'_> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for (index, local) in self.0.iter().enumerate() {
+            if index > 0 {
+                formatter.write_str(",")?;
+            }
+            write!(formatter, "{}", local.dispatches())?;
+        }
+        Ok(())
+    }
+}
+
+/// secondary hartのentry。`smp::start_all`のstubが専用stackを立ててから入る。
 /// kernel address spaceとtrap入口を整え、boot hartと同じdispatch loopを回す。
 /// tableが空になったら割り込みを止めて眠り、boot hartのshutdownを待つ。
 #[cfg(target_arch = "riscv64")]
@@ -524,8 +542,9 @@ unsafe fn dispatch(scheduler: *mut Scheduler, pid: usize, frames: &mut GlobalFra
             kernel_satp,
             process.kernel_stack_top(),
         );
-        // このhartが選んだ後も仕事が残り、もう一方のhartがidleで眠って
-        // いれば、IPIで起こして拾わせる。
+        // このhartが選んだ後も仕事が残り、idleで眠るhartがあれば、その一つを
+        // IPIで起こして拾わせる。起きたhartも選んだ後にここを通るため、
+        // 仕事が残る限り次のidleのhartへ起床がつながる。
         crate::smp::wake_idle_hart(|| state.table.has_waiting_work(time::ticks()));
         entry
     };
