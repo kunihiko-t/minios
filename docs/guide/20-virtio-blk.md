@@ -75,10 +75,20 @@ statusには事前に`0xff`を書き、avail ringのslotへchain先頭のdescrip
 
 完了待ちは`used.idx`が前回値から変わるまでのbusy loopです。
 process実行窓では`QUICK_POLL_LIMIT`（4,096回）で打ち切って`WouldBlock`を返し、callerを`BlockedOnIo`へ退避させます。
+このときrequestは`in_flight`としてdeviceに残り、used-buffer割り込みで起きた再試行が完了を回収します。
 それ以外の文脈では`POLL_LIMIT`（5,000,000回）を超えると`Timeout`を返します。
-完了後は`fence(Acquire)`でdeviceの書き込みを確定させ、used要素を読み、`InterruptStatus`の値を`InterruptACK`へ書き戻します。
+完了後は`fence(Acquire)`でdeviceの書き込みを確定させ、used要素とstatus byteを読みます。
+`InterruptStatus`のackはPLICのclaim側（第25章）が行い、pollingの経路では触りません。
 used要素の`id`が0以外なら`BadUsedId`、status byteが0以外なら`DeviceStatus`を返します。
-requestは常に一件ずつ発行して完了まで待つため、descriptor 0..2を毎回使い回せます。
+
+descriptor 0..2とdata bufferは全requestで共有するため、次のrequestは前のrequestの完了を回収してから流します。
+前のrequestがまだdeviceに残っている場合、process実行窓では待たずに`WouldBlock`を返します。
+FSを変更するopやkernel shellのように退避先の無い文脈では、別processの読み込みが残っていても、自分のrequestと同じく`POLL_LIMIT`回まで完了を待ちます。
+ここで待たずに`Timeout`を返すと、複数のhartで別processの読み込みと重なっただけで、fileへの書き込みが`EIO`で失敗するためです。
+回収した完了が同じsectorの読み込みなら、そのまま自分の結果として使います。
+それ以外の完了は破棄して自分のrequestを流し、寝ていたprocessは再試行で同じrequestを流し直します。
+書き込みは同じdataを流し直しても害が無いため、残っていた完了を使わずに必ず流し直します。
+`Timeout`で諦めた前の書き込みの完了を、今回のdataが届いた証拠と取り違えないためです。
 
 [`SectorReader`](../../kernel/src/storage/mod.rs)の`read_sector`と`SectorWriter`の`write_sector`は、どちらも先に`lba`が容量未満かを確かめ、範囲外なら`BadLba`を返します。
 `read_sector`は完了後にdata bufferを呼び出し側へコピーし、`write_sector`は送信前にbufferへコピーします。

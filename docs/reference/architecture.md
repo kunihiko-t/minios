@@ -149,6 +149,7 @@ ELF loaderが返す`LoadedImage`は、実行前は**inactive**です。
   file I/Oも同じモデルで、virtioのrequest完了が短期poll内に来ない場合は呼び出しprocessを`BlockedOnIo`へ移し、used-buffer割り込みが届いた時点で起こして同じecallをやり直します。
   retryは`in_flight`なrequestの完了をused ringから回収するため、desc chainの再投入は起きません。
   この中断が許されるのは`read`/`pread`/`open`/`stat`/`readdir`などの読み取り系だけで、`write`/`pwrite`/`create`/`unlink`/`rename`/`mkdir`/`rmdir`のような更新系は部分commitを残したままやり直すと壊れるため、opの間だけ`WouldBlock`を無効にしてrequestをinlineで完結させます。
+  更新系のopは、別processの読み込みがdeviceに残っていれば、その完了を待ってから自分のrequestを流します。
   Stdin frameの受信は`StdinStaging`内の再開可能なdecoderがbyte単位で蓄積し、frame途中でbyteが尽きた再試行は`WouldBlock`として再び`Blocked`へ戻るため、受信途中の間も他processが進み続けます。
 
 ### シェル

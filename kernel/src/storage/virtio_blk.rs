@@ -252,30 +252,64 @@ impl<M: Mmio, R: DerefMut<Target = VirtioRegion>> VirtioBlk<M, R> {
         Ok(())
     }
 
+    /// `in_flight`の完了を最大`limit`回pollして回収する。回収できたか、
+    /// 元々in-flightが無ければ`true`。
+    fn poll_completion(&mut self, limit: u32) -> bool {
+        let mut spins = 0u32;
+        while !self.try_drain_completion() {
+            spins += 1;
+            if spins > limit {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 前のrequestがdeviceに残っていれば、その完了を回収してから次へ進む。
+    /// desc chainとdata bufferはrequest間で共有のため、完了を回収するまで
+    /// 次のrequestを流せず、data bufferも書き換えられない。
+    /// process実行窓では待たずに`WouldBlock`を返し、used-buffer割り込みで
+    /// 起きた再試行に任せる。それ以外の文脈（FSを変更するopやkernel
+    /// shell）には退避先が無いため、別processの読み込みが残っていても
+    /// 自分のrequestと同じく`POLL_LIMIT`まで待ち、来なければ`Timeout`を返す。
+    /// 回収した別processの完了は`done`に残り、次のsubmitが破棄する。
+    /// 寝ているprocessは、割り込みで起きた再試行で同じrequestを流し直す。
+    fn wait_for_previous(&mut self) -> Result<(), VirtioError> {
+        if IO_BLOCK_ALLOWED.load(Ordering::Relaxed) {
+            if self.try_drain_completion() {
+                Ok(())
+            } else {
+                Err(VirtioError::WouldBlock)
+            }
+        } else if self.poll_completion(POLL_LIMIT) {
+            Ok(())
+        } else {
+            Err(VirtioError::Timeout)
+        }
+    }
+
     /// request header + data + statusの3-desc chainをqueueへ流し、
     /// used ringの完了をboundedに待つ。`request_type`はIN(読み)または
     /// OUT(書き)で、OUTの場合はdata descをdevice-readableにするため
-    /// `DESC_WRITE`を外す。直前に回収した完了が同じrequestならdescを
-    /// 再投入せずそのまま結果を返す。完了が短期poll内に来ない場合は、
+    /// `DESC_WRITE`を外す。直前に回収した完了が同じsectorの読み込みなら
+    /// descを再投入せずそのまま結果を返す。完了が短期poll内に来ない場合は、
     /// process実行窓では`WouldBlock`（再試行で回収）、それ以外では
     /// `POLL_LIMIT`まで待って`Timeout`を返す。
     fn submit_sector_request(&mut self, lba: u32, request_type: u32) -> Result<(), VirtioError> {
         // 前のin-flightが未完了のまま残っている間はdesc chainを再利用
-        // できないため、完了が取れなければ待機へ回す。blockingでない文脈
-        // （shell/probe）のcallerには退避先が無いため`Timeout`を返す。
-        if !self.try_drain_completion() {
-            return Err(if IO_BLOCK_ALLOWED.load(Ordering::Relaxed) {
-                VirtioError::WouldBlock
-            } else {
-                VirtioError::Timeout
-            });
-        }
+        // できない。
+        self.wait_for_previous()?;
         // RV32ではOUT request自体がcfg除外されるため`BLK_REQUEST_OUT`は
         // 未定義であり、IN以外=writeで判定する。
         let write = request_type != BLK_REQUEST_IN;
+        // 再試行が回収してよいのは読み込みの完了だけである。書き込みは
+        // 同じdataを流し直しても害が無いため常に流し直す。残っている
+        // 書き込みの完了は`Timeout`で諦めた前の書き込みのものかもしれず、
+        // 今回のdataがdeviceへ渡った証拠にならない。
         if let Some(done) = self.done.take()
+            && !write
+            && !done.write
             && done.lba == lba
-            && done.write == write
         {
             return self.check_done(done);
         }
@@ -352,17 +386,13 @@ impl<M: Mmio, R: DerefMut<Target = VirtioRegion>> VirtioBlk<M, R> {
         } else {
             POLL_LIMIT
         };
-        let mut spins = 0u32;
-        while !self.try_drain_completion() {
-            spins += 1;
-            if spins > limit {
-                // `in_flight`は残したまま返し、再試行のdrainが完了を拾う。
-                return Err(if blocking {
-                    VirtioError::WouldBlock
-                } else {
-                    VirtioError::Timeout
-                });
-            }
+        if !self.poll_completion(limit) {
+            // `in_flight`は残したまま返し、再試行のdrainが完了を拾う。
+            return Err(if blocking {
+                VirtioError::WouldBlock
+            } else {
+                VirtioError::Timeout
+            });
         }
         let Some(done) = self.done.take() else {
             return Err(VirtioError::Timeout);
@@ -393,14 +423,8 @@ impl<M: Mmio, R: DerefMut<Target = VirtioRegion>> crate::storage::SectorWriter f
         }
         // data bufferはrequest間で共有のため、前のin-flight requestが残る間に
         // copyするとdeviceが新dataを旧requestへ書き込み得る。submitの入口
-        // drainと同じ待機をcopyの前にも行う。
-        if !self.try_drain_completion() {
-            return Err(if IO_BLOCK_ALLOWED.load(Ordering::Relaxed) {
-                VirtioError::WouldBlock
-            } else {
-                VirtioError::Timeout
-            });
-        }
+        // と同じ待機をcopyの前にも行う。
+        self.wait_for_previous()?;
         self.region.data.copy_from_slice(source);
         self.submit_sector_request(lba, BLK_REQUEST_OUT)
     }
@@ -410,16 +434,25 @@ impl<M: Mmio, R: DerefMut<Target = VirtioRegion>> crate::storage::SectorWriter f
 mod tests {
     extern crate std;
 
+    use core::cell::Cell;
     use std::alloc::{Layout, alloc_zeroed, dealloc};
     use std::vec::Vec;
 
     use super::{Mmio, VirtioBlk, VirtioError, VirtioRegion, reg};
     use crate::storage::SectorReader;
 
+    /// `TestRegion`が遅れて完了させた読み込みのdata。
+    const LATE_READ_FILL: u8 = 0xa5;
+
     /// host test用の4 KiB整列領域。deviceがDMA先として解釈するため、
     /// `VirtioRegion`の型整列 (4 KiB) をLayoutでも保証する。
     struct TestRegion {
         ptr: *mut VirtioRegion,
+        /// `Some(n)`なら、regionをさらにn回参照した次の参照の直前に、
+        /// deviceに残っているrequestを完了させる。driverはused ringを
+        /// pollするたびにregionを参照するため、「待っている途中で別process
+        /// のrequestが終わる」順序をthread無しで決まった形に再現できる。
+        complete_after: Cell<Option<u32>>,
     }
 
     impl TestRegion {
@@ -428,19 +461,48 @@ mod tests {
                 Layout::from_size_align(core::mem::size_of::<VirtioRegion>(), 4096).unwrap();
             let ptr = unsafe { alloc_zeroed(layout) } as *mut VirtioRegion;
             assert!(!ptr.is_null());
-            Self { ptr }
+            Self {
+                ptr,
+                complete_after: Cell::new(None),
+            }
+        }
+
+        /// regionを参照するたびに呼び、`complete_after`を数える。完了させる
+        /// requestが読み込みなら、実deviceと同じくdata bufferへ
+        /// `LATE_READ_FILL`を書いてからstatusとused ringを進める。
+        fn tick(&self) {
+            match self.complete_after.get() {
+                None => {}
+                Some(0) => {
+                    self.complete_after.set(None);
+                    unsafe {
+                        if (*self.ptr).request.request_type == super::BLK_REQUEST_IN {
+                            (*self.ptr).data = [LATE_READ_FILL; 512];
+                        }
+                        (*self.ptr).status = super::BLK_STATUS_OK;
+                        let used = &raw mut (*self.ptr).used;
+                        let idx = (*used).idx;
+                        (*used).elems[(idx % super::QUEUE_LEN as u16) as usize] =
+                            super::UsedElem { id: 0, len: 1 };
+                        (*used).idx = idx.wrapping_add(1);
+                    }
+                }
+                Some(n) => self.complete_after.set(Some(n - 1)),
+            }
         }
     }
 
     impl core::ops::Deref for TestRegion {
         type Target = VirtioRegion;
         fn deref(&self) -> &VirtioRegion {
+            self.tick();
             unsafe { &*self.ptr }
         }
     }
 
     impl core::ops::DerefMut for TestRegion {
         fn deref_mut(&mut self) -> &mut VirtioRegion {
+            self.tick();
             unsafe { &mut *self.ptr }
         }
     }
@@ -499,6 +561,22 @@ mod tests {
             device.config[0] = capacity as u32;
             device.config[1] = (capacity >> 32) as u32;
             device
+        }
+
+        /// QUEUE_NOTIFYを受けたdevice。driverは1本のdesc chainを使い回す
+        /// ため、未完了のrequestが残る間に次をnotifyするのは、deviceが
+        /// 処理中のchainを書き換える誤りである。
+        fn notify(&mut self) {
+            unsafe {
+                let avail = &*(self.driver_addr as *const super::AvailRing);
+                let used = &*(self.device_addr as *const super::UsedRing);
+                assert_eq!(
+                    avail.idx.wrapping_sub(used.idx),
+                    1,
+                    "notified while an earlier request was still in flight"
+                );
+            }
+            self.complete_request();
         }
 
         fn complete_request(&mut self) {
@@ -605,7 +683,7 @@ mod tests {
                 reg::QUEUE_READY => {}
                 reg::QUEUE_SEL => {}
                 reg::INTERRUPT_ACK => self.regs[reg::INTERRUPT_STATUS / 4] &= !value,
-                reg::QUEUE_NOTIFY => self.complete_request(),
+                reg::QUEUE_NOTIFY => self.notify(),
                 _ => {}
             }
         }
@@ -754,10 +832,20 @@ mod tests {
     /// 並行実行の窓を閉じる。
     static IO_BLOCK_FLAG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// `IO_BLOCK_FLAG_LOCK`を取り、flagを既定のfalseへ戻す。flagを立てた
+    /// まま失敗したtestがあっても、後続のtestは巻き込まれずに走る。
+    fn lock_io_block_flag() -> std::sync::MutexGuard<'static, ()> {
+        let guard = IO_BLOCK_FLAG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::set_io_block_allowed(false);
+        guard
+    }
+
     // Catches a missing poll bound or a missing used-id validation.
     #[test]
     fn read_sector_times_out_and_validates_used_id() {
-        let _flag_lock = IO_BLOCK_FLAG_LOCK.lock().unwrap();
+        let _flag_lock = lock_io_block_flag();
         let (mut device, region) = device_and_region();
         device.never_complete = true;
         let mut blk = VirtioBlk::init(device, region).unwrap();
@@ -774,7 +862,7 @@ mod tests {
     // retry forgetting to drain the same completion before resubmitting.
     #[test]
     fn blocked_read_collects_the_in_flight_completion_on_retry() {
-        let _flag_lock = IO_BLOCK_FLAG_LOCK.lock().unwrap();
+        let _flag_lock = lock_io_block_flag();
         let (mut device, region) = device_and_region();
         for (i, byte) in device.sector_data.iter_mut().enumerate() {
             *byte = (i % 251) as u8;
@@ -799,7 +887,7 @@ mod tests {
     // request's, or being dropped without resubmitting the new request.
     #[test]
     fn retry_with_a_different_sector_discards_the_stale_completion() {
-        let _flag_lock = IO_BLOCK_FLAG_LOCK.lock().unwrap();
+        let _flag_lock = lock_io_block_flag();
         let (mut device, region) = device_and_region();
         device.never_complete = true;
         let mut blk = VirtioBlk::init(device, region).unwrap();
@@ -814,5 +902,86 @@ mod tests {
         assert_eq!(blk.read_sector(5, &mut buf), Ok(()));
         assert!(blk.in_flight.is_none());
         super::set_io_block_allowed(false);
+    }
+
+    // Catches a caller that cannot park (an FS-changing op) failing with
+    // Timeout as soon as it finds another process's read still in flight,
+    // instead of waiting for that read to finish.
+    #[test]
+    fn non_blocking_write_waits_for_another_processs_in_flight_read() {
+        use crate::storage::SectorWriter;
+
+        let _flag_lock = lock_io_block_flag();
+        let (mut device, region) = device_and_region();
+        device.never_complete = true;
+        let mut blk = VirtioBlk::init(device, region).unwrap();
+        // 別processの読み込みがdeviceに残り、そのprocessは寝ている。
+        super::set_io_block_allowed(true);
+        let mut buf = [0u8; 512];
+        assert_eq!(blk.read_sector(0, &mut buf), Err(VirtioError::WouldBlock));
+        super::set_io_block_allowed(false);
+
+        // FSを変更するopの書き込みは、その読み込みが終わるのを待ってから
+        // 自分のrequestを流す。
+        blk.mmio.never_complete = false;
+        blk.region.complete_after.set(Some(1_000));
+        let source: [u8; 512] = core::array::from_fn(|index| (index % 239) as u8);
+        assert_eq!(blk.write_sector(7, &source), Ok(()));
+        assert_eq!(blk.region.complete_after.get(), None);
+        assert_eq!(blk.mmio.sector_data, source);
+        assert!(blk.in_flight.is_none());
+    }
+
+    // Catches a caller that can park spinning on another process's request,
+    // or a caller that cannot park submitting over a request still in flight.
+    #[test]
+    fn read_parks_or_waits_while_another_processs_read_is_in_flight() {
+        let _flag_lock = lock_io_block_flag();
+        let (mut device, region) = device_and_region();
+        for (i, byte) in device.sector_data.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        device.never_complete = true;
+        let mut blk = VirtioBlk::init(device, region).unwrap();
+        super::set_io_block_allowed(true);
+        let mut buf = [0u8; 512];
+        assert_eq!(blk.read_sector(0, &mut buf), Err(VirtioError::WouldBlock));
+
+        // process実行窓の読み込みは待たずに寝る。前のrequestは残る。
+        blk.region.complete_after.set(Some(1_000));
+        assert_eq!(blk.read_sector(5, &mut buf), Err(VirtioError::WouldBlock));
+        assert!(blk.region.complete_after.get().is_some());
+        assert!(blk.in_flight.is_some());
+        super::set_io_block_allowed(false);
+
+        // 退避先の無い文脈の読み込みは、前のrequestの完了を待ってから流す。
+        blk.mmio.never_complete = false;
+        assert_eq!(blk.read_sector(5, &mut buf), Ok(()));
+        assert_eq!(blk.region.complete_after.get(), None);
+        assert_eq!(buf[250], 250);
+        assert!(blk.in_flight.is_none());
+    }
+
+    // Catches a write taking the late completion of an earlier, timed-out
+    // write to the same sector as its own, which drops the new data.
+    #[test]
+    fn write_after_a_timed_out_write_to_the_same_sector_sends_the_new_data() {
+        use crate::storage::SectorWriter;
+
+        let _flag_lock = lock_io_block_flag();
+        let (mut device, region) = device_and_region();
+        device.never_complete = true;
+        let mut blk = VirtioBlk::init(device, region).unwrap();
+        let old = [0x11u8; 512];
+        assert_eq!(blk.write_sector(4, &old), Err(VirtioError::Timeout));
+
+        // 諦めた書き込みが遅れて終わった後、同じsectorへ別のdataを書く。
+        blk.mmio.never_complete = false;
+        blk.mmio.complete_request();
+        assert_eq!(blk.mmio.sector_data, old);
+        let new = [0x22u8; 512];
+        assert_eq!(blk.write_sector(4, &new), Ok(()));
+        assert_eq!(blk.mmio.sector_data, new);
+        assert!(blk.in_flight.is_none());
     }
 }

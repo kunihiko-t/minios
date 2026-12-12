@@ -103,10 +103,12 @@
 - **考えられる原因**：OpenSBIは抽選でどのhartからkernelを起動するかを決めるため、hart idやPLICのcontextを0番に固定した実装は、hart 0以外から起動した回だけ失敗する。
   payloadを走らせるtestでは複数のhartが同時にprocessを実行するため、big kernel lockや`on_cpu`の扱いの誤りも表に出る。
   `smp-four`や`--smp 4`だけで失敗するなら、secondary hartごとのslotとstackの割り当てを疑う。
+  fileを書き換えるcommandだけが`EIO`で失敗するなら（guestの`print failed`によるpanicを含む）、virtio-blkのrequestが重なったときの扱いを疑う。
 - **修正方法**：失敗時の出力にあるOpenSBIのbannerで`Boot HART ID`を確かめる。
   0以外のときだけ失敗するなら、hart idを`kernel_main`の`a0`から、PLICのS-mode contextをFDTの`interrupts-extended`から引いているかを調べる。
   `MiniOS smp: hart slot N took the kernel lock twice`と`released the kernel lock held by`はBKLの取り方と手放し方の誤りを、`MiniOS hart: tp=... does not point at a hart slot`は`tp`の設定漏れを、`MiniOS hart: hart N started without a reserved slot`はslotを割り当てる前に起こしたhartを示す。
   BKLを取る場所と手放す場所は、[第24章](../guide/24-smp.md)と照合する。
+  別processの読み込みがdeviceに残っている間に更新系のopが来た場合の待ち方は、[第20章](../guide/20-virtio-blk.md)と照合する。
   user shellの操作で起きる失敗は、`cargo xtask sh --smp 2`で同じcommandを手で繰り返して再現する。
 
 ## networkの検査が失敗する
