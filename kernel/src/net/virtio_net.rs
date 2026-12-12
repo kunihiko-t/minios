@@ -51,13 +51,6 @@ pub struct NetQueueRegion {
     tx_frame: [u8; ETH_FRAME_MAX],
 }
 
-impl NetQueueRegion {
-    /// 領域のベースアドレス。恒等mapの下で物理アドレスとして使う。
-    fn base(&self) -> usize {
-        self as *const Self as usize
-    }
-}
-
 /// rx buffer 2個分の1 page。descがbufferの物理アドレスを個別に指す
 /// ため、page同士が連続している必要はない。page末尾の余りは
 /// `align(4096)`が埋める。
@@ -66,17 +59,14 @@ pub struct NetRxBufPage {
     bufs: [[u8; RX_BUF_LEN]; RX_BUFS_PER_PAGE],
 }
 
-impl NetRxBufPage {
-    /// 領域のベースアドレス。恒等mapの下で物理アドレスとして使う。
-    fn base(&self) -> usize {
-        self as *const Self as usize
-    }
-}
-
 // kernelは各regionをframe poolの1 pageへ置く。4 KiBを超えると隣の
 // frameを壊すため、buildの時点で止める。
 const _: () = assert!(core::mem::size_of::<NetQueueRegion>() == 4096);
 const _: () = assert!(core::mem::size_of::<NetRxBufPage>() == 4096);
+// regionが1 pageにちょうど重なることは型の`align(4096)`が保証する。Rustの
+// 参照は必ず型の整列を満たすため、`init`は実行時に整列を検査しない。
+const _: () = assert!(core::mem::align_of::<NetQueueRegion>() == 4096);
+const _: () = assert!(core::mem::align_of::<NetRxBufPage>() == 4096);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetError {
@@ -87,9 +77,8 @@ pub enum NetError {
     /// deviceがVIRTIO_NET_F_MACを提供しない。
     NoMac,
     QueueTooSmall,
-    /// 渡された領域が4 KiB整列していない。
-    MisalignedRegion,
-    /// used ringが`POLL_LIMIT`回のpoll内に進まなかった。
+    /// deviceが上限回数のpoll内に応じなかった。resetの完了、tx完了の
+    /// used ring、MAC読み取りの`ConfigGeneration`の一致のいずれかである。
     Timeout,
     /// deviceがqueueへ期待と違うdescriptor idを返した。
     BadUsedId(u32),
@@ -133,13 +122,6 @@ impl<M: Mmio, R: DerefMut<Target = NetQueueRegion>, B: DerefMut<Target = NetRxBu
     /// `rx_pages`をdropし、呼び出し側の所有権型 (frame wrapper等) が
     /// 供給元へ返す。
     pub fn init(mut mmio: M, region: R, rx_pages: [B; RX_BUF_PAGES]) -> Result<Self, NetError> {
-        if !region.base().is_multiple_of(4096)
-            || rx_pages
-                .iter()
-                .any(|page| !page.base().is_multiple_of(4096))
-        {
-            return Err(NetError::MisalignedRegion);
-        }
         virtio::begin_init(&mut mmio, DEVICE_ID_NET)?;
 
         // feature negotiation: VERSION_1とF_MACだけを受け取り、deviceが示す
@@ -339,23 +321,18 @@ impl<M: Mmio, R: DerefMut<Target = NetQueueRegion>, B: DerefMut<Target = NetRxBu
         Ok(true)
     }
 
-    /// 前のtx完了をboundedに待つ。`POLL_LIMIT`を超えたら`Timeout`を返し、
-    /// `tx_in_flight`は残す（次回submitが改めて完了を拾う）。
+    /// 前のtx完了を最大`POLL_LIMIT`回pollして待つ。来なければ`Timeout`を
+    /// 返し、`tx_in_flight`は残す（次回submitが改めて完了を拾う）。
     fn wait_tx_complete(&mut self) -> Result<(), NetError> {
-        let mut spins = 0u32;
-        while self.tx_in_flight {
-            match self.try_drain_tx() {
-                Ok(true) => {}
-                Ok(false) => {
-                    spins += 1;
-                    if spins > POLL_LIMIT {
-                        return Err(NetError::Timeout);
-                    }
-                }
-                Err(error) => return Err(error),
+        if !self.tx_in_flight {
+            return Ok(());
+        }
+        for _ in 0..POLL_LIMIT {
+            if self.try_drain_tx()? {
+                return Ok(());
             }
         }
-        Ok(())
+        Err(NetError::Timeout)
     }
 
     /// ethernet frameをvirtio_net_hdr付きでtx queueへ流し、used完了を
@@ -423,8 +400,9 @@ mod tests {
     /// QEMUが最初のNICへ割り当てる既定のMAC。
     const QEMU_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
-    /// 整列済みregionをheap上に確保する所有権型。`NetQueueRegion`は
-    /// `align(4096)`のため`Box`の整列保証 (16) では不足する。
+    /// 0で埋めた整列済みregionをheap上に確保する所有権型。
+    /// `NetQueueRegion`には値を組み立てるconstructorが無いため、
+    /// `alloc_zeroed`で確保したpageをそのまま使う。
     struct TestQueueRegion {
         ptr: *mut NetQueueRegion,
     }

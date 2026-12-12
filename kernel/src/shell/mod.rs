@@ -60,7 +60,7 @@ type Rv32Storage = crate::storage::fat32::Fat32<
 pub(crate) type Rv64Storage = crate::storage::fat32::Fat32<
     crate::storage::virtio_blk::VirtioBlk<
         crate::drivers::virtio_mmio::MmioRegs,
-        crate::VirtioRegionPage,
+        crate::FrameRegion<crate::storage::virtio_blk::VirtioRegion>,
     >,
 >;
 
@@ -350,7 +350,7 @@ pub(crate) fn probe_and_mount(
         let Some(frame) = frames.allocate() else {
             return Err(Rv64StorageError::NoFrames);
         };
-        match VirtioBlk::init(mmio, crate::VirtioRegionPage::new(frame)) {
+        match VirtioBlk::init(mmio, crate::FrameRegion::new(frame)) {
             Ok(blk) => {
                 // block deviceのused-buffer完了をPLIC経由で受け、
                 // `BlockedOnIo`のprocessを起こせるようにする。source番号は
