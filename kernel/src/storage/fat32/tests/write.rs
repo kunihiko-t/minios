@@ -475,6 +475,45 @@ fn an_unreadable_fsinfo_sector_does_not_block_writes() {
     assert!(fs.stat("NEWDIR").unwrap().directory);
 }
 
+// Catches the mark judging an unreadable FSInfo sector by what its buffer
+// held before the failed read: a cluster taken from a FAT sector of free
+// entries leaves that buffer all zeros, which looks like an uninitialized
+// FSInfo, yet the sector that could not be read must not be written.
+#[test]
+fn an_unreadable_fsinfo_sector_is_skipped_whatever_the_buffer_held() {
+    // FAT sector 0（cluster 0..=127）は使用中、sector 1はfree。data領域は
+    // lba 34から始まり、cluster 128はlba 160にある。lba 1は無い。
+    let mut boot = writable_boot_sector();
+    write_u16(&mut boot, 48, 1);
+    write_u32(&mut boot, 36, 2);
+    let mut full = [0; 512];
+    for cluster in 0..128 {
+        write_fat_entry(&mut full, cluster, 0x0fff_ffff);
+    }
+    let mut fs = Fat32::mount(MemoryReader::with_sectors([
+        (0, boot),
+        (32, full),
+        (33, [0; 512]),
+        (160, [0; 512]),
+    ]))
+    .unwrap();
+    let mut scratch = [0; 512];
+    assert_eq!(fs.alloc_cluster(&mut scratch), Ok(128));
+    assert_eq!(read_u32(sector_of(&fs, 33), 0), 0x0fff_ffff);
+}
+
+// Catches the mark rewriting an FSInfo that already says "unknown": the
+// sector stays exactly as it is, bytes the driver does not own included.
+#[test]
+fn an_fsinfo_already_marked_unknown_is_left_alone() {
+    let mut fsinfo = fsinfo_sector(true);
+    // 予約領域に他のtoolが残した印。書き直せば消える。
+    fsinfo[4] = 0x5a;
+    let mut fs = mounted_fsinfo_fixture(fsinfo);
+    fs.create_dir("NEWDIR").unwrap();
+    assert_eq!(sector_of(&fs, 1), &fsinfo);
+}
+
 // Catches the mark reaching volumes without an FSInfo pointer: writes
 // must proceed without touching any extra sector (lba 1 is absent from
 // the fixture, so a stray write would fail with MissingSector).
@@ -797,4 +836,144 @@ fn allocation_continues_past_a_full_first_fat_sector() {
     let mut scratch = [0; 512];
     assert_eq!(fs.alloc_cluster(&mut scratch), Ok(128));
     assert_eq!(read_u32(&fs.reader.written[&33], 0), 0x0fff_ffff);
+}
+
+// Catches the FSInfo check running again on later FAT updates: only the
+// first update of a mount reads the FSInfo sector, and a volume whose BPB
+// names no FSInfo sector never reads one (lba 0 is the boot sector).
+#[test]
+fn only_the_first_fat_update_of_a_mount_reads_the_fsinfo_sector() {
+    fn used_below_128(cluster: u32) -> u32 {
+        if cluster < 128 { 0x0fff_ffff } else { 0 }
+    }
+    let mut scratch = [0; 512];
+    let mut fs = mounted_synthetic_volume(used_below_128);
+    assert_eq!(fs.alloc_cluster(&mut scratch), Ok(128));
+    assert!(!fs.reader.reads.contains(&0));
+
+    let mut boot = synthetic_boot_sector(1024, 65_535);
+    write_u16(&mut boot, 48, 1);
+    let mut fs = Fat32::mount(SyntheticDisk::new(boot, used_below_128)).unwrap();
+    assert_eq!(fs.alloc_cluster(&mut scratch), Ok(128));
+    // 最初のFAT更新が、0だけのsector 1を正しいFSInfoへ揃えた。
+    assert_eq!(fs.reader.written[&1], fsinfo_sector(true));
+    fs.reader.reads.clear();
+    assert_eq!(fs.alloc_cluster(&mut scratch), Ok(129));
+    assert!(!fs.reader.reads.contains(&1));
+}
+
+// Catches set_fat_entry keeping its cache of the FAT sector it writes when
+// the write fails part way: the first FAT already holds the new entry, so
+// a later lookup must read the disk again, not return the old entry.
+#[test]
+fn a_failed_fat_mirror_write_leaves_no_stale_cache() {
+    // FATは2面（lba 32と33）あるが、第2面のsectorだけがfixtureに無い。
+    let mut boot = writable_boot_sector();
+    boot[16] = 2;
+    let mut fat = [0; 512];
+    write_fat_entry(&mut fat, 2, 0x0fff_ffff);
+    write_fat_entry(&mut fat, 4, 0x0fff_ffff);
+    let mut fs = Fat32::mount(MemoryReader::with_sectors([(0, boot), (32, fat)])).unwrap();
+    let mut scratch = [0; 512];
+    assert_eq!(fs.next_cluster(4, &mut scratch), Ok(None));
+    assert_eq!(
+        fs.set_fat_entry(4, 5, &mut scratch),
+        Err(FatError::Read(ReadError::MissingSector(33)))
+    );
+    assert_eq!(fs.next_cluster(4, &mut scratch), Ok(Some(5)));
+}
+
+// Catches the free-slot search never giving up on a cyclic directory chain
+// whose records are all in use.
+#[test]
+fn the_free_slot_search_rejects_a_cyclic_directory_chain() {
+    let mut fs = mounted_cyclic_directory_fixture();
+    let mut scratch = [0; 512];
+    assert_eq!(
+        fs.find_free_dir_slot(2, &mut scratch),
+        Err(FatError::CorruptChain)
+    );
+}
+
+// Catches a full-sector write taking the read-modify-write path: an
+// aligned 512-byte write replaces the sector without reading it first.
+#[test]
+fn an_aligned_full_sector_write_does_not_read_the_sector() {
+    let mut fs = mounted_writable_fixture();
+    let mut file = fs.create_file("NEW.TXT").unwrap();
+    fs.reader.reads.clear();
+    fs.write_range(&mut file, 0, &[0x42; 512]).unwrap();
+    // 新しいfileはcluster 3（lba 34）を得る。
+    assert_eq!(file.first_cluster, 3);
+    assert!(!fs.reader.reads.contains(&34));
+    assert_eq!(sector_of(&fs, 34), &[0x42; 512]);
+}
+
+// Catches a write that starts inside a sector and crosses into the next
+// one copying more than the rest of the first sector.
+#[test]
+fn an_unaligned_write_across_a_sector_boundary_lands_in_both_sectors() {
+    let mut fs = mounted_writable_fixture();
+    let mut file = fs.create_file("NEW.TXT").unwrap();
+    fs.write_range(&mut file, 0, &[b'a'; 500]).unwrap();
+    assert_eq!(fs.write_range(&mut file, 500, &[b'b'; 100]), Ok(100));
+    let mut output = [0; 600];
+    assert_eq!(fs.read_range(&file, 0, &mut output), Ok(600));
+    assert!(output[..500].iter().all(|&byte| byte == b'a'));
+    assert!(output[500..].iter().all(|&byte| byte == b'b'));
+}
+
+// Catches the capacity check sizing clusters wrongly: one byte written just
+// past a full 512-byte cluster needs a second cluster.
+#[test]
+fn a_write_just_past_a_full_cluster_links_a_second_cluster() {
+    let mut fs = mounted_writable_fixture();
+    let mut file = fs.create_file("NEW.TXT").unwrap();
+    fs.write_range(&mut file, 0, &[b'a'; 512]).unwrap();
+    assert_eq!(fs.write_range(&mut file, 512, b"b"), Ok(1));
+    let mut output = [0; 513];
+    assert_eq!(fs.read_range(&file, 0, &mut output), Ok(513));
+    assert_eq!(output[512], b'b');
+}
+
+// Catches a short write in a cluster of two sectors reading and rewriting
+// the sector after the data: only the sector that changes is touched.
+#[test]
+fn a_short_write_reads_only_the_sector_it_changes() {
+    let mut fs = mounted_two_sector_cluster_fixture([0; 512], [0; 512]);
+    let mut file = fs.create_file("NEW.TXT").unwrap();
+    fs.reader.reads.clear();
+    fs.write_range(&mut file, 0, b"hello").unwrap();
+    // 新しいfileはcluster 3（lba 35と36）を得る。
+    assert_eq!(file.first_cluster, 3);
+    assert!(fs.reader.reads.contains(&35));
+    assert!(!fs.reader.reads.contains(&36));
+    assert_eq!(&sector_of(&fs, 35)[..5], b"hello");
+}
+
+// Catches the record index of an entry in the second sector of its cluster
+// being computed as if it were in the first: the descriptor names record
+// 16, and a write updates that entry, not record 0.
+#[test]
+fn a_write_updates_an_entry_in_the_second_sector_of_its_cluster() {
+    let mut second = [0; 512];
+    write_directory_entry(&mut second, 0, b"LATE    TXT", 0x20, 0, 0);
+    let mut fs = mounted_two_sector_cluster_fixture(short_entries(16), second);
+    let mut file = fs.open_file("LATE.TXT").unwrap();
+    assert_eq!(file.dir_location(), (2, 16));
+    fs.write_range(&mut file, 0, b"late").unwrap();
+    assert_eq!(fs.stat("LATE.TXT").unwrap().size, 4);
+    assert_eq!(fs.stat("E00.TXT").unwrap().size, 0);
+}
+
+// Catches the free record for a short name being located by the wrong
+// index in a cluster of two sectors: the end marker at the start of the
+// second sector is record 16, so the sixteen existing entries stay intact.
+#[test]
+fn a_short_name_takes_the_first_free_record_of_a_later_sector() {
+    let mut fs = mounted_two_sector_cluster_fixture(short_entries(16), [0; 512]);
+    let file = fs.create_file("NEW.TXT").unwrap();
+    assert_eq!(file.dir_location(), (2, 16));
+    assert!(fs.stat("E00.TXT").is_ok());
+    assert!(fs.stat("NEW.TXT").is_ok());
 }

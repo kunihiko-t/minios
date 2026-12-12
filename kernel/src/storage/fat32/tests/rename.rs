@@ -568,3 +568,59 @@ fn rename_move_extends_a_full_target_directory_chain() {
     assert_eq!(outcome.moved, Some(((2, 0), (3, 0))));
     assert_eq!(fs.open_file("SUBDIR/MOVED.TXT").unwrap().size, 11);
 }
+
+// Catches rename refusing to replace an empty target file: with no
+// clusters there is no chain to validate, and the target is replaced.
+#[test]
+fn rename_replaces_an_empty_file() {
+    let mut fs = mounted_writable_fixture();
+    fs.create_file("EMPTY.TXT").unwrap();
+    fs.rename("HELLO.TXT", "EMPTY.TXT").unwrap();
+    assert_eq!(fs.stat("EMPTY.TXT").unwrap().size, 11);
+    assert!(matches!(fs.stat("HELLO.TXT"), Err(FatError::NotFound)));
+}
+
+// Catches a move under a long name skipping the ancestry check that a
+// short name gets: a directory may not move into its own descendant.
+#[test]
+fn a_long_name_move_into_a_descendant_is_refused() {
+    let mut fs = mounted_writable_fixture();
+    fs.create_dir("SUBDIR/INNER").unwrap();
+    assert!(matches!(
+        fs.rename("SUBDIR", "SUBDIR/INNER/a long name"),
+        Err(FatError::MoveIntoItself)
+    ));
+    let root = sector_of(&fs, 33);
+    assert_eq!(&root[32..43], b"SUBDIR     ");
+}
+
+// Catches a file moved under a long name being put through the ancestry
+// check: only a directory can form a cycle, so a file move never reads the
+// target's `..` record, and a target without one still takes the file.
+#[test]
+fn a_long_name_file_move_does_not_read_the_target_dotdot() {
+    let mut fs = mounted_bad_dotdot_fixture();
+    fs.create_file("FILE.TXT").unwrap();
+    fs.rename("FILE.TXT", "BADDIR/a long file name").unwrap();
+    assert!(fs.stat("BADDIR/a long file name").is_ok());
+}
+
+// Catches a move under a long name leaving the moved directory's `..`
+// record behind: it names the new parent, and 0 once back in the root.
+#[test]
+fn a_long_name_directory_move_updates_dotdot() {
+    let mut fs = mounted_dir_rename_fixture();
+    fs.rename("SUBDIR", "EMPTYD/a long directory").unwrap();
+    // SUBDIR（cluster 5）はlba 36にある。
+    assert_eq!(record_cluster(sector_of(&fs, 36), 1), 6);
+    assert_eq!(
+        fs.open_file("EMPTYD/a long directory/NOTE.TXT")
+            .unwrap()
+            .size,
+        11
+    );
+    fs.rename("EMPTYD/a long directory", "back in the root")
+        .unwrap();
+    assert_eq!(record_cluster(sector_of(&fs, 36), 1), 0);
+    assert_eq!(fs.open_file("back in the root/NOTE.TXT").unwrap().size, 11);
+}
