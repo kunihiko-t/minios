@@ -213,6 +213,7 @@ pub enum TestKind {
     SmpWake,
     SmpStack,
     SmpKill,
+    SmpFour,
 }
 
 impl TestKind {
@@ -224,22 +225,24 @@ impl TestKind {
         Duration::from_secs(10)
     }
 
-    /// 2 hartが前提の`smp-*`検査か。これらは`--smp`の指定に依らず常に
-    /// 2 hartで起動する。他の検査は`--smp`のhart数で起動し、2 hartでも
-    /// 同じ結果になることを確かめる。
-    pub fn requires_two_harts(self) -> bool {
-        matches!(
-            self,
+    /// hart数が検査の前提になっている`smp-*`の、そのhart数。これらは`--smp`の
+    /// 指定に依らず常にこのhart数で起動する。`smp-four`は4、他の`smp-*`は2で
+    /// ある。他の検査は`None`で、`--smp`のhart数で起動し、複数のhartでも同じ
+    /// 結果になることを確かめる。
+    pub fn fixed_harts(self) -> Option<usize> {
+        match self {
             Self::SmpBoot
-                | Self::SmpTimer
-                | Self::SmpIpi
-                | Self::SmpIrq
-                | Self::SmpHeap
-                | Self::SmpSched
-                | Self::SmpWake
-                | Self::SmpStack
-                | Self::SmpKill
-        )
+            | Self::SmpTimer
+            | Self::SmpIpi
+            | Self::SmpIrq
+            | Self::SmpHeap
+            | Self::SmpSched
+            | Self::SmpWake
+            | Self::SmpStack
+            | Self::SmpKill => Some(2),
+            Self::SmpFour => Some(4),
+            _ => None,
+        }
     }
 
     fn feature(self) -> &'static str {
@@ -326,6 +329,8 @@ impl TestKind {
             Self::SmpWake => "qemu-test-smp-wake",
             Self::SmpStack => "qemu-test-smp-stack",
             Self::SmpKill => "qemu-test-smp-kill",
+            // smp-schedと同じkernelで、4 hartと4 processにして同じmarkerを要求する。
+            Self::SmpFour => "qemu-test-smp-sched",
             Self::Shell => unreachable!("the shell test boots the normal kernel"),
         }
     }
@@ -425,6 +430,7 @@ impl TestKind {
             Self::SmpWake => unreachable!("smp-wakeはcontrol frameとmarkerを検証する"),
             Self::SmpStack => unreachable!("smp-stackはcontrol frameとmarkerを検証する"),
             Self::SmpKill => unreachable!("smp-killはcontrol frameとmarkerを検証する"),
+            Self::SmpFour => unreachable!("smp-fourはcontrol frameとmarkerを検証する"),
         }
     }
 
@@ -805,7 +811,8 @@ pub fn run_user_shell(disk: Option<&Path>, harts: usize) -> Result<(), QemuError
 }
 
 /// `kind`のQEMU testを`harts`個のhartを持つQEMU `virt`で実行する。
-/// `smp-*`はsecondary hartを起動する検査なので、`harts`によらず2 hartで起動する。
+/// `smp-*`はhart数が前提の検査なので、`harts`によらず`fixed_harts`のhart数
+/// （`smp-four`は4、他は2）で起動する。
 pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<String, QemuError> {
     if kind == TestKind::Payload {
         let kernel = cargo::build_kernel(false).map_err(QemuError::Build)?;
@@ -1405,13 +1412,21 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
         );
     }
 
-    if kind == TestKind::SmpSched {
+    if matches!(kind, TestKind::SmpSched | TestKind::SmpFour) {
+        let harts = kind
+            .fixed_harts()
+            .expect("smp-sched and smp-four fix their hart count");
         let kernel = cargo::build_kernel_for_test(kind.feature()).map_err(QemuError::Build)?;
-        let bundle = PayloadBundle::create_smp_sched()?;
-        let (command, command_line) = qemu_command_with_payload(&kernel, 2, bundle.path());
+        let bundle = PayloadBundle::create_smp_sched(harts)?;
+        let (command, command_line) = qemu_command_with_payload(&kernel, harts, bundle.path());
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
-        return verify_smp_sched_result(&command_line, completed.status.code(), &completed.output);
+        return verify_smp_sched_result(
+            &command_line,
+            harts,
+            completed.status.code(),
+            &completed.output,
+        );
     }
 
     if kind == TestKind::SmpWake {
@@ -1441,9 +1456,9 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
         return verify_smp_kill_result(&command_line, completed.status.code(), &completed.output);
     }
 
-    if kind.requires_two_harts() {
+    if let Some(fixed) = kind.fixed_harts() {
         let kernel = cargo::build_kernel_for_test(kind.feature()).map_err(QemuError::Build)?;
-        let (command, command_line) = qemu_command(&kernel, 2);
+        let (command, command_line) = qemu_command(&kernel, fixed);
         return run_marker_test(kind, command, command_line, deadline);
     }
 
@@ -3623,17 +3638,21 @@ fn verify_sched_io_result(
     Ok(output_text(output))
 }
 
-/// smp-sched検査: 同じCPU-bound guestを二つ並べ、二つのhartが同時に
-/// U-modeを実行したことを示すmarkerを要求する。guestは経過時間を読む
-/// `clock`以外のsyscallを挟まずに計算を続けるため、secondary hartがschedulerへ加わっていれば、二つ目の
-/// processはもう一方の終了を待たずに別のhartで走り出す。kernelは
-/// `__run_user`中のhart数の最大値を数え、2に達し、かつ両方のhartが
-/// dispatchしたときだけmarkerを出す。両方の`ProcExit`がcode 0で届くこと、
-/// "spin done"が二回出ること、kernelが`processes=2`を報告することも確かめる。
-const SMP_SCHED_MARKER: &str = "[MINIOS_TEST] smp-sched: ok harts=2 parallel=2";
+/// smp-sched検査（2 hart）とsmp-four検査（4 hart）: 同じCPU-bound guestを
+/// hartの数だけ並べ、全てのhartが同時にU-modeを実行したことを示すmarkerを
+/// 要求する。guestは経過時間を読む`clock`以外のsyscallを挟まずに計算を
+/// 続けるため、secondary hartがschedulerへ加わっていれば、各processは他の
+/// 終了を待たずに別々のhartで走り出す。kernelは`__run_user`中のhart数の
+/// 最大値を数え、hart数に達し、かつどのhartもdispatchしたときだけmarkerを
+/// 出す。全ての`ProcExit`がcode 0で届くこと、"spin done"がhartの数だけ出る
+/// こと、kernelが`processes=<hart数>`を報告することも確かめる。
+fn smp_sched_marker(harts: usize) -> String {
+    format!("[MINIOS_TEST] smp-sched: ok harts={harts} parallel={harts} dispatches=")
+}
 
 fn verify_smp_sched_result(
     command: &str,
+    harts: usize,
     status: Option<i32>,
     output: &[u8],
 ) -> Result<String, QemuError> {
@@ -3672,10 +3691,16 @@ fn verify_smp_sched_result(
         .filter(|window| *window == DONE)
         .count();
     let summary_ok = last_diagnostic
-        .strip_prefix("\r\nMiniOS payload: ok processes=2 switches=")
+        .strip_prefix(&format!(
+            "\r\nMiniOS payload: ok processes={harts} switches="
+        ))
         .and_then(|text| text.trim().parse::<usize>().ok())
         .is_some();
-    if exits != [(0, 0), (1, 0)] || done != 2 || !summary_ok || !has_text(output, SMP_SCHED_MARKER)
+    let expected: Vec<(u32, u32)> = (0..harts as u32).map(|pid| (pid, 0)).collect();
+    if exits != expected
+        || done != harts
+        || !summary_ok
+        || !has_text(output, &smp_sched_marker(harts))
     {
         return Err(invalid());
     }
@@ -4236,11 +4261,11 @@ impl PayloadBundle {
         Self::create_with(sched_bundle_bytes(&spin, &quick)?)
     }
 
-    /// smp-sched検査用: 同じCPU-bound guestを二つ並べる。process indexは
-    /// 宣言順 (spin0=0, spin1=1)。
-    fn create_smp_sched() -> Result<Self, QemuError> {
+    /// smp-sched検査とsmp-four検査用: 同じCPU-bound guestを`count`個並べる。
+    /// process indexは宣言順 (spin0=0, spin1=1, ...)。
+    fn create_smp_sched(count: usize) -> Result<Self, QemuError> {
         let spin = built_bin_elf_bytes(crate::guest::GUEST_SMP_SPIN)?;
-        Self::create_with(smp_sched_bundle_bytes(&spin)?)
+        Self::create_with(smp_sched_bundle_bytes(&spin, count)?)
     }
 
     /// smp-wake検査用: killer（pid 0）と、stdin待ちのvictim三つ（pid 1から3）を
@@ -4448,21 +4473,18 @@ fn sched_bundle_bytes(spin: &[u8], quick: &[u8]) -> Result<Vec<u8>, QemuError> {
         })
 }
 
-/// smp-sched検証用bundle: 同じCPU-bound guestを2 image並べてmanifest v2で
-/// 組み立てる。process indexは宣言順 (spin0=0, spin1=1)。
-fn smp_sched_bundle_bytes(spin: &[u8]) -> Result<Vec<u8>, QemuError> {
-    let images = [
-        crate::bundle::BundleImage {
-            name: "spin0",
+/// smp-sched検証用bundle: 同じCPU-bound guestを`count`（4まで）image並べて
+/// manifest v2で組み立てる。process indexは宣言順 (spin0=0, spin1=1, ...)。
+fn smp_sched_bundle_bytes(spin: &[u8], count: usize) -> Result<Vec<u8>, QemuError> {
+    const NAMES: [&str; 4] = ["spin0", "spin1", "spin2", "spin3"];
+    let images: Vec<_> = NAMES[..count]
+        .iter()
+        .map(|&name| crate::bundle::BundleImage {
+            name,
             args: &[],
             elf: spin,
-        },
-        crate::bundle::BundleImage {
-            name: "spin1",
-            args: &[],
-            elf: spin,
-        },
-    ];
+        })
+        .collect();
     crate::bundle::build_multi_bundle(&images)
         .map(|bundle| bundle.bytes().to_vec())
         .map_err(|error| QemuError::Bundle {
@@ -5509,8 +5531,10 @@ mod tests {
         );
     }
 
+    // Catches an smp test that would follow `--smp` (and so could run on one
+    // hart, where it cannot pass), or a plain test pinned to a hart count.
     #[test]
-    fn only_the_smp_tests_require_two_harts() {
+    fn only_the_smp_tests_fix_their_hart_count() {
         for kind in [
             TestKind::SmpBoot,
             TestKind::SmpTimer,
@@ -5520,16 +5544,19 @@ mod tests {
             TestKind::SmpSched,
             TestKind::SmpWake,
             TestKind::SmpStack,
+            TestKind::SmpKill,
         ] {
-            assert!(kind.requires_two_harts(), "{kind:?}");
+            assert_eq!(kind.fixed_harts(), Some(2), "{kind:?}");
         }
+        assert_eq!(TestKind::SmpFour.fixed_harts(), Some(4));
+        assert_eq!(TestKind::SmpFour.feature(), TestKind::SmpSched.feature());
         for kind in [
             TestKind::Boot,
             TestKind::Payload,
             TestKind::NetUdp,
             TestKind::Shell,
         ] {
-            assert!(!kind.requires_two_harts(), "{kind:?}");
+            assert_eq!(kind.fixed_harts(), None, "{kind:?}");
         }
     }
 
@@ -6429,44 +6456,58 @@ mod tests {
         }
     }
 
+    /// smp-sched検査の出力。`processes`個のspinを報告し、`done`回の
+    /// "spin done"、`exits`の`ProcExit`、`marker`の順に並べる。
+    fn smp_sched_output(
+        processes: usize,
+        marker: &str,
+        exits: &[(u32, u32)],
+        done: usize,
+    ) -> Vec<u8> {
+        let mut output = b"OpenSBI\n".to_vec();
+        output.extend_from_slice(PAYLOAD_READY_FRAME);
+        for pid in 0..processes {
+            output.extend(control_frame(
+                FrameKind::Diagnostic,
+                format!("MiniOS sched: spawned pid={pid} name=spin{pid}\n").as_bytes(),
+            ));
+        }
+        for _ in 0..done {
+            output.extend(control_frame(FrameKind::Stdout, b"spin done\n"));
+        }
+        for &(pid, code) in exits {
+            output.extend(control_frame(
+                FrameKind::ProcExit,
+                &ProcExitPayload { pid, code }.encode(),
+            ));
+        }
+        output.extend(control_frame(
+            FrameKind::Diagnostic,
+            format!("{marker}\r\n").as_bytes(),
+        ));
+        output.extend(control_frame(
+            FrameKind::Diagnostic,
+            format!("\r\nMiniOS payload: ok processes={processes} switches=0\n").as_bytes(),
+        ));
+        output
+    }
+
     // Catches an smp-sched run whose processes never ran on two harts at
     // once, lost an exit, failed, or did not finish both spins.
     #[test]
     fn smp_sched_verification_requires_the_parallel_marker_and_both_exits() {
-        let proc_exit = |pid: u32, code: u32| {
-            control_frame(FrameKind::ProcExit, &ProcExitPayload { pid, code }.encode())
-        };
         let run = |marker: &str, exits: &[(u32, u32)], done: usize| {
-            let mut output = b"OpenSBI\n".to_vec();
-            output.extend_from_slice(PAYLOAD_READY_FRAME);
-            output.extend(control_frame(
-                FrameKind::Diagnostic,
-                b"MiniOS sched: spawned pid=0 name=spin0\n",
-            ));
-            output.extend(control_frame(
-                FrameKind::Diagnostic,
-                b"MiniOS sched: spawned pid=1 name=spin1\n",
-            ));
-            for _ in 0..done {
-                output.extend(control_frame(FrameKind::Stdout, b"spin done\n"));
-            }
-            for &(pid, code) in exits {
-                output.extend(proc_exit(pid, code));
-            }
-            output.extend(control_frame(
-                FrameKind::Diagnostic,
-                format!("{marker}\r\n").as_bytes(),
-            ));
-            output.extend(control_frame(
-                FrameKind::Diagnostic,
-                b"\r\nMiniOS payload: ok processes=2 switches=0\n",
-            ));
-            output
+            smp_sched_output(2, marker, exits, done)
         };
         let parallel = "[MINIOS_TEST] smp-sched: ok harts=2 parallel=2 dispatches=1,1";
         assert_eq!(
-            verify_smp_sched_result(TEST_COMMAND, Some(0), &run(parallel, &[(1, 0), (0, 0)], 2))
-                .map(|_| ()),
+            verify_smp_sched_result(
+                TEST_COMMAND,
+                2,
+                Some(0),
+                &run(parallel, &[(1, 0), (0, 0)], 2)
+            )
+            .map(|_| ()),
             Ok(())
         );
 
@@ -6478,14 +6519,69 @@ mod tests {
             run(parallel, &[(0, 0), (1, 0)], 1),
         ] {
             assert!(matches!(
-                verify_smp_sched_result(TEST_COMMAND, Some(0), &output),
+                verify_smp_sched_result(TEST_COMMAND, 2, Some(0), &output),
                 Err(QemuError::PayloadFrames { .. })
             ));
         }
         assert!(matches!(
-            verify_smp_sched_result(TEST_COMMAND, Some(1), &run(parallel, &[(0, 0), (1, 0)], 2)),
+            verify_smp_sched_result(
+                TEST_COMMAND,
+                2,
+                Some(1),
+                &run(parallel, &[(0, 0), (1, 0)], 2)
+            ),
             Err(QemuError::Failed { .. })
         ));
+    }
+
+    // Catches an smp-four run that started fewer than four harts, never had
+    // all four in U-mode at once, or lost one of the four spins.
+    #[test]
+    fn smp_four_verification_requires_all_four_harts_in_parallel() {
+        let all = [(3, 0), (1, 0), (0, 0), (2, 0)];
+        let parallel = "[MINIOS_TEST] smp-sched: ok harts=4 parallel=4 dispatches=1,2,1,1";
+        assert_eq!(
+            verify_smp_sched_result(
+                TEST_COMMAND,
+                4,
+                Some(0),
+                &smp_sched_output(4, parallel, &all, 4)
+            )
+            .map(|_| ()),
+            Ok(())
+        );
+
+        for output in [
+            // 3 hartしか同時に走らなかった。
+            smp_sched_output(
+                4,
+                "[MINIOS_TEST] smp-sched: failed harts=4 parallel=3 dispatches=1,1,1,1",
+                &all,
+                4,
+            ),
+            // secondary hartを一つしか起こさなかった。
+            smp_sched_output(
+                4,
+                "[MINIOS_TEST] smp-sched: failed harts=2 parallel=2 dispatches=2,2",
+                &all,
+                4,
+            ),
+            // 2 hartのmarkerは、4 hartの検査では成功にならない。
+            smp_sched_output(
+                4,
+                "[MINIOS_TEST] smp-sched: ok harts=2 parallel=2 dispatches=2,2",
+                &all,
+                4,
+            ),
+            smp_sched_output(4, parallel, &all[..3], 4),
+            smp_sched_output(4, parallel, &all, 3),
+            smp_sched_output(2, parallel, &all, 4),
+        ] {
+            assert!(matches!(
+                verify_smp_sched_result(TEST_COMMAND, 4, Some(0), &output),
+                Err(QemuError::PayloadFrames { .. })
+            ));
+        }
     }
 
     // Catches an smp-wake run whose idle hart was never woken by an IPI, whose

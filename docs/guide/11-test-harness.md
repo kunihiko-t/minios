@@ -26,9 +26,9 @@ Cargoは`cargo xtask ...`を、ワークスペース内の`xtask`バイナリー
 cargo xtask setup
 cargo xtask build
 cargo xtask run
-cargo xtask sh [--disk <path>] [--smp <1|2>]
+cargo xtask sh [--disk <path>] [--smp <1-4>]
 cargo xtask bundle [--name <name>] [--arg <value>]... [--output <path>]
-cargo xtask test [--smp <1|2>] [--repeat <n>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|stack-budget|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill]
+cargo xtask test [--smp <1-4>] [--repeat <n>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|stack-budget|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill|smp-four]
 cargo xtask check
 ```
 
@@ -113,7 +113,7 @@ parserを変更したときに手動で実行するもので、詳しい手順�
 60. QEMU smp-stackテスト
 61. QEMU smp-killテスト
 
-速いホストテストを先に実行してから、起動、トラップ、タイマー、メモリー、VM、ELF、U-mode、kernel stackの溢れ検出、FDT、ヒープ、VirtIO block、payload、payload-args、payload-stdin、file読み取り、file descriptor、file書き込み、file削除、位置指定I/O、file改名、directory作成と削除、process起動、user heap、時刻と待機、fdの複製、spawnへのargv、user shell、スケジューラー、stdin待ちprocessを含むスケジューラー、分割frame受信、UART受信割り込み、VirtIO block完了割り込み、VirtIO netのARP往復、ICMP echo往復、UDP socket往復、socket所有権と自動回収、killによるprocess終了、予算を超えたkernel stackの回収時の検出、対話シェル、`-smp 2`でのsecondary hart起動、secondary hartのtimer割り込み受信、secondary hartへのsoftware割り込み配送、secondary hart自身のPLIC contextでの外部割り込み受信、二つのhartからの同時のheap割り当て、二つのhartでの同時のprocess実行、idleのhartのIPIによる起床、もう一方のhartが別のstackで`__run_user`へ入った後のkernel stack溢れの診断、別のhartで実行中のprocessへのkillのIPIによる即時の反映という依存関係の順に、ゲストの全経路を確認します。
+速いホストテストを先に実行してから、起動、トラップ、タイマー、メモリー、VM、ELF、U-mode、kernel stackの溢れ検出、FDT、ヒープ、VirtIO block、payload、payload-args、payload-stdin、file読み取り、file descriptor、file書き込み、file削除、位置指定I/O、file改名、directory作成と削除、process起動、user heap、時刻と待機、fdの複製、spawnへのargv、user shell、スケジューラー、stdin待ちprocessを含むスケジューラー、分割frame受信、UART受信割り込み、VirtIO block完了割り込み、VirtIO netのARP往復、ICMP echo往復、UDP socket往復、socket所有権と自動回収、killによるprocess終了、予算を超えたkernel stackの回収時の検出、対話シェル、`-smp 2`でのsecondary hart起動、secondary hartのtimer割り込み受信、secondary hartへのsoftware割り込み配送、secondary hart自身のPLIC contextでの外部割り込み受信、二つのhartからの同時のheap割り当て、二つのhartでの同時のprocess実行、idleのhartのIPIによる起床、もう一方のhartが別のstackで`__run_user`へ入った後のkernel stack溢れの診断、別のhartで実行中のprocessへのkillのIPIによる即時の反映、四つのhartでの同時のprocess実行という依存関係の順に、ゲストの全経路を確認します。
 
 RV32 release buildのphaseでは、ELFの実ロード範囲からIMEMの使用量・容量・残量も表示します。
 容量と起点はリンカーの`ORIGIN(IMEM)`・`LENGTH(IMEM)`由来のELFシンボルを使い、`.data`のIMEMロード分と配置の隙間を使用量に含めます。BSSのDMEM領域は含めません。
@@ -160,7 +160,7 @@ harnessはQEMUの出力をbyte列のまま受け取り、frameはそのbyte列�
 この経路には標準エラーframeがないため、検証部はReady、三つの標準出力、Exit、回収診断だけを要求します。
 `sched`ではmanifest v2の二つのimageを通常カーネルへ渡し、出力のたびに`yield`するprocessの出力`a1`と`a3`の間に短命processの`b1`が挟まること、二つの`ProcExit`frameが届くこと、回収診断が`switches`を1以上として報告することを要求します。
 この順序条件は、プリエンプションを伴わない逐次実行を確実に弾きます。
-2 hartでは二つのprocessが別々のhartで同時に走れるため、交差も終了の順序も保証されません。`--smp 2`の`sched`は、各process内の出力順序、両方の終了code、回収診断の`processes=2`だけを要求します。
+2 hart以上では二つのprocessが別々のhartで同時に走れるため、交差も終了の順序も保証されません。`--smp 2`以上の`sched`は、各process内の出力順序、両方の終了code、回収診断の`processes=2`だけを要求します。
 `sched-io`では三つのimageを渡し、`read`でstdin待ちするreader processの`r1`と`r2`の間に、busy-waitするprocessと短命processの出力がすべて挟まることを要求します。
 入力frameは`b3`を観測してから送るため、`b3 < r2`の順序は「block中も他processが進む」ことの直接証拠です。
 `sched-io-partial`では同じimageへStdin frameを分割して送り、header途中で書き込みを止めてから残りを送ります。
@@ -205,13 +205,19 @@ victimはそれぞれ100 ms、250 ms、400 ms眠ってから計算を始め、ki
 kernelは、killの対象が別のhartで実行中なら、そのhartへIPIを送ります。victimのhartがU-modeから次のtickより先にIPIで戻った回数を数え、1回以上なら`[MINIOS_TEST] smp-kill: ok harts=2`で始まるマーカーを出します。数えるのは、戻ったときに`sip`のSTIPが立っていない回です。
 harnessはマーカーに加えて、三つのvictimの`ProcExit`（終了コード75）が全てkillerの`ProcExit`（終了コード0）より先に届くこと、`killer done`が一回出ること、回収診断が`processes=4`を報告することを要求します。
 IPIを送らない実装でも、victimは次のtick（10 ms）でkernelへ戻ってkillを見つけるため、回収の順序は同じです。戻った経路はマーカーで確かめます。
+`smp-four`は`-smp 4`で起動し、`smp-sched`と同じguestを四つ並べます。
+kernelは`smp-sched`と同じtest用のbuildで、secondary hartを三つ起こし、四つのhartで同じdispatch loopを回します。
+harnessは`[MINIOS_TEST] smp-sched: ok harts=4 parallel=4`で始まるマーカー、四つの`ProcExit`が終了コード0で届くこと、`spin done`が四回出ること、回収診断が`processes=4`を報告することを要求します。
+secondary hartを一つしか起こさない実装では、kernel自身の判定は`ok harts=2 parallel=2`になりますが、harnessが4 hartのマーカーを要求するため失敗します。
+secondary hartに一つのstackを共有させる実装も、2 hartの`smp-*`は全て通り、この検査で初めて失敗します。
 
 `cargo xtask test --smp 2 net-udp`のように`--smp 2`を付けると、`smp-*`以外のQEMU testも2 hartのQEMU `virt`で起動します。
-`smp-*`は元から2 hartで起動し、`--smp 1`は付けない場合と同じです。
-payloadを走らせるtestでは、kernelがsecondary hartを起こし、二つのhartが同じdispatch loopでprocessを実行します。
+`--smp`には1から4を指定でき、`--smp 4`なら4 hartで起動します。
+`smp-*`は元から決まったhart数（`smp-four`は4、他は2）で起動し、`--smp 1`は付けない場合と同じです。
+payloadを走らせるtestでは、kernelがsecondary hartを起こし、全てのhartが同じdispatch loopでprocessを実行します。
 marker modeのtestではsecondary hartはSBI HSMで止まったまま残るため、kernelは1 hartのときと同じ経路を通ります。
-違いは、FDTに二つのcpu nodeが載ることと、OpenSBIが抽選でどちらのhartからkernelへ入るかを決めることです。
-hart 1から起動した回では、PLICのcontextやhart番号をhart 0に固定した実装が失敗します。
+違いは、FDTにhartの数だけcpu nodeが載ることと、OpenSBIが抽選でどのhartからkernelへ入るかを決めることです。
+hart 0以外から起動した回では、PLICのcontextやhart番号をhart 0に固定した実装が失敗します。
 `check`の最後の段階（QEMU tests on two harts）は、1 hartで通した全QEMU testを同じ順に2 hartでもう一度実行し、testごとの結果とOpenSBIが起動したhartを1行ずつ表示します。
 どのhartから起動するかは回ごとに変わるため、hart 1からの起動は実行を重ねて覆います。
 `--repeat <n>`を付けると、選んだtestの計画全体をn回（1から1000）続けて実行し、最初の失敗で止まります。
@@ -396,7 +402,8 @@ Cargoの子プロセスが失敗した場合も、実行コマンド、終了ス
 72. QEMU smp-wake test
 73. QEMU smp-stack test
 74. QEMU smp-kill test
-75. QEMU tests on two harts
+75. QEMU smp-four test
+76. QEMU tests on two harts
 ```
 
 各見出しは`[現在/総数]`、各段階の結果は経過時間を表示します。
@@ -436,12 +443,12 @@ QEMUのバージョンと各段階の秒数は環境によって変わります�
 
 ```console
 $ cargo xtask check
-[1/75] cargo fmt --all -- --check
-phase 1/75 passed (elapsed: ...s)
+[1/76] cargo fmt --all -- --check
+phase 1/76 passed (elapsed: ...s)
 ...
-[75/75] QEMU tests on two harts
-phase 75/75 passed (elapsed: ...s)
-summary: PASSED all 75 phases (elapsed: ...s)
+[76/76] QEMU tests on two harts
+phase 76/76 passed (elapsed: ...s)
+summary: PASSED all 76 phases (elapsed: ...s)
 ```
 
 この実行例の段階数と上の段階一覧は、`xtask`が組み立てた検査計画と一致するか文書検査で確認します。

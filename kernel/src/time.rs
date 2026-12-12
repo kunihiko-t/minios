@@ -147,7 +147,7 @@ pub fn init(timebase_hz: u64) -> Result<(), minios_kernel::sbi::SbiError> {
 
 /// timer割り込みを受けたhartが次のtickを予約する。`TICKS`を進めるのは
 /// boot hartだけで、secondary hartは自分のtimerを張り直すだけである。
-/// 両方のhartが数えると、経過時間が2倍の速さで進んでしまう。
+/// 全hartが数えると、経過時間がhartの数の倍の速さで進んでしまう。
 #[cfg(target_arch = "riscv64")]
 pub fn handle_interrupt() -> Result<(), minios_kernel::sbi::SbiError> {
     if crate::hart::current().is_boot() {

@@ -538,8 +538,8 @@ pub(crate) unsafe fn relocate_file_fds(
     }
 }
 
-/// idleで眠るもう一方のhartを、tableにどのhartも手を付けていない仕事が
-/// あればIPIで起こす。tableの無いprobeの実行窓では何もしない。
+/// idleで眠るhartがあれば、tableにどのhartも手を付けていない仕事があるとき
+/// その一つをIPIで起こす。tableの無いprobeの実行窓では何もしない。
 ///
 /// # Safety
 ///
@@ -750,10 +750,10 @@ pub(crate) unsafe fn kill_pid(target: usize) -> Result<(), isize> {
         return Err(minios_abi::syscall::ENOSYS);
     };
     table.mark_killed(caller, target)?;
-    // 呼び出し側はこのhartで実行中なので、実行中の対象はもう一方のhartにいる。
+    // 呼び出し側はこのhartで実行中なので、実行中の対象は別のhartにいる。
     // IPIでそのhartをkernelへ戻らせ、次のtickを待たずに止める。
-    if table.get(target).is_some_and(|process| process.is_on_cpu()) {
-        crate::smp::kick_other_hart();
+    if let Some(process) = table.get(target).filter(|process| process.is_on_cpu()) {
+        crate::smp::kick_hart_running(process);
     }
     Ok(())
 }

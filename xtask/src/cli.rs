@@ -18,7 +18,8 @@ pub enum Command {
 pub struct ShOptions {
     /// `Some(path)`ならdisk imageをそのpathへ置いて終了後も残す。
     pub disk: Option<PathBuf>,
-    /// QEMU `virt`のhart数。1か2で、2ならsecondary hartもuser processを実行する。
+    /// QEMU `virt`のhart数。1から`MAX_SMP_HARTS`までで、2以上ならsecondary
+    /// hartもuser processを実行する。
     pub harts: usize,
 }
 
@@ -65,7 +66,8 @@ pub struct FuzzOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TestRequest {
     pub filter: TestFilter,
-    /// QEMU `virt`のhart数。1か2で、2なら`smp-*`以外のQEMU testも2 hartで起動する。
+    /// QEMU `virt`のhart数。1から`MAX_SMP_HARTS`までで、2以上なら`smp-*`以外の
+    /// QEMU testもそのhart数で起動する。
     pub harts: usize,
     /// 計画全体を続けて実行する回数。最初の失敗で止まる。
     pub repeat: usize,
@@ -85,8 +87,12 @@ impl TestRequest {
 /// `--repeat`の上限。打ち間違えた大きな値で計画を作らないためのもの。
 pub const MAX_TEST_REPEAT: usize = 1000;
 
+/// `--smp`で選べるhart数の上限。kernelが`HartLocal`を持てるhartの数
+/// （`kernel/src/hart.rs`の`MAX_HARTS`）と同じにする。
+pub const MAX_SMP_HARTS: usize = 4;
+
 /// `cargo xtask test`が受け付けるtest名。helpの一覧と同じ順に並べる。
-pub(crate) const TEST_NAMES: [(&str, TestFilter); 59] = [
+pub(crate) const TEST_NAMES: [(&str, TestFilter); 60] = [
     ("all", TestFilter::All),
     ("boot", TestFilter::Boot),
     ("trap", TestFilter::Trap),
@@ -146,6 +152,7 @@ pub(crate) const TEST_NAMES: [(&str, TestFilter); 59] = [
     ("smp-wake", TestFilter::SmpWake),
     ("smp-stack", TestFilter::SmpStack),
     ("smp-kill", TestFilter::SmpKill),
+    ("smp-four", TestFilter::SmpFour),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +216,7 @@ pub enum TestFilter {
     SmpWake,
     SmpStack,
     SmpKill,
+    SmpFour,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,10 +234,10 @@ pub fn help() -> &'static str {
   cargo xtask setup\n\
   cargo xtask build\n\
   cargo xtask run\n\
-  cargo xtask sh [--disk <path>] [--smp <1|2>]\n\
+  cargo xtask sh [--disk <path>] [--smp <1-4>]\n\
   cargo xtask bundle [--name <name>] [--arg <value>]... [--output <path>]\n\
   cargo xtask bundle --image <guest-bin> [--image <guest-bin>]... [--output <path>]\n\
-  cargo xtask test [--smp <1|2>] [--repeat <n>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|stack-budget|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill]\n\
+  cargo xtask test [--smp <1-4>] [--repeat <n>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|stack-budget|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill|smp-four]\n\
   cargo xtask check\n\
   cargo xtask fuzz --target <fat32|elf|boot-payload|net|fdt|fat32-write> [--seed <n>] [--iters <n>] [--max-bytes <n>] [--input-timeout <secs>] [--time-limit <secs>] [--alloc-cap <n>] [--corpus <dir>] [--output <dir>]\n\
   cargo xtask fuzz --target <fat32|elf|boot-payload|net|fdt|fat32-write> --input <file>"
@@ -256,7 +264,7 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
     }
 }
 
-/// `test`以降をparseする。`--smp <1|2>`と`--repeat <n>`はそれぞれ一回まで、
+/// `test`以降をparseする。`--smp <1-4>`と`--repeat <n>`はそれぞれ一回まで、
 /// test名の前後どちらにも置ける。test名は一つまでで、省略は`all`と同じである。
 fn parse_test_options(options: &[String]) -> Result<TestRequest, CliError> {
     let invalid = CliError::InvalidTestOptions;
@@ -273,15 +281,9 @@ fn parse_test_options(options: &[String]) -> Result<TestRequest, CliError> {
             "--smp" => {
                 seen_smp = true;
                 let Some(value) = options.next() else {
-                    return Err(invalid("--smp requires a hart count (1 or 2)".to_owned()));
+                    return Err(invalid(smp_missing()));
                 };
-                request.harts = match value.as_str() {
-                    "1" => 1,
-                    "2" => 2,
-                    _ => {
-                        return Err(invalid(format!("--smp expects 1 or 2 harts, got {value}")));
-                    }
-                };
+                request.harts = parse_harts(value).map_err(invalid)?;
             }
             "--repeat" if seen_repeat => {
                 return Err(invalid("duplicate test option: --repeat".to_owned()));
@@ -319,6 +321,20 @@ fn parse_test_options(options: &[String]) -> Result<TestRequest, CliError> {
     Ok(request)
 }
 
+/// `--smp`に値がないときのerror。
+fn smp_missing() -> String {
+    format!("--smp requires a hart count (1 to {MAX_SMP_HARTS})")
+}
+
+/// `--smp`の値を、1から`MAX_SMP_HARTS`までのhart数として読む。
+fn parse_harts(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|harts| (1..=MAX_SMP_HARTS).contains(harts))
+        .ok_or_else(|| format!("--smp expects 1 to {MAX_SMP_HARTS} harts, got {value}"))
+}
+
 /// test名に対応する`TestFilter`。知らない名前は`None`である。
 fn test_filter(name: &str) -> Option<TestFilter> {
     TEST_NAMES
@@ -327,7 +343,7 @@ fn test_filter(name: &str) -> Option<TestFilter> {
         .map(|&(_, filter)| filter)
 }
 
-/// `sh`以降のoption列をparseする。`--disk <path>`と`--smp <1|2>`を
+/// `sh`以降のoption列をparseする。`--disk <path>`と`--smp <1-4>`を
 /// 任意の順で一度ずつ受け付ける。
 fn parse_sh_options(options: &[String]) -> Result<ShOptions, CliError> {
     let mut parsed = ShOptions::default();
@@ -339,7 +355,7 @@ fn parse_sh_options(options: &[String]) -> Result<ShOptions, CliError> {
         let Some(value) = options.get(index + 1) else {
             return Err(CliError::InvalidShOptions(match flag {
                 "--disk" => "--disk requires a path".to_owned(),
-                "--smp" => "--smp requires a hart count (1 or 2)".to_owned(),
+                "--smp" => smp_missing(),
                 _ => format!("unknown sh option: {flag}"),
             }));
         };
@@ -360,15 +376,7 @@ fn parse_sh_options(options: &[String]) -> Result<ShOptions, CliError> {
             }
             "--smp" => {
                 seen_smp = true;
-                parsed.harts = match value.as_str() {
-                    "1" => 1,
-                    "2" => 2,
-                    _ => {
-                        return Err(CliError::InvalidShOptions(format!(
-                            "--smp expects 1 or 2 harts, got {value}"
-                        )));
-                    }
-                };
+                parsed.harts = parse_harts(value).map_err(CliError::InvalidShOptions)?;
             }
             _ => {
                 return Err(CliError::InvalidShOptions(format!(
@@ -684,6 +692,7 @@ mod tests {
             (vec!["test", "smp-wake"], TestFilter::SmpWake),
             (vec!["test", "smp-stack"], TestFilter::SmpStack),
             (vec!["test", "smp-kill"], TestFilter::SmpKill),
+            (vec!["test", "smp-four"], TestFilter::SmpFour),
         ] {
             assert_eq!(
                 parse(&owned(&args)),
@@ -714,6 +723,14 @@ mod tests {
             request(TestFilter::Boot, 1, 1)
         );
         assert_eq!(
+            parse(&owned(&["test", "--smp", "3", "sched"])),
+            request(TestFilter::Sched, 3, 1)
+        );
+        assert_eq!(
+            parse(&owned(&["test", "user-shell", "--smp", "4"])),
+            request(TestFilter::UserShell, MAX_SMP_HARTS, 1)
+        );
+        assert_eq!(
             parse(&owned(&["test", "--repeat", "5", "smp-kill"])),
             request(TestFilter::SmpKill, 1, 5)
         );
@@ -736,7 +753,9 @@ mod tests {
         );
         for args in [
             &["test", "--smp"][..],
-            &["test", "--smp", "3", "boot"][..],
+            &["test", "--smp", "0", "boot"][..],
+            &["test", "--smp", "5", "boot"][..],
+            &["test", "--smp", "-2", "boot"][..],
             &["test", "--smp", "two"][..],
             &["test", "--smp", "2", "--smp", "2", "boot"][..],
             &["test", "--repeat"][..],
@@ -760,6 +779,31 @@ mod tests {
                 "unknown test: bogus".to_owned()
             ))
         );
+        assert_eq!(
+            parse(&owned(&["test", "--smp", "8"])),
+            Err(CliError::InvalidTestOptions(
+                "--smp expects 1 to 4 harts, got 8".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse(&owned(&["test", "--smp"])),
+            Err(CliError::InvalidTestOptions(
+                "--smp requires a hart count (1 to 4)".to_owned()
+            ))
+        );
+    }
+
+    // Catches the CLI offering more harts than the kernel has `HartLocal`
+    // slots for: the extra harts would stay stopped while the test or shell
+    // claimed to use them.
+    #[test]
+    fn smp_hart_limit_matches_the_kernel_hart_slots() {
+        let hart_rs = include_str!("../../kernel/src/hart.rs");
+        let declaration = format!("pub(crate) const MAX_HARTS: usize = {MAX_SMP_HARTS};");
+        assert!(
+            hart_rs.contains(&declaration),
+            "kernel/src/hart.rs must declare `{declaration}`"
+        );
     }
 
     #[test]
@@ -781,7 +825,7 @@ mod tests {
             "cargo xtask run",
             "cargo xtask bundle [--name <name>] [--arg <value>]... [--output <path>]",
             "cargo xtask bundle --image <guest-bin> [--image <guest-bin>]... [--output <path>]",
-            "cargo xtask test [--smp <1|2>] [--repeat <n>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|stack-budget|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill]",
+            "cargo xtask test [--smp <1-4>] [--repeat <n>] [all|boot|trap|timer|memory|vm|elf|user-entry|user-trap|user-syscall|user-exit|kernel-stack|fdt|heap|virtio|payload|payload-args|payload-stdin|file|file-fd|file-write|file-unlink|file-seek|file-rename|file-mkdir|file-spawn|file-waitpid|file-stat|file-readdir|file-exec|file-fdinherit|file-pipe|user-heap|user-sleep|user-dup|spawn-args|user-shell|sched|sched-io|sched-io-partial|irq-uart|irq-blk|net-arp|net-ping|net-udp|net-sock|proc-fault|proc-kill|stack-budget|shell|smp-boot|smp-timer|smp-ipi|smp-irq|smp-heap|smp-sched|smp-wake|smp-stack|smp-kill|smp-four]",
             "cargo xtask check",
         ] {
             assert!(help.contains(command), "missing help entry: {command}");
@@ -957,9 +1001,16 @@ mod tests {
             parse(&owned(&["sh", "--smp", "1"])),
             Ok(Command::Sh(ShOptions::default()))
         );
+        assert_eq!(
+            parse(&owned(&["sh", "--smp", "4"])),
+            Ok(Command::Sh(ShOptions {
+                disk: None,
+                harts: MAX_SMP_HARTS,
+            }))
+        );
         for args in [
             &["sh", "--smp"][..],
-            &["sh", "--smp", "3"][..],
+            &["sh", "--smp", "5"][..],
             &["sh", "--smp", "0"][..],
             &["sh", "--smp", "two"][..],
             &["sh", "--smp", "2", "--smp", "2"][..],

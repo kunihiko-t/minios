@@ -436,7 +436,7 @@ shellで作ったfileやdirectoryは、同じpathを渡した次の起動でも�
 大きさがMiniOSのimageと違うfileは、別のfileを壊さないよう使わずにerrorにします。
 imageの`BIN`にあるtoolは作ったときのものなので、toolを作り直したら新しいpathを使うかimageを消してください。
 
-`cargo xtask sh --smp 2`は同じshellを2 hartのQEMU `virt`で起動します。
+`cargo xtask sh --smp 2`は同じshellを2 hartのQEMU `virt`で起動します（`--smp`には4までを指定できます）。
 secondary hartもschedulerへ参加するため、pipelineの各commandやbackground jobが別々のhartで同時に走ります（[第24章](24-smp.md)）。
 `--disk`と`--smp`は、どちらの順でも一緒に渡せます。
 
@@ -473,4 +473,4 @@ scriptを読むshellはEOFで最後に実行したcommandの終了statusを返�
 
 ## 次の章
 
-[第24章「二つのhartでprocessを実行する」](24-smp.md)では、ここまでのprocessを二つのhartで同時に実行するため、secondary hartの起動、hartごとの状態、big kernel lock、IPIによるidleのhartの起床を追います。
+[第24章「複数のhartでprocessを実行する」](24-smp.md)では、ここまでのprocessを複数のhartで同時に実行するため、secondary hartの起動、hartごとの状態、big kernel lock、IPIによるidleのhartの起床を追います。

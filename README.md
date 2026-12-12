@@ -57,7 +57,7 @@ shutting down
 シングルハート構成の`info`は、バナーに続けて`hart id: 0`を表示します。
 `cargo xtask run`は起動ごとに検査用のFAT32 disk imageを生成して接続するため、`ls`や`cat`でその中身を確かめられます。
 `cargo xtask run`が起動するのは起動と診断のためのkernel shellです。
-user shellは`cargo xtask sh`で対話的に起動でき、`cat HELLO.TXT | wc`のようなpipelineや先頭の行だけを読む`head`（`cat DOCS/LINES.TXT | head -n 3`）と文字列を含む行を選ぶ`grep`（`grep 05 DOCS/LINES.TXT | wc`）、`;`・`&&`・`||`によるcommandの連結と`$?`、`&`によるbackground実行と`wait`、`ps`と`kill`、`ls`（`-l`でsizeと更新日時も出す）、`mkdir`、`rmdir`、`rm`、`mv`、`cp`によるfile操作（空白を含む名前は`"my notes.txt"`のように引用符で囲む）、`cd`と`pwd`による作業directoryの移動、RTCから得た現在のUTC日時を出す`date`、`#`のcommentと、`sh DOCS/DEMO.SH`や引数を`$1`で受け取る`sh FILE arg...`によるscriptの実行を端末から試せます（Ctrl-Dか`exit`で終了）。`cargo xtask sh --disk work.img`とすると、disk imageを残して次の起動でも同じfileを使えます。`--smp 2`を加えると2 hartのQEMUで起動し、両方のhartがuser processを実行します。
+user shellは`cargo xtask sh`で対話的に起動でき、`cat HELLO.TXT | wc`のようなpipelineや先頭の行だけを読む`head`（`cat DOCS/LINES.TXT | head -n 3`）と文字列を含む行を選ぶ`grep`（`grep 05 DOCS/LINES.TXT | wc`）、`;`・`&&`・`||`によるcommandの連結と`$?`、`&`によるbackground実行と`wait`、`ps`と`kill`、`ls`（`-l`でsizeと更新日時も出す）、`mkdir`、`rmdir`、`rm`、`mv`、`cp`によるfile操作（空白を含む名前は`"my notes.txt"`のように引用符で囲む）、`cd`と`pwd`による作業directoryの移動、RTCから得た現在のUTC日時を出す`date`、`#`のcommentと、`sh DOCS/DEMO.SH`や引数を`$1`で受け取る`sh FILE arg...`によるscriptの実行を端末から試せます（Ctrl-Dか`exit`で終了）。`cargo xtask sh --disk work.img`とすると、disk imageを残して次の起動でも同じfileを使えます。`--smp 2`から`--smp 4`を加えるとそのhart数のQEMUで起動し、全てのhartがuser processを実行します。
 `cargo xtask test user-shell`は同じshellへscriptを流して出力を検査し、その仕組みは[第23章](docs/guide/23-process-syscalls.md)で説明しています。
 
 ## 対応環境
@@ -116,7 +116,7 @@ cargo build -p minios-kernel --bin minios-kernel --target riscv32im-unknown-none
 21. [FAT32の読み書き](docs/guide/21-fat32.md)
 22. [file descriptorとpipe](docs/guide/22-file-descriptors-and-pipes.md)
 23. [spawn、waitpid、exec](docs/guide/23-process-syscalls.md)
-24. [二つのhartでprocessを実行する](docs/guide/24-smp.md)
+24. [複数のhartでprocessを実行する](docs/guide/24-smp.md)
 25. [外部割り込みとUDP通信](docs/guide/25-interrupts-and-network.md)
 
 ## 設計資料
@@ -151,7 +151,7 @@ OCI image、volume、Linux binary互換、multi-tenant isolation、Windowsは保
 次の機能は未実装か、検証済みの範囲が限られています。
 
 - **TCP**：network stackはARP、IPv4、ICMP echo、UDPだけを扱います。
-- **SMP**：QEMU `virt`の2 hartまでを扱います。二つのhartがprocessを並行に実行しますが、kernelの共有状態は一つのbig kernel lockで直列化しており、syscallの処理は並行しません。3 hart以上で起動しても、kernelが使うのはboot hartともう一つのhartだけで、残りは止まったまま残ります。
+- **SMP**：QEMU `virt`の4 hartまでを扱います。全てのhartがprocessを並行に実行しますが、kernelの共有状態は一つのbig kernel lockで直列化しており、syscallの処理は並行しません。5 hart以上で起動しても、kernelが使うのはboot hartとsecondary hart三つだけで、残りは止まったまま残ります。
 - **NEORV32以外の実機driver**：実機経路はNEORV32のUARTとSDカードだけです。
 
 実装済みの機能にも、教材として小さく保つための上限があります。
