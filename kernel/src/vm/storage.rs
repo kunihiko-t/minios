@@ -1,10 +1,20 @@
-#[cfg(any(target_arch = "riscv64", test))]
 use crate::memory::frame::PAGE_SIZE;
 
 pub trait FrameStore {
     type Error;
 
     fn zero_frame(&mut self, frame_start: usize) -> Result<(), Self::Error>;
+    /// frameの全byteを`byte`にする。既定実装は`zero_frame`の後に8 byteずつ書く。
+    fn fill_frame(&mut self, frame_start: usize, byte: u8) -> Result<(), Self::Error> {
+        self.zero_frame(frame_start)?;
+        if byte != 0 {
+            let word = u64::from_ne_bytes([byte; 8]);
+            for index in 0..PAGE_SIZE / size_of::<u64>() {
+                self.write_u64(frame_start, index, word)?;
+            }
+        }
+        Ok(())
+    }
     fn read_u64(&self, frame_start: usize, index: usize) -> Result<u64, Self::Error>;
     fn write_u64(
         &mut self,
@@ -159,12 +169,16 @@ impl FrameStore for IdentityFrameStore {
     type Error = IdentityFrameStoreError;
 
     fn zero_frame(&mut self, frame_start: usize) -> Result<(), Self::Error> {
+        self.fill_frame(frame_start, 0)
+    }
+
+    fn fill_frame(&mut self, frame_start: usize, byte: u8) -> Result<(), Self::Error> {
         checked_frame_range(&self.managed, frame_start, 0, PAGE_SIZE)?;
         // Safety: on the RISC-V kernel target, allocator-owned physical RAM is
         // available through the S-mode identity map. The full page range was
         // checked before deriving the pointer, and the caller's exclusive
         // frame ownership prevents concurrent Rust access.
-        unsafe { core::ptr::write_bytes(frame_start as *mut u8, 0, PAGE_SIZE) };
+        unsafe { core::ptr::write_bytes(frame_start as *mut u8, byte, PAGE_SIZE) };
         Ok(())
     }
 

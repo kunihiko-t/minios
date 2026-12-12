@@ -105,7 +105,7 @@ payloadがあるbootでは検証済みの使用pageだけをS-mode read-onlyでm
   各user leafは`U=1`であり、`0x3ffe_f000..0x3fff_0000`のguard pageを未写像に保ちます。
 
 ELF loaderが返す`LoadedImage`は、実行前は**inactive**です。
-`load_image_with_kernel_mappings`はkernel mappingをborrowed leafとしてimageへ加え（spawnとexecは`KernelMapPlan::blocks`を渡し、2 MiBに揃った範囲をmegapageとして写す）、`UserRun::new`はkernel trap stackと直下のguard pageを連続して確保し、guard pageをimageのidentity mappingから外します。
+`load_image_with_kernel_mappings`はkernel mappingをborrowed leafとしてimageへ加え（spawnとexecは`KernelMapPlan::blocks`を渡し、2 MiBに揃った範囲をmegapageとして写す）、`UserRun::new`はkernel trap stackと直下のguard pageを連続して確保してstackを`0xa5`の模様で塗り、guard pageをimageのidentity mappingから外します。
 `__run_user`が実行用rootを`satp`へ設定し、`sfence.vma`と`fence.i`を実行してからentry pointへ`sret`します。
 構築失敗時はbuilderが所有frameをrollbackし、`exit`またはfatal trap後は`UserRun::reclaim`がkernel trap stack、page table、user pageを回収します。
 
@@ -115,6 +115,7 @@ ELF loaderが返す`LoadedImage`は、実行前は**inactive**です。
 - `user/memory.rs`：user pointerを参照として解釈せず、pageごとに`U=1`とread権限を確認してcopyします。
 - `user/syscall/`（`mod.rs`と`dispatch.rs`）：`a7`の番号と`a0`〜`a3`のargumentsから`write`、`exit`、`read`、`read_file`、`open`、`close`、`create`、`unlink`、`lseek`、`pread`、`pwrite`、`rename`、`mkdir`、`rmdir`、`getpid`、`spawn`、`waitpid`、`stat`、`fstat`、`readdir`、`exec`、`pipe`、`sbrk`、`clock`、`sleep`、`yield`、`dup2`、`kill`、`socket`、`sendto`、`recvfrom`、`fcntl`、`chdir`、`getcwd`、`realtime`、`procinfo`をdispatchします。
 - `user/run.rs`：実行用address spaceとkernel trap stackを所有し、Exit control frameの後に回収します。
+  `KernelStack::high_water`は塗った模様を底から走査してstackの最大使用量を返し、debug buildのpayloadはprocessを回収する前にこれを`KERNEL_STACK_BUDGET`（48 KiB）と比べて、超えていれば停止します（`cargo xtask test stack-budget`で検証）。
 - `boot_payload.rs`：予約windowから固定長headerを先に検証し、manifestとELF rangeを二段目でparseします。
 
 ### 複数processとスケジューリング

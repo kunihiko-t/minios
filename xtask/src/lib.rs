@@ -278,6 +278,7 @@ impl Phase {
             Self::Qemu(qemu::TestKind::NetSock) => "QEMU net-sock test".to_owned(),
             Self::Qemu(qemu::TestKind::ProcFault) => "QEMU proc-fault test".to_owned(),
             Self::Qemu(qemu::TestKind::ProcKill) => "QEMU proc-kill test".to_owned(),
+            Self::Qemu(qemu::TestKind::StackBudget) => "QEMU stack-budget test".to_owned(),
             Self::Qemu(qemu::TestKind::Shell) => "QEMU shell test".to_owned(),
             Self::Qemu(qemu::TestKind::SmpBoot) => "QEMU smp-boot test".to_owned(),
             Self::Qemu(qemu::TestKind::SmpTimer) => "QEMU smp-timer test".to_owned(),
@@ -345,6 +346,7 @@ fn test_phases() -> Vec<Phase> {
         Phase::Qemu(qemu::TestKind::NetSock),
         Phase::Qemu(qemu::TestKind::ProcFault),
         Phase::Qemu(qemu::TestKind::ProcKill),
+        Phase::Qemu(qemu::TestKind::StackBudget),
         Phase::Qemu(qemu::TestKind::Shell),
         Phase::Qemu(qemu::TestKind::SmpBoot),
         Phase::Qemu(qemu::TestKind::SmpTimer),
@@ -447,6 +449,7 @@ fn check_phases() -> Vec<Phase> {
         Phase::Qemu(qemu::TestKind::NetSock),
         Phase::Qemu(qemu::TestKind::ProcFault),
         Phase::Qemu(qemu::TestKind::ProcKill),
+        Phase::Qemu(qemu::TestKind::StackBudget),
         Phase::Qemu(qemu::TestKind::Shell),
         Phase::Qemu(qemu::TestKind::SmpBoot),
         Phase::Qemu(qemu::TestKind::SmpTimer),
@@ -672,6 +675,7 @@ fn test_kind(filter: TestFilter) -> Option<qemu::TestKind> {
         TestFilter::NetSock => Kind::NetSock,
         TestFilter::ProcFault => Kind::ProcFault,
         TestFilter::ProcKill => Kind::ProcKill,
+        TestFilter::StackBudget => Kind::StackBudget,
         TestFilter::Shell => Kind::Shell,
         TestFilter::SmpBoot => Kind::SmpBoot,
         TestFilter::SmpTimer => Kind::SmpTimer,
@@ -822,6 +826,7 @@ mod tests {
                 Phase::Qemu(qemu::TestKind::NetSock),
                 Phase::Qemu(qemu::TestKind::ProcFault),
                 Phase::Qemu(qemu::TestKind::ProcKill),
+                Phase::Qemu(qemu::TestKind::StackBudget),
                 Phase::Qemu(qemu::TestKind::Shell),
                 Phase::Qemu(qemu::TestKind::SmpBoot),
                 Phase::Qemu(qemu::TestKind::SmpTimer),
@@ -922,6 +927,7 @@ mod tests {
             Phase::Qemu(qemu::TestKind::NetSock),
             Phase::Qemu(qemu::TestKind::ProcFault),
             Phase::Qemu(qemu::TestKind::ProcKill),
+            Phase::Qemu(qemu::TestKind::StackBudget),
             Phase::Qemu(qemu::TestKind::Shell),
             Phase::Qemu(qemu::TestKind::SmpBoot),
             Phase::Qemu(qemu::TestKind::SmpTimer),
@@ -1015,13 +1021,14 @@ mod tests {
             Phase::Qemu(qemu::TestKind::NetSock),
             Phase::Qemu(qemu::TestKind::ProcFault),
             Phase::Qemu(qemu::TestKind::ProcKill),
+            Phase::Qemu(qemu::TestKind::StackBudget),
         ];
 
         assert_eq!(
             &plan[host_tests_end + 7..host_tests_end + 7 + expected.len()],
             expected
         );
-        assert_eq!(plan.len(), 74);
+        assert_eq!(plan.len(), 75);
     }
 
     // `check`の2 hart段階は、`check`が1 hartで通す全QEMU testのうち`smp-*`
@@ -1037,7 +1044,7 @@ mod tests {
             })
             .collect();
         assert_eq!(two_hart_kinds(), single_hart);
-        assert_eq!(two_hart_kinds().len(), 48);
+        assert_eq!(two_hart_kinds().len(), 49);
         assert_eq!(plan.last(), Some(&Phase::QemuAllOnTwoHarts));
         assert_eq!(
             Phase::QemuAllOnTwoHarts.command(),

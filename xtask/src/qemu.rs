@@ -202,6 +202,7 @@ pub enum TestKind {
     NetSock,
     ProcFault,
     ProcKill,
+    StackBudget,
     Shell,
     SmpBoot,
     SmpTimer,
@@ -315,6 +316,7 @@ impl TestKind {
             }
             Self::ProcFault => unreachable!("proc-faultは通常kernelを使う"),
             Self::ProcKill => unreachable!("proc-killは通常kernelを使う"),
+            Self::StackBudget => "qemu-test-stack-budget",
             Self::SmpBoot => "qemu-test-smp-boot",
             Self::SmpTimer => "qemu-test-smp-timer",
             Self::SmpIpi => "qemu-test-smp-ipi",
@@ -412,6 +414,7 @@ impl TestKind {
             }
             Self::ProcFault => unreachable!("proc-faultはcontrol frameを検証する"),
             Self::ProcKill => unreachable!("proc-killはcontrol frameを検証する"),
+            Self::StackBudget => unreachable!("stack-budgetはcontrol frameとmarkerを検証する"),
             Self::Shell => unreachable!("the shell test verifies an interactive transcript"),
             Self::SmpBoot => SMP_BOOT_MARKER,
             Self::SmpTimer => SMP_TIMER_MARKER,
@@ -1276,6 +1279,19 @@ pub fn run_test(kind: TestKind, harts: usize, deadline: Duration) -> Result<Stri
         let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
         bundle.remove();
         return verify_proc_kill_result(&command_line, completed.status.code(), &completed.output);
+    }
+
+    if kind == TestKind::StackBudget {
+        let kernel = cargo::build_kernel_for_test(kind.feature()).map_err(QemuError::Build)?;
+        let bundle = PayloadBundle::create()?;
+        let (command, command_line) = qemu_command_with_payload(&kernel, harts, bundle.path());
+        let completed = run_command_with_capture(command, command_line.clone(), deadline)?;
+        bundle.remove();
+        return verify_stack_budget_result(
+            &command_line,
+            completed.status.code(),
+            &completed.output,
+        );
     }
 
     if kind == TestKind::Sched {
@@ -3958,6 +3974,60 @@ fn verify_payload_result(
     Ok(output_text(output))
 }
 
+/// stack-budget検査: payload検査と同じhelloが、`exit`のsyscallでtrap stackを予算
+/// （48 KiB）より深く、guard pageへは届かない深さまで使ってから終わる。debug buildの
+/// kernelはprocessの回収時に塗ったstackを走査し、予算超過の診断とmarkerを出して
+/// shutdownする。Exit frameは回収より先に届き、payloadの最後の
+/// `MiniOS payload: ok`は届かない。使用量は予算より大きく、stack（64 KiB）以下である。
+const STACK_BUDGET_MARKER: &str = "[MINIOS_TEST] stack-budget: over budget detected\r\n";
+const STACK_BUDGET_REPORT_PREFIX: &str = "MiniOS payload: kernel stack pid=0 used ";
+const STACK_BUDGET_REPORT_SUFFIX: &str = " of 65536 bytes, over the 49152-byte budget\r\n";
+
+fn verify_stack_budget_result(
+    command: &str,
+    status: Option<i32>,
+    output: &[u8],
+) -> Result<String, QemuError> {
+    if status != Some(0) {
+        return Err(QemuError::Failed {
+            command: command.to_owned(),
+            status,
+            output: output_text(output),
+        });
+    }
+    let invalid = || QemuError::PayloadFrames {
+        command: command.to_owned(),
+        output: output_text(output),
+    };
+    // Ready、spawned、stdout、stderr、Exitまではpayload検査と同じframeである。
+    let head = PAYLOAD_EXPECTED_FRAMES[..5].concat();
+    let expected = collect_payload_frames(&head).expect("payload frame constants decode");
+    let frames = collect_payload_frames(output).ok_or_else(invalid)?;
+    let (Some(prefix), Some(rest)) = (frames.get(..expected.len()), frames.get(expected.len()..))
+    else {
+        return Err(invalid());
+    };
+    let [
+        (FrameKind::GuestError, report),
+        (FrameKind::GuestError, marker),
+    ] = rest
+    else {
+        return Err(invalid());
+    };
+    let used = std::str::from_utf8(report)
+        .ok()
+        .and_then(|text| text.strip_prefix(STACK_BUDGET_REPORT_PREFIX))
+        .and_then(|text| text.strip_suffix(STACK_BUDGET_REPORT_SUFFIX))
+        .and_then(|used| used.parse::<usize>().ok());
+    if prefix != expected.as_slice()
+        || !used.is_some_and(|used| (49_153..=65_536).contains(&used))
+        || *marker != STACK_BUDGET_MARKER.as_bytes()
+    {
+        return Err(invalid());
+    }
+    Ok(output_text(output))
+}
+
 /// Ready前のfirmware出力を許可し、Readyから出力末尾までをpayload control frameとして
 /// 完全に消費する。
 fn has_exact_payload_frames(output: &[u8], expected_frames: &[&[u8]]) -> bool {
@@ -6632,6 +6702,51 @@ mod tests {
         }
         assert!(matches!(
             verify_smp_stack_result(TEST_COMMAND, Some(1), &run(&printed, &[TRAP], &[])),
+            Err(QemuError::Failed { .. })
+        ));
+    }
+
+    // Catches a stack-budget run whose kernel let the over-budget stack pass,
+    // reported a depth within the budget, overflowed into the guard page
+    // instead, lost a hello frame, or still reached the payload's final
+    // diagnostic after the report.
+    #[test]
+    fn stack_budget_verification_requires_an_over_budget_report_after_exit() {
+        const REPORT: &str = "MiniOS payload: kernel stack pid=0 used 53520 of 65536 bytes, over the 49152-byte budget\r\n";
+        const OVERFLOW: &str = "\r\nMiniOS kernel stack overflow: sepc=0x00000000802281ea stval=0x0000000080308ef8 sp=0x0000000080308ee0 stack_top=0x0000000080319000\r\n";
+        let marker = "[MINIOS_TEST] stack-budget: over budget detected\r\n";
+        let run = |head: &[&[u8]], errors: &[&str]| {
+            let mut output = b"OpenSBI\n".to_vec();
+            for frame in head {
+                output.extend_from_slice(frame);
+            }
+            for text in errors {
+                output.extend(control_frame(FrameKind::GuestError, text.as_bytes()));
+            }
+            output
+        };
+        let hello = &PAYLOAD_EXPECTED_FRAMES[..5];
+        assert_eq!(
+            verify_stack_budget_result(TEST_COMMAND, Some(0), &run(hello, &[REPORT, marker]))
+                .map(|_| ()),
+            Ok(())
+        );
+
+        let at_budget = REPORT.replace("53520", "49152");
+        for output in [
+            run(hello, &[REPORT]),
+            run(hello, &[at_budget.as_str(), marker]),
+            run(hello, &[OVERFLOW, marker]),
+            run(&hello[..4], &[REPORT, marker]),
+            run(&PAYLOAD_EXPECTED_FRAMES[..], &[REPORT, marker]),
+        ] {
+            assert!(matches!(
+                verify_stack_budget_result(TEST_COMMAND, Some(0), &output),
+                Err(QemuError::PayloadFrames { .. })
+            ));
+        }
+        assert!(matches!(
+            verify_stack_budget_result(TEST_COMMAND, Some(1), &run(hello, &[REPORT])),
             Err(QemuError::Failed { .. })
         ));
     }

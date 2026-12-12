@@ -12,20 +12,33 @@ use minios_abi::control::FrameKind;
 
 /// user trap handler専用stackのpage数。直下のguard pageは含まない。
 ///
-/// `cargo xtask`が使うdebug buildで、stackを模様で塗ってQEMU testの後に走査した
-/// 最大使用量は次のとおり（2026-10、`file-*`、`user-*`、`sched*`、`payload*`）。
-/// - `write`と`exit`だけのprocess：13,160 byte
-/// - FAT32を通る`read`、`open`、`stat`など：17,296 byte、`readdir`は21,568 byte、
-///   `rename`は22,656 byte、`exec`は22,832 byte
-/// - `spawn`：32,096 byte（childの`Process`をstack上で組み立てて返すため）
+/// `cargo xtask`が使うdebug buildで、payloadのprocessを回収するときに
+/// `KernelStack::high_water`で測った最大使用量は次のとおり（2026-12、`payload*`、
+/// `file-*`、`user-*`、`spawn-args`、`sched*`、`irq-*`、`net-*`、`proc-*`）。
+/// - `write`と`exit`だけのprocess：13,528 byte、socketの送受信は13,864 byte
+/// - FAT32を通る`open`、`read`、`write`、`stat`：最大18,944 byte、`unlink`は
+///   19,280 byte、`mkdir`は20,512 byte、`readdir`は23,328 byte、`exec`は
+///   24,328 byte、`rename`は25,168 byte
+/// - `spawn`：37,856 byte（childの`Process`をstack上で組み立てて返すため）
 ///
-/// 32 KiBでは`spawn`の余裕が672 byteしかないため、64 KiBで約2倍を持たせる。
+/// 2026-10の`spawn`は32,096 byteで、32 KiBでは余裕が672 byteしかなかったため、
+/// 64 KiBで約2倍を持たせた。いまの余裕は約1.7倍である。
 /// 溢れはguard pageのpage faultとして`kernel stack overflow`の診断で止まる。
-// ponytail: 余裕は実測頼み。深いsyscallを足したら測り直す。
+/// 溢れる前に余裕が減ったことは、debug buildのpayloadがprocessの回収時に
+/// `KernelStack::high_water`で測り、`KERNEL_STACK_BUDGET`と比べて知らせる。
 pub const KERNEL_STACK_PAGES: usize = 16;
+
+/// debug buildのpayloadが、回収したprocessのkernel trap stackに許す最大使用量。
+/// stackの3/4（48 KiB）であり、超えたらguard pageへ届く前にpayloadを止める。
+/// 深いsyscallを足して超えたら、`KERNEL_STACK_PAGES`を増やすか使用量を減らす。
+pub const KERNEL_STACK_BUDGET: usize = KERNEL_STACK_PAGES * PAGE_SIZE / 4 * 3;
 
 /// guard pageを含めて連続確保するframe数。
 const KERNEL_STACK_FRAMES: usize = KERNEL_STACK_PAGES + 1;
+
+/// `KernelStack::new`がstack部分を塗るbyte。回収時にこの模様のまま残った語を
+/// 底から数えると、一度も使われなかった深さが分かる。
+const KERNEL_STACK_PAINT: u8 = 0xa5;
 
 const fn sv39_satp_bits(root: PhysPageNum) -> u64 {
     (8u64 << 60) | root.as_u64()
@@ -45,7 +58,7 @@ pub const fn kernel_stack_guard_contains(stack_top: usize, address: usize) -> bo
 pub enum KernelStackError<E> {
     /// guard pageを含む連続frameを確保できなかった。
     OutOfFrames,
-    /// stackのzero fillに失敗した。
+    /// stackを模様で塗れなかった。
     Memory(E),
     /// address spaceからguard pageを外せなかった。
     Guard(VmError<E>),
@@ -65,7 +78,7 @@ pub struct KernelStack {
 }
 
 impl KernelStack {
-    /// 連続frameを確保してstack部分をzeroし、guard pageを`space`から外す。
+    /// 連続frameを確保してstack部分を模様で塗り、guard pageを`space`から外す。
     /// 途中で失敗した場合は確保したframeをすべて返す。
     pub fn new<M: FrameStore>(
         allocator: &mut dyn FrameSource,
@@ -98,7 +111,7 @@ impl KernelStack {
     ) -> Result<(), KernelStackError<M::Error>> {
         for frame in self.frames[1..].iter().flatten() {
             memory
-                .zero_frame(frame.start())
+                .fill_frame(frame.start(), KERNEL_STACK_PAINT)
                 .map_err(KernelStackError::Memory)?;
         }
         self.hide_guard(allocator, space, memory)
@@ -130,6 +143,21 @@ impl KernelStack {
         self.guard + KERNEL_STACK_FRAMES * PAGE_SIZE
     }
 
+    /// これまでの最大使用量（byte）。`new`が塗った模様を底から走査し、
+    /// 最初に書き換わった語から上端までを数える。回収（`release`）の前に呼ぶ。
+    /// 模様と同じ値を書いた語は未使用に見えるが、その偶然は無視できる。
+    pub fn high_water<M: FrameStore>(&self, memory: &M) -> Result<usize, M::Error> {
+        let paint = u64::from_ne_bytes([KERNEL_STACK_PAINT; 8]);
+        for frame in self.frames[1..].iter().flatten() {
+            for index in 0..PAGE_SIZE / size_of::<u64>() {
+                if memory.read_u64(frame.start(), index)? != paint {
+                    return Ok(self.top() - (frame.start() + index * size_of::<u64>()));
+                }
+            }
+        }
+        Ok(0)
+    }
+
     /// guard pageを含む全frameを返す。返せなかったframeは自身へ戻すため再試行できる。
     pub fn release(&mut self, allocator: &mut dyn FrameSource) -> Result<(), FrameError> {
         for slot in self.frames.iter_mut().rev() {
@@ -152,7 +180,7 @@ pub enum RunBuildError<E> {
     WrongAllocator,
     /// trap stackを構成する物理frameが不足した。
     OutOfFrames,
-    /// trap stackのzero fillに失敗した。
+    /// trap stackを模様で塗れなかった。
     Memory(E),
     /// address spaceからtrap stackのguard pageを外せなかった。
     Guard(VmError<E>),
@@ -428,8 +456,8 @@ mod tests {
     use std::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
 
     use super::{
-        KERNEL_STACK_PAGES, RunBuildError, RunCompletion, RunError, RunOutcome, UserRun,
-        kernel_stack_guard_contains,
+        KERNEL_STACK_PAGES, KernelStack, RunBuildError, RunCompletion, RunError, RunOutcome,
+        UserRun, kernel_stack_guard_contains,
     };
     use crate::{
         elf::{fixture::valid_riscv64_elf, load_image, load_image_with_kernel_mappings},
@@ -760,9 +788,9 @@ mod tests {
     }
 
     // Catches leaking both the newly allocated stack frame and the loaded
-    // image when zeroing the stack fails after allocation.
+    // image when painting the stack fails after allocation.
     #[test]
-    fn stack_zero_failure_reclaims_the_stack_and_loaded_image() {
+    fn stack_paint_failure_reclaims_the_stack_and_loaded_image() {
         let mut fixture = RunFixture::new();
         let before = fixture.baseline();
         let bytes = valid_riscv64_elf();
@@ -833,6 +861,54 @@ mod tests {
         );
 
         run.reclaim().unwrap();
+    }
+
+    // Catches counting the paint as used, scanning from the top instead of the
+    // bottom, skipping a word overwritten with zero, or measuring the depth
+    // from the bottom instead of the top.
+    #[test]
+    fn high_water_counts_from_the_top_to_the_deepest_overwritten_word() {
+        let mut fixture = RunFixture::new();
+        let before = fixture.baseline();
+        let mut image = load_image(
+            &valid_riscv64_elf(),
+            &mut fixture.frames,
+            &mut fixture.memory,
+        )
+        .unwrap();
+        let mut stack = KernelStack::new(
+            &mut fixture.frames,
+            &mut fixture.memory,
+            image.address_space_mut(),
+        )
+        .unwrap();
+        let top_page = stack.top() - PAGE_SIZE;
+        let middle_page = stack.bottom() + 5 * PAGE_SIZE;
+
+        assert_eq!(stack.high_water(&fixture.memory), Ok(0));
+        fixture
+            .memory
+            .write_u64(top_page, PAGE_SIZE / 8 - 1, 0x1234)
+            .unwrap();
+        assert_eq!(stack.high_water(&fixture.memory), Ok(8));
+        fixture.memory.write_u64(middle_page, 3, 0).unwrap();
+        fixture.memory.write_u64(top_page, 0, 0x5678).unwrap();
+        assert_eq!(
+            stack.high_water(&fixture.memory),
+            Ok(stack.top() - (middle_page + 3 * 8))
+        );
+        fixture
+            .memory
+            .write_u64(stack.bottom(), 0, u64::MAX)
+            .unwrap();
+        assert_eq!(
+            stack.high_water(&fixture.memory),
+            Ok(KERNEL_STACK_PAGES * PAGE_SIZE)
+        );
+
+        stack.release(&mut fixture.frames).unwrap();
+        image.destroy(&mut fixture.frames).unwrap();
+        assert_eq!(fixture.frames.stats(), before);
     }
 
     // Catches leaving the guard frame identity-mapped in the space the trap

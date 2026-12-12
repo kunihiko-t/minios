@@ -50,7 +50,7 @@ pub enum SpawnError<E> {
     Load(LoadError<E>),
     /// guard pageを含むkernel trap stack用の連続frameを確保できなかった。
     OutOfFrames,
-    /// stack frameのzero化でframe memoryが失敗した。
+    /// trap stackを模様で塗る途中でframe memoryが失敗した。
     Memory(E),
     /// user address spaceからtrap stackのguard pageを外せなかった。
     Guard(VmError<E>),
@@ -780,6 +780,11 @@ impl Process {
     /// context slotを使い、headerは`top-144`を起点に置く。
     pub const fn kernel_stack_top(&self) -> usize {
         self.kernel_stack.top()
+    }
+
+    /// kernel trap stackのこれまでの最大使用量（byte）。回収の前に呼ぶ。
+    pub fn kernel_stack_high_water<M: FrameStore>(&self, memory: &M) -> Result<usize, M::Error> {
+        self.kernel_stack.high_water(memory)
     }
 
     /// 次の`__run_user`へ渡すcontextのpointer。中断後のcontextが既に

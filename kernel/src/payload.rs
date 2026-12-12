@@ -8,17 +8,65 @@ use crate::user_trap::*;
 /// fd tableはprocess内に閉じるため`take`とともに死ぬ。socket tableは
 /// process外の共有resourceなので、所有者をpidで引いてここで解放する。
 /// 回収に失敗した場合は一回だけ再試行し、それでも駄目ならpayload全体を中止する。
+/// debug buildでは、回収の前にkernel trap stackの最大使用量を予算と比べる。
 #[cfg(target_arch = "riscv64")]
-fn reclaim_process_slot(table: &mut ProcessTable, pid: usize, frames: &mut dyn FrameSource) {
+fn reclaim_process_slot(
+    table: &mut ProcessTable,
+    pid: usize,
+    frames: &mut dyn FrameSource,
+    memory: *const IdentityFrameStore,
+) {
     let Some(mut process) = table.take(pid) else {
         return;
     };
+    if cfg!(debug_assertions) {
+        // Safety: `memory`は`Scheduler::memory`であり、payloadの間ずっと生きる。
+        // trap handlerと同じく共有参照から読むだけである。
+        check_kernel_stack_budget(pid, &process, unsafe { &*memory });
+    }
     // Safety: BKLを持つdispatch loopから呼ばれ、どのhartのtrap handlerも
     // socket tableを借用していない。
     unsafe { close_net_sockets_for(pid) };
     if process.reclaim(frames).is_err() && process.reclaim(frames).is_err() {
         fatal_payload_error(format_args!("MiniOS payload: reclaim pid={pid} failed\r\n"));
     }
+}
+
+/// 回収するprocessのkernel trap stackの最大使用量が`KERNEL_STACK_BUDGET`を
+/// 超えていれば、guard pageへ届く前に余裕が減ったことを知らせてpayloadを止める。
+#[cfg(target_arch = "riscv64")]
+fn check_kernel_stack_budget(pid: usize, process: &Process, memory: &IdentityFrameStore) {
+    use minios_kernel::user::run::{KERNEL_STACK_BUDGET, KERNEL_STACK_PAGES};
+    let used = match process.kernel_stack_high_water(memory) {
+        Ok(used) => used,
+        Err(error) => fatal_payload_error(format_args!(
+            "MiniOS payload: kernel stack scan pid={pid} failed: {error:?}\r\n"
+        )),
+    };
+    if used > KERNEL_STACK_BUDGET {
+        crate::console::emergency_print(format_args!(
+            "MiniOS payload: kernel stack pid={pid} used {used} of {} bytes, over the {KERNEL_STACK_BUDGET}-byte budget\r\n",
+            KERNEL_STACK_PAGES * PAGE_SIZE
+        ));
+        finish_kernel_stack_budget()
+    }
+}
+
+#[cfg(all(target_arch = "riscv64", not(feature = "qemu-test-stack-budget")))]
+fn finish_kernel_stack_budget() -> ! {
+    arch::riscv64::sbi::system_reset(
+        arch::riscv64::sbi::ResetType::Shutdown,
+        arch::riscv64::sbi::ResetReason::SystemFailure,
+    )
+}
+
+/// stack-budget検査では、予算を超えたstackを回収時に見つけたことが成功条件である。
+#[cfg(all(target_arch = "riscv64", feature = "qemu-test-stack-budget"))]
+fn finish_kernel_stack_budget() -> ! {
+    crate::console::emergency_print(format_args!(
+        "[MINIOS_TEST] stack-budget: over budget detected\r\n"
+    ));
+    successful_qemu_test_shutdown()
 }
 
 /// statusを台帳へ記録して終了を通知し、waiterの起床後に所有resourceを回収する。
@@ -31,6 +79,7 @@ fn complete_process(
     multi: bool,
     sink: &mut control::UartControlSink,
     frames: &mut dyn FrameSource,
+    memory: *const IdentityFrameStore,
 ) {
     if let Some(code) = code {
         table.record_exit(pid, code);
@@ -47,7 +96,7 @@ fn complete_process(
         }
     }
     table.wake_on_exit(pid);
-    reclaim_process_slot(table, pid, frames);
+    reclaim_process_slot(table, pid, frames, memory);
 }
 
 /// tableに残る全processを回収する。spawn途中の失敗経路で使う。
@@ -414,6 +463,7 @@ unsafe fn schedule(scheduler: *mut Scheduler) {
                 state.multi,
                 &mut state.sink,
                 &mut frames,
+                state.memory,
             );
         }
         if state.table.is_empty() {
@@ -531,6 +581,7 @@ unsafe fn dispatch(scheduler: *mut Scheduler, pid: usize, frames: &mut GlobalFra
                 state.multi,
                 &mut state.sink,
                 frames,
+                state.memory,
             );
         }
         (RunExit::ReturnToKernel, USER_RUN_OUTCOME_FATAL_TRAP) => {
@@ -547,6 +598,7 @@ unsafe fn dispatch(scheduler: *mut Scheduler, pid: usize, frames: &mut GlobalFra
                     state.multi,
                     &mut state.sink,
                     frames,
+                    state.memory,
                 );
             } else {
                 // 既存の単一image契約ではGuestErrorと異常shutdownを維持する。
@@ -561,6 +613,7 @@ unsafe fn dispatch(scheduler: *mut Scheduler, pid: usize, frames: &mut GlobalFra
                     state.multi,
                     &mut state.sink,
                     frames,
+                    state.memory,
                 );
             }
         }
@@ -576,6 +629,7 @@ unsafe fn dispatch(scheduler: *mut Scheduler, pid: usize, frames: &mut GlobalFra
                 state.multi,
                 &mut state.sink,
                 frames,
+                state.memory,
             );
         }
         // `ReturnToKernel`以外の戻りや、handlerがoutcomeを記録しないまま
