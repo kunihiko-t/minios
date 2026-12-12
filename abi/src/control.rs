@@ -302,4 +302,43 @@ mod tests {
             Err(ControlError::StdinFrameTooLarge)
         );
     }
+
+    // Catches a kind byte that no longer decodes, or a kind numbered away from
+    // the ABI reference's table: each of the eight kinds round-trips through
+    // its documented byte.
+    #[test]
+    fn every_frame_kind_round_trips_through_its_documented_byte() {
+        for (kind, byte, payload_len) in [
+            (FrameKind::Ready, 1, READY_PAYLOAD_LEN as u32),
+            (FrameKind::Stdout, 2, 5),
+            (FrameKind::Stderr, 3, 5),
+            (FrameKind::Exit, 4, READY_PAYLOAD_LEN as u32),
+            (FrameKind::GuestError, 5, 5),
+            (FrameKind::Diagnostic, 6, 5),
+            (FrameKind::Stdin, 7, 5),
+            (FrameKind::ProcExit, 8, PROC_EXIT_PAYLOAD_LEN as u32),
+        ] {
+            let header = FrameHeader { kind, payload_len };
+            let bytes = header.encode();
+
+            assert_eq!(bytes[4], byte, "{kind:?}");
+            assert_eq!(FrameHeader::decode(&bytes), Ok(header), "{kind:?}");
+        }
+    }
+
+    // Catches the payload limit losing its last byte: the ABI reference allows
+    // a payload of exactly 64 KiB.
+    #[test]
+    fn accepts_a_payload_of_exactly_64_kibibytes() {
+        let mut bytes = valid_header_bytes();
+        bytes[8..12].copy_from_slice(&65_536_u32.to_le_bytes());
+
+        assert_eq!(
+            FrameHeader::decode(&bytes),
+            Ok(FrameHeader {
+                kind: FrameKind::Stdout,
+                payload_len: 65_536,
+            })
+        );
+    }
 }
