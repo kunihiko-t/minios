@@ -124,9 +124,8 @@ impl StdinStaging {
         if output.is_empty() {
             return Ok(0);
         }
-        if self.start == self.end && !self.eof {
-            self.pull_frame(reader)?;
-        }
+        // 未配達byteが残っているかEOF到達済みなら、`pull_frame`はreaderへ触れずに戻る。
+        self.pull_frame(reader)?;
         let available = &self.bytes[self.start..self.end];
         let count = core::cmp::min(available.len(), output.len());
         output[..count].copy_from_slice(&available[..count]);
@@ -226,15 +225,26 @@ mod tests {
         frame
     }
 
-    fn read_all(staging: &mut StdinStaging, reader: &mut SliceReader<'_>) -> Vec<u8> {
+    /// 受信待ちで停まれる供給元。`try_read_byte`はdefault実装のまま使う。
+    struct BlockingReader<'a>(SliceReader<'a>);
+
+    impl ByteReader for BlockingReader<'_> {
+        fn read_byte(&mut self) -> u8 {
+            self.0.read_byte()
+        }
+    }
+
+    // `read`が0を返すまで読み続ける。0を返さない実装でtestが止まらないよう回数を区切る。
+    fn read_all<R: ByteReader>(staging: &mut StdinStaging, reader: &mut R) -> Vec<u8> {
         let mut collected = Vec::new();
         let mut chunk = [0u8; 3];
-        loop {
+        for _ in 0..64 {
             match staging.read(reader, &mut chunk).unwrap() {
                 0 => return collected,
                 count => collected.extend_from_slice(&chunk[..count]),
             }
         }
+        panic!("readがEOFの0を返さない");
     }
 
     // Catches dropping bytes, reordering frames, or missing the EOF terminator.
@@ -284,6 +294,24 @@ mod tests {
         assert_eq!(staging.read(&mut reader, &mut second), Ok(4));
         assert_eq!(second, *b"cdef");
         assert_eq!(reader.consumed(), stream.len());
+        // 中身のあるframeを配り終えても、長さ0のframeが届くまではEOFではない。
+        assert!(!staging.is_eof());
+    }
+
+    // Catches the default `try_read_byte` reporting "no byte yet" or a byte
+    // other than the one `read_byte` returns, which would stall or corrupt a
+    // source that can only block.
+    #[test]
+    fn blocking_sources_feed_through_the_default_try_read_byte() {
+        let mut stream = stdin_frame(b"hi");
+        stream.extend_from_slice(&stdin_frame(b""));
+        let mut reader = BlockingReader(SliceReader::new(&stream));
+        let mut staging = StdinStaging::new();
+
+        assert_eq!(read_all(&mut staging, &mut reader), b"hi");
+        assert!(staging.is_eof());
+        // EOFのframeで止まり、streamの外を読みに行かない。
+        assert_eq!(reader.0.consumed(), stream.len());
     }
 
     // Catches accepting a non-Stdin frame or an oversized Stdin payload.
