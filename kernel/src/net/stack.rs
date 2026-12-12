@@ -277,7 +277,9 @@ impl<L: Link> Stack<L> {
                 }) = parse_reply(frame, &self.link.mac())
                 {
                     self.arp_cache = Some((sender_ip, sender_mac));
-                } else if let Some(_sender) = parse_request(frame, self.config.address) {
+                } else if let Some(_sender) =
+                    parse_request(frame, &self.link.mac(), self.config.address)
+                {
                     let mut reply = [0u8; ARP_FRAME_LEN];
                     if let Some(len) =
                         build_reply(frame, self.link.mac(), self.config.address, &mut reply)
@@ -832,6 +834,27 @@ mod tests {
         assert_eq!(u16::from_be_bytes([sent[20], sent[21]]), 2);
         assert_eq!(&sent[22..28], &OUR_MAC);
         assert_eq!(&sent[28..32], &OUR_IP);
+        assert_eq!(&sent[38..42], &PEER_IP);
+    }
+
+    // Catches the stack answering only broadcast ARP requests: a peer polling
+    // its cache entry sends the request to our MAC, and gets a reply too. A
+    // request sent to another host's MAC is not ours to answer.
+    #[test]
+    fn a_unicast_arp_request_to_our_mac_gets_a_reply() {
+        let mut link = FakeLink::new();
+        let mut request = [0u8; ARP_FRAME_LEN];
+        encode_request(&mut request, PEER_MAC, PEER_IP, OUR_IP);
+        request[0..6].copy_from_slice(&OUR_MAC);
+        link.rx.push(request.to_vec());
+        request[0..6].copy_from_slice(&[0x52, 0x54, 0x00, 0x99, 0x99, 0x99]);
+        link.rx.push(request.to_vec());
+        let mut stack = Stack::new(link, CONFIG);
+        stack.poll().expect("drains");
+        assert_eq!(stack.link.tx.len(), 1);
+        let sent = &stack.link.tx[0];
+        assert_eq!(&sent[0..6], &PEER_MAC);
+        assert_eq!(u16::from_be_bytes([sent[20], sent[21]]), 2);
         assert_eq!(&sent[38..42], &PEER_IP);
     }
 }

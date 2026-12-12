@@ -46,8 +46,12 @@ pub fn encode_request(
 }
 
 /// `frame`を検査し、`our_ip`を問い合わせるARP requestなら送信者情報を返す。
+/// 宛先MACはbroadcastか`our_mac`であること。Linuxなどは、cacheした
+/// entryがまだ届くかを確かめるとき、requestを相手のMACへunicastで送る
+/// （RFC 1122 2.3.2.1のunicast poll）。これに応えないと、相手はentryを
+/// 失効させ、broadcastで引き直すまで送信を止める。
 /// ARP以外のframe、request以外、他のIP宛、不正な長さは`None`。
-pub fn parse_request(frame: &[u8], our_ip: [u8; 4]) -> Option<ArpReply> {
+pub fn parse_request(frame: &[u8], our_mac: &[u8; 6], our_ip: [u8; 4]) -> Option<ArpReply> {
     if frame.len() < ARP_FRAME_LEN {
         return None;
     }
@@ -55,7 +59,7 @@ pub fn parse_request(frame: &[u8], our_ip: [u8; 4]) -> Option<ArpReply> {
         return None;
     }
     // broadcastまたは自分宛のrequestだけを受け付ける。
-    if frame[0..6] != BROADCAST_MAC[..] {
+    if frame[0..6] != our_mac[..] && frame[0..6] != BROADCAST_MAC[..] {
         return None;
     }
     if u16::from_be_bytes([frame[20], frame[21]]) != ARP_OP_REQUEST {
@@ -192,5 +196,38 @@ mod tests {
         reply[12..14].copy_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
         assert_eq!(parse_reply(&reply, &SENDER_MAC), None);
         assert_eq!(parse_reply(&reply[..20], &SENDER_MAC), None);
+    }
+
+    // Catches parse_request answering only broadcast requests: a peer that
+    // polls its cache entry sends the request to our MAC, and that request
+    // must be answered too, while requests for another IP or to another MAC,
+    // replies, other ethertypes and short frames are not.
+    #[test]
+    fn parse_request_accepts_broadcast_and_unicast_requests_for_our_ip() {
+        let peer_mac = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
+        let peer = ArpReply {
+            sender_mac: peer_mac,
+            sender_ip: TARGET_IP,
+        };
+        let mut request = [0u8; ARP_FRAME_LEN];
+        encode_request(&mut request, peer_mac, TARGET_IP, SENDER_IP);
+        assert_eq!(parse_request(&request, &SENDER_MAC, SENDER_IP), Some(peer));
+        // cacheを確かめるunicastのrequest。
+        request[0..6].copy_from_slice(&SENDER_MAC);
+        assert_eq!(parse_request(&request, &SENDER_MAC, SENDER_IP), Some(peer));
+        // 他のhostのMAC宛てと、他のIPへの問い合わせには応えない。
+        assert_eq!(parse_request(&request, &[9; 6], SENDER_IP), None);
+        assert_eq!(parse_request(&request, &SENDER_MAC, [10, 0, 2, 16]), None);
+        // reply op、ARP以外のethertype、短いframeは受け付けない。
+        request[20..22].copy_from_slice(&ARP_OP_REPLY.to_be_bytes());
+        assert_eq!(parse_request(&request, &SENDER_MAC, SENDER_IP), None);
+        request[20..22].copy_from_slice(&ARP_OP_REQUEST.to_be_bytes());
+        request[12..14].copy_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+        assert_eq!(parse_request(&request, &SENDER_MAC, SENDER_IP), None);
+        request[12..14].copy_from_slice(&ETH_TYPE_ARP.to_be_bytes());
+        assert_eq!(
+            parse_request(&request[..ARP_FRAME_LEN - 1], &SENDER_MAC, SENDER_IP),
+            None
+        );
     }
 }
