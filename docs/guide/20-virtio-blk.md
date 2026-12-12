@@ -3,7 +3,7 @@
 ## 学習目標
 
 FDTが報告するvirtio-mmio slotから、block deviceを探し出す流れを説明できるようになります。
-reset、ACK、DRIVER、FEATURES_OK、DRIVER_OKの順に進むvirtio v2の初期化手順と、`VIRTIO_F_VERSION_1`だけを要求するfeature negotiationを追います。
+reset、ACK、DRIVER、FEATURES_OK、DRIVER_OKの順に進むmodern interfaceの初期化手順と、`VIRTIO_F_VERSION_1`だけを要求するfeature negotiationを追います。
 header、data、statusの3-desc chainでsectorを要求し、used ringの完了を短期pollと割り込み起床で回収する仕組みを確認します。
 QEMU検査用のFAT32 disk imageをxtaskが組み立て、QEMUへ接続する手順を確認します。
 
@@ -48,7 +48,9 @@ managed RAMはidentity map済みのため、frameの物理addressがそのまま
 ### 初期化手順
 
 [`VirtioBlk::init`](../../kernel/src/storage/virtio_blk.rs)は、最初に領域の4 KiB整列、`MagicValue`（`0x7472_6976`）、`Version`、`DeviceID`を検査します。
-`Version`は2（modern interface）だけを受理し、legacy interfaceの1は`UnsupportedVersion(1)`で拒否します。
+`Version`は2と3（modern interface）を受理し、legacy interfaceの1は`UnsupportedVersion(1)`で拒否します。
+3のdeviceは、`Status`への0のwriteが返った後もresetを続けてよく、`Status`が0に戻った時点でresetを終えます。
+次の段落のとおり、MiniOSはどちらの版でもresetの後に`Status`の0を待つため、3も2と同じ手順で扱えます。
 `DeviceID`が2（block）でなければ`NotBlockDevice`を返します。
 
 検査を通ると、`Status`へ0を書いてresetし、読み戻しが0になるまで`POLL_LIMIT`回を上限に待ちます。
@@ -58,9 +60,11 @@ feature negotiationでは、device featuresのhigh wordを読み、bit 0（全�
 driver featuresにはlow wordへ0、high wordへ`VERSION_1`だけを書き、FEATURES_OKを立てます。
 deviceが受理しなかった場合は`Status`の読み戻しからFEATURES_OKが消えるため、これも`FeatureRejected`として扱います。
 
-queue 0の登録では、`QueueNumMax`が3未満なら`QueueTooSmall`を返します。
+queue 0の登録では、`QueueNumMax`と8の小さい方を超えない最大の2の冪をqueue長に選びます。
+split virtqueueの長さは2の冪と決まっているためで、`QueueNumMax`が6なら4になります。
+選んだ長さが3未満（`QueueNumMax`が0から3）なら`QueueTooSmall`を返します。
 一回のrequestに3 descriptorを使うためです。
-queue長は`QueueNumMax`と8の小さい方とし、desc、avail（driver area）、used（device area）の各addressを`offset_of!`で求めてlowとhighの32 bitに分けて書きます。
+desc、avail（driver area）、used（device area）の各addressは`offset_of!`で求め、lowとhighの32 bitに分けて書きます。
 `fence(SeqCst)`で領域の内容を可視化してから`QueueReady`へ1を書きます。
 続いてconfig空間の先頭8 byteから容量（sector数）を読み、DRIVER_OKを立てます。
 容量は64-bitのfieldで、virtio仕様（4.2.2.2）に従って32-bit幅の読み取り2回に分けます。
@@ -149,6 +153,7 @@ disk imageがkernelのFAT32 parserで読めることは、`cargo test -p xtask -
 - `VirtioRegionPage`を0埋めせずに使う：`used.idx`の初期値が前回値と食い違い、requestを出す前に完了と誤認します。
 - `force-legacy=false`を外す：QEMUが`Version`1を返し、`run_virtio_test`はslotを読み飛ばして`no block device found`で失敗します。
 - FEATURES_OKの読み戻しを省く：deviceがfeatureを拒否したまま初期化が進み、後続のqueue操作の意味が定まりません。
+- `QueueNumMax`をそのままqueue長にする：deviceが2の冪でない最大値を示すと、split virtqueueでは使えない長さを登録します。
 - 64-bitの容量を`ConfigGeneration`無しで読む：2回の32-bit読み取りの間にresizeが入ると、low wordとhigh wordが別の大きさから来て、diskが一度も持たなかった容量を使います。
 - `avail.idx`の更新や`QueueNotify`の前にfenceを置かない：deviceが更新前のdescriptorやstatusを読み、古いsectorや不正な要求を処理する可能性があります。
 - 書き込みでもdesc 1に`DESC_WRITE`を立てる：data bufferがdevice-writableになり、deviceはbufferを書き込み元として読めません。

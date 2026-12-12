@@ -97,7 +97,7 @@ PLICの仕様では、completeを受け取った時点で信号線がまだ上�
 QEMUのPLICはcompleteの時点で信号線を確かめないため、この暴走はQEMUでは再現しません。演習で確かめます。
 
 - UART（source 10）：`mask_rx_interrupt`でIERの受信割り込みを落とす。FIFOのbyteは読まずに残し、stdinの消費者が後で読みます。
-- virtio（source 1から8）：`ack_irq_source`がslotの`InterruptStatus`を`InterruptACK`へ書き戻して信号線を下げ、`BlockedOnIo`のprocessを起こすための通知flagを立てる。used ringの回収は、各driverが後で行います。
+- virtio（source 1から8）：`ack_irq_source`がslotの`InterruptStatus`を読み、定義済みのbit（used bufferのbit 0とconfig変更のbit 1）だけを`InterruptACK`へ書き戻して信号線を下げ、`BlockedOnIo`のprocessを起こすための通知flagを立てる。virtio仕様は未定義のbitを無視し、ackにも立てないよう定めています。used ringの回収は、各driverが後で行います。
 
 UARTの受信割り込みを再び有効にするのは、stdinの消費者です。
 `console::stdin_pending`と`console::read_byte`は、先に`handle_external_pending`でpendingを処置してからFIFOを確かめ、空なら`rearm_rx_interrupt`でIERを戻します。

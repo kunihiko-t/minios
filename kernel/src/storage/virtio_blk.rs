@@ -1,4 +1,4 @@
-//! virtio-mmio block device (modern interface v2)。sector単位の読み書き
+//! virtio-mmio block device (modern interface)。sector単位の読み書き
 //! （書き込みはRV32 build以外）・単一queue・完了はused ringのpollで待つ。
 //! PLIC経由のused-buffer割り込みはkernel側がenableしており、process実行窓
 //! では完了が短期poll内に来なければ`WouldBlock`を返してcallerを退避させ、
@@ -142,7 +142,7 @@ pub struct VirtioBlk<M: Mmio, R: DerefMut<Target = VirtioRegion>> {
 }
 
 impl<M: Mmio, R: DerefMut<Target = VirtioRegion>> VirtioBlk<M, R> {
-    /// virtio v2の初期化手順を実行する。失敗時は`region`をdropし、
+    /// virtioの初期化手順を実行する。失敗時は`region`をdropし、
     /// 呼び出し側の所有権型 (frame wrapper等) が供給元へ返す。
     pub fn init(mut mmio: M, region: R) -> Result<Self, VirtioError> {
         if !region.base().is_multiple_of(4096) {
@@ -259,14 +259,7 @@ impl<M: Mmio, R: DerefMut<Target = VirtioRegion>> VirtioBlk<M, R> {
     /// `in_flight`の完了を最大`limit`回pollして回収する。回収できたか、
     /// 元々in-flightが無ければ`true`。
     fn poll_completion(&mut self, limit: u32) -> bool {
-        let mut spins = 0u32;
-        while !self.try_drain_completion() {
-            spins += 1;
-            if spins > limit {
-                return false;
-            }
-        }
-        true
+        (0..limit).any(|_| self.try_drain_completion())
     }
 
     /// 前のrequestがdeviceに残っていれば、その完了を回収してから次へ進む。
@@ -536,17 +529,27 @@ mod tests {
         magic: u32,
         version: u32,
         device_id: u32,
+        features_lo: u32,
         features_hi: u32,
         queue_num_max: u32,
         accept_features_ok: bool,
-        driver_features_hi: u32,
         device_features_sel: u32,
+        driver_features_sel: u32,
+        /// driverが受け取ったfeature。indexは`DRIVER_FEATURES_SEL`の値。
+        driver_features: [u32; 2],
+        /// STATUSへ書かれた値の履歴。
+        status_writes: Vec<u32>,
+        /// `QUEUE_NUM`へ書かれたqueue長。avail/used ringのslotはこれで巡る。
+        queue_num: usize,
+        /// QUEUE_NOTIFYの回数。deviceへ流れたrequestの数に等しい。
+        notifies: usize,
         desc_addr: usize,
         driver_addr: usize,
         device_addr: usize,
         sector_data: Vec<u8>,
         result_status: u8,
-        used_id: u32,
+        /// 設定すると、完了のused idをchain先頭のdesc番号ではなくこの値にする。
+        bad_used_id: Option<u32>,
         never_complete: bool,
     }
 
@@ -561,25 +564,37 @@ mod tests {
                 magic: super::MMIO_MAGIC,
                 version: super::MMIO_VERSION,
                 device_id: super::DEVICE_ID_BLOCK,
+                features_lo: 0,
                 features_hi: super::FEATURE_VERSION_1_HI,
                 queue_num_max: super::QUEUE_LEN as u32,
                 accept_features_ok: true,
-                driver_features_hi: 0,
                 device_features_sel: 0,
+                driver_features_sel: 0,
+                driver_features: [0; 2],
+                status_writes: Vec::new(),
+                queue_num: 0,
+                notifies: 0,
                 desc_addr: 0,
                 driver_addr: 0,
                 device_addr: 0,
                 sector_data: std::vec![0u8; 512],
                 result_status: 0,
-                used_id: 0,
+                bad_used_id: None,
                 never_complete: false,
             }
         }
 
         /// QUEUE_NOTIFYを受けたdevice。driverは1本のdesc chainを使い回す
         /// ため、未完了のrequestが残る間に次をnotifyするのは、deviceが
-        /// 処理中のchainを書き換える誤りである。
+        /// 処理中のchainを書き換える誤りである。DRIVER_OKより前のnotifyも
+        /// virtioの規則 (3.1.1) に反する。
         fn notify(&mut self) {
+            assert_ne!(
+                self.regs[reg::STATUS / 4] & super::STATUS_DRIVER_OK,
+                0,
+                "notified before DRIVER_OK"
+            );
+            self.notifies += 1;
             unsafe {
                 let avail = &*(self.driver_addr as *const super::AvailRing);
                 let used = &*(self.device_addr as *const super::UsedRing);
@@ -592,45 +607,61 @@ mod tests {
             self.complete_request();
         }
 
+        /// 残っているrequestを1件処理する。requestは1件ずつしか流れない
+        /// ため、その位置はavail ringのうちused idxが指すslotである。
+        /// chain先頭のdesc番号をslotから読み、`next`をたどって3 descを解く。
         fn complete_request(&mut self) {
             if self.never_complete {
                 return;
             }
             unsafe {
+                let avail = &*(self.driver_addr as *const super::AvailRing);
                 let used = &mut *(self.device_addr as *mut super::UsedRing);
                 let descs = &*(self.desc_addr as *const [super::Desc; super::QUEUE_LEN]);
-                let header = &*(descs[0].addr as *const super::RequestHeader);
+                assert_eq!(
+                    avail.idx.wrapping_sub(used.idx),
+                    1,
+                    "no request to complete"
+                );
+                let slot = used.idx as usize % self.queue_num;
+                let head = usize::from(avail.ring[slot]);
+                // driverが書かないまま公開したslotは、desc tableの外を指す。
+                assert!(head < self.queue_num, "avail slot {slot} holds desc {head}");
+                let request = descs[head];
+                let data = descs[usize::from(request.next)];
+                let status = descs[usize::from(data.next)];
+                let header = &*(request.addr as *const super::RequestHeader);
 
-                assert_eq!(descs[0].flags, super::DESC_NEXT);
-                assert_eq!(descs[2].flags, super::DESC_WRITE);
-                assert_eq!(descs[2].len, 1);
+                assert_eq!(request.flags, super::DESC_NEXT);
+                assert_eq!(request.len, 16);
+                assert_eq!(status.flags, super::DESC_WRITE);
+                assert_eq!(status.len, 1);
                 match header.request_type {
                     super::BLK_REQUEST_IN => {
-                        assert_eq!(descs[1].flags, super::DESC_NEXT | super::DESC_WRITE);
-                        assert_eq!(descs[1].len, 512);
+                        assert_eq!(data.flags, super::DESC_NEXT | super::DESC_WRITE);
+                        assert_eq!(data.len, 512);
                         core::ptr::copy_nonoverlapping(
                             self.sector_data.as_ptr(),
-                            descs[1].addr as *mut u8,
+                            data.addr as *mut u8,
                             512,
                         );
                     }
                     #[cfg(not(target_arch = "riscv32"))]
                     super::BLK_REQUEST_OUT => {
-                        assert_eq!(descs[1].flags, super::DESC_NEXT);
-                        assert_eq!(descs[1].len, 512);
+                        assert_eq!(data.flags, super::DESC_NEXT);
+                        assert_eq!(data.len, 512);
                         core::ptr::copy_nonoverlapping(
-                            descs[1].addr as *const u8,
+                            data.addr as *const u8,
                             self.sector_data.as_mut_ptr(),
                             512,
                         );
                     }
                     other => panic!("unexpected request type {other}"),
                 }
-                *(descs[2].addr as *mut u8) = self.result_status;
+                *(status.addr as *mut u8) = self.result_status;
 
-                let slot = (used.idx % super::QUEUE_LEN as u16) as usize;
                 used.elems[slot] = super::UsedElem {
-                    id: self.used_id,
+                    id: self.bad_used_id.unwrap_or(head as u32),
                     len: 512 + 17,
                 };
                 used.idx = used.idx.wrapping_add(1);
@@ -647,7 +678,7 @@ mod tests {
                 reg::DEVICE_ID => self.device_id,
                 reg::DEVICE_FEATURES => {
                     if self.device_features_sel == 0 {
-                        0
+                        self.features_lo
                     } else {
                         self.features_hi
                     }
@@ -684,6 +715,14 @@ mod tests {
         fn write32(&mut self, offset: usize, value: u32) {
             match offset {
                 reg::STATUS => {
+                    self.status_writes.push(value);
+                    // driverはstatus bitを落としてはならない (2.1.1)。0の
+                    // writeだけがresetである。
+                    let current = self.regs[reg::STATUS / 4];
+                    assert!(
+                        value == 0 || value & current == current,
+                        "status {value:#x} clears bits of {current:#x}"
+                    );
                     // FEATURES_OKを立てようとして受理不能なfeatureを要求した
                     // 場合はdeviceがFEATURES_OKを落とす。
                     let mut stored = value;
@@ -693,8 +732,15 @@ mod tests {
                     self.regs[reg::STATUS / 4] = stored;
                 }
                 reg::DEVICE_FEATURES_SEL => self.device_features_sel = value,
-                reg::DRIVER_FEATURES_SEL => {}
-                reg::DRIVER_FEATURES => self.driver_features_hi = value,
+                reg::DRIVER_FEATURES_SEL => self.driver_features_sel = value,
+                reg::DRIVER_FEATURES => {
+                    assert_eq!(
+                        self.regs[reg::STATUS / 4] & super::STATUS_FEATURES_OK,
+                        0,
+                        "features were written after FEATURES_OK"
+                    );
+                    self.driver_features[self.driver_features_sel as usize] = value;
+                }
                 reg::QUEUE_DESC_LO => {
                     self.desc_addr = (self.desc_addr & !0xffff_ffff) | value as usize;
                 }
@@ -713,7 +759,15 @@ mod tests {
                 reg::QUEUE_DEVICE_HI => {
                     self.device_addr = (self.device_addr & 0xffff_ffff) | (value as usize) << 32;
                 }
-                reg::QUEUE_NUM => {}
+                reg::QUEUE_NUM => {
+                    // split virtqueueの長さは2の冪で、deviceの最大以下である。
+                    assert!(
+                        value.is_power_of_two() && value <= self.queue_num_max,
+                        "queue length {value} for a device maximum of {}",
+                        self.queue_num_max
+                    );
+                    self.queue_num = value as usize;
+                }
                 reg::QUEUE_READY => {}
                 reg::QUEUE_SEL => {}
                 reg::INTERRUPT_ACK => self.regs[reg::INTERRUPT_STATUS / 4] &= !value,
@@ -835,6 +889,68 @@ mod tests {
         assert_eq!(blk.capacity_sectors(), 0x1_0000_0000);
     }
 
+    // Catches a skipped or merged status step, or the driver accepting
+    // features it does not use: against a device offering every feature bit,
+    // init walks reset, ACKNOWLEDGE, DRIVER, FEATURES_OK and DRIVER_OK in
+    // order and accepts only VERSION_1.
+    #[test]
+    fn init_steps_through_status_and_accepts_only_version_1() {
+        let (mut device, region) = device_and_region();
+        device.features_lo = u32::MAX;
+        device.features_hi = u32::MAX;
+        let blk = VirtioBlk::init(device, region).unwrap();
+        let ack_driver = super::STATUS_ACK | super::STATUS_DRIVER;
+        assert_eq!(
+            blk.mmio.status_writes,
+            [
+                0,
+                super::STATUS_ACK,
+                ack_driver,
+                ack_driver | super::STATUS_FEATURES_OK,
+                ack_driver | super::STATUS_FEATURES_OK | super::STATUS_DRIVER_OK,
+            ]
+        );
+        assert_eq!(blk.mmio.driver_features, [0, super::FEATURE_VERSION_1_HI]);
+        assert_eq!(blk.mmio.queue_num, super::QUEUE_LEN);
+    }
+
+    // Catches ring slots computed from QUEUE_LEN or the device maximum
+    // instead of the registered queue length: a device offering 6 entries
+    // gets a 4-entry queue, and six reads wrap its avail and used slots.
+    #[test]
+    fn requests_wrap_a_queue_shorter_than_queue_len() {
+        let (mut device, mut region) = device_and_region();
+        device.queue_num_max = 6;
+        // 前の利用者が残した値に見立てて、avail ringを埋めておく。
+        region.avail.ring = [u16::MAX; super::QUEUE_LEN];
+        let mut blk = VirtioBlk::init(device, region).unwrap();
+        assert_eq!(blk.mmio.queue_num, 4);
+
+        let mut buf = [0u8; 512];
+        for _ in 0..6 {
+            blk.read_sector(1, &mut buf).unwrap();
+        }
+        assert_eq!(blk.mmio.notifies, 6);
+        let used_idx = unsafe { core::ptr::read_volatile(&raw const blk.region.used.idx) };
+        assert_eq!(used_idx, 6);
+    }
+
+    // Catches checking a completion from the wrong used-ring slot: after a
+    // completion with a bad id in slot 0, the next request completes in
+    // slot 1 and only that completion decides its result.
+    #[test]
+    fn a_bad_completion_does_not_fail_the_next_request() {
+        let (mut device, region) = device_and_region();
+        device.bad_used_id = Some(5);
+        let mut blk = VirtioBlk::init(device, region).unwrap();
+        let mut buf = [0u8; 512];
+        assert_eq!(blk.read_sector(0, &mut buf), Err(VirtioError::BadUsedId(5)));
+
+        blk.mmio.bad_used_id = None;
+        assert_eq!(blk.read_sector(0, &mut buf), Ok(()));
+        assert_eq!(blk.mmio.notifies, 2);
+    }
+
     // Catches retrying forever when the device keeps changing its config.
     #[test]
     fn init_times_out_when_the_config_generation_never_settles() {
@@ -916,7 +1032,7 @@ mod tests {
         assert_eq!(blk.read_sector(0, &mut buf), Err(VirtioError::Timeout));
 
         let (mut device, region) = device_and_region();
-        device.used_id = 5;
+        device.bad_used_id = Some(5);
         let mut blk = VirtioBlk::init(device, region).unwrap();
         assert_eq!(blk.read_sector(0, &mut buf), Err(VirtioError::BadUsedId(5)));
     }
@@ -943,7 +1059,43 @@ mod tests {
         assert_eq!(blk.read_sector(0, &mut buf), Ok(()));
         assert_eq!(buf[250], 250);
         assert!(blk.in_flight.is_none());
+        // retryは回収した完了を使い、同じrequestを流し直さない。
+        assert_eq!(blk.mmio.notifies, 1);
         super::set_io_block_allowed(false);
+    }
+
+    // Catches a write taking a parked read's completion of the same sector
+    // as its own, which returns success without sending the data.
+    #[test]
+    fn write_after_a_parked_read_of_the_same_sector_sends_its_data() {
+        use crate::storage::SectorWriter;
+
+        let _flag_lock = lock_io_block_flag();
+        let (mut device, region) = device_and_region();
+        device.never_complete = true;
+        let mut blk = VirtioBlk::init(device, region).unwrap();
+        super::set_io_block_allowed(true);
+        let mut buf = [0u8; 512];
+        assert_eq!(blk.read_sector(3, &mut buf), Err(VirtioError::WouldBlock));
+        super::set_io_block_allowed(false);
+
+        blk.mmio.never_complete = false;
+        blk.mmio.complete_request();
+        let source = [0x5au8; 512];
+        assert_eq!(blk.write_sector(3, &source), Ok(()));
+        assert_eq!(blk.mmio.sector_data, source);
+        assert_eq!(blk.mmio.notifies, 2);
+    }
+
+    // Catches io_block_allowed reporting a fixed value instead of the flag
+    // that without_io_block saves and restores.
+    #[test]
+    fn io_block_allowed_reports_the_flag_last_set() {
+        let _flag_lock = lock_io_block_flag();
+        super::set_io_block_allowed(true);
+        assert!(super::io_block_allowed());
+        super::set_io_block_allowed(false);
+        assert!(!super::io_block_allowed());
     }
 
     // Catches a mismatched completion being reused as if it were the new
