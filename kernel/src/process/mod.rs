@@ -14,6 +14,8 @@ use crate::pipe::{MAX_PIPES, PipeTable};
 #[cfg(not(target_arch = "riscv32"))]
 use crate::storage::fat32::FileDesc;
 #[cfg(not(target_arch = "riscv32"))]
+mod open_file;
+#[cfg(not(target_arch = "riscv32"))]
 use crate::user::syscall::{ConsoleFd, FD_TABLE_LEN};
 use crate::{
     elf::{ElfSource, LoadError, LoadedImage, load_image_with_kernel_mappings},
@@ -25,6 +27,10 @@ use crate::{
     },
     vm::{AddressSpace, FrameStore, KernelMapping, PhysPageNum, VirtAddr, VmError},
 };
+#[cfg(not(target_arch = "riscv32"))]
+pub use open_file::{FileFd, MAX_OPEN_FILE_DESCRIPTIONS};
+#[cfg(not(target_arch = "riscv32"))]
+use open_file::{OpenFileMarks, OpenFileTable};
 
 /// 同時に生存できるprocess数。manifestの全imageを起動してもなお`spawn`の
 /// 枠が残るよう、manifestが宣言できるimage数以上でなければならない。
@@ -120,72 +126,27 @@ impl ProcessState {
     }
 }
 
-/// `open`/`create`がprocessへ割り当てたfile descriptor 1個。
-/// `desc`はFAT32の位置記述子、`offset`は次に読み書きするbyte位置、
-/// `writable`は`create`由来のfdを示す。fdはread専用またはwrite専用で、
-/// 両方は許さない。
-#[cfg(not(target_arch = "riscv32"))]
-#[derive(Debug, Clone, Copy)]
-pub struct FileFd {
-    desc: FileDesc,
-    offset: u64,
-    writable: bool,
-}
-
-#[cfg(not(target_arch = "riscv32"))]
-impl FileFd {
-    /// このfdが指すfileのFAT32位置記述子。
-    pub const fn desc(&self) -> &FileDesc {
-        &self.desc
-    }
-
-    /// `write_range`がsizeやfirst_clusterをwrite-backするための可変参照。
-    pub fn desc_mut(&mut self) -> &mut FileDesc {
-        &mut self.desc
-    }
-
-    /// 次に読み書きするbyte位置。
-    pub const fn offset(&self) -> u64 {
-        self.offset
-    }
-
-    /// offsetを直接設定する。`lseek`が使う。
-    pub fn set_offset(&mut self, offset: u64) {
-        self.offset = offset;
-    }
-
-    /// 処理したbyte数だけoffsetを進める。`read`/`write`が使う。
-    pub fn advance(&mut self, count: u64) {
-        self.offset += count;
-    }
-
-    /// `create`由来で`write`を受理するfdかどうか。
-    pub const fn writable(&self) -> bool {
-        self.writable
-    }
-}
-
-/// fd tableのslotの中身。file fdはFAT32位置記述子とoffsetを持ち、
-/// pipe fdは`PipeTable`内のpipe idと方向だけを持つ（pipe本体は
-/// `ProcessTable`が所有する）。console entryは向きだけを持つ。
+/// fd tableのslotの中身。file fdはopen file tableの記述のidだけを持ち
+/// （記述本体は`ProcessTable`が所有する）、pipe fdは`PipeTable`内のpipe idと
+/// 方向だけを持つ。console entryは向きだけを持つ。
 #[cfg(not(target_arch = "riscv32"))]
 #[derive(Debug, Clone, Copy)]
 pub enum FdEntry {
     /// 新processのfd 0/1/2が最初に持つconsole entry。
     Console(ConsoleFd),
-    /// `open`/`create`が割り当てたfile fd。
-    File(FileFd),
+    /// `open`/`create`が割り当てたfile fd。`id`はopen file tableの記述を指す。
+    File { id: usize },
     /// `pipe`が割り当てたpipe端。`write`は書き込み端を示す。
     Pipe { id: usize, write: bool },
 }
 
 #[cfg(not(target_arch = "riscv32"))]
 impl FdEntry {
-    /// file fdならその可変参照を返す。pipe端には`None`を返し、
-    /// file専用の操作を呼び出し側へ委ねる。
-    pub fn file_mut(&mut self) -> Option<&mut FileFd> {
+    /// file fdなら、指しているopen file descriptionのidを返す。pipe端と
+    /// consoleには`None`を返し、file専用の操作を呼び出し側へ委ねる。
+    pub const fn file_id(&self) -> Option<usize> {
         match self {
-            Self::File(file) => Some(file),
+            Self::File { id } => Some(*id),
             Self::Console(_) | Self::Pipe { .. } => None,
         }
     }
@@ -194,7 +155,7 @@ impl FdEntry {
     pub const fn pipe_id(&self) -> Option<usize> {
         match self {
             Self::Pipe { id, .. } => Some(*id),
-            Self::Console(_) | Self::File(_) => None,
+            Self::Console(_) | Self::File { .. } => None,
         }
     }
 
@@ -202,7 +163,7 @@ impl FdEntry {
     pub const fn console(&self) -> Option<ConsoleFd> {
         match self {
             Self::Console(console) => Some(*console),
-            Self::File(_) | Self::Pipe { .. } => None,
+            Self::File { .. } | Self::Pipe { .. } => None,
         }
     }
 }
@@ -210,9 +171,9 @@ impl FdEntry {
 /// processごとのfile descriptor table。fd番号はslot indexそのもので、
 /// fd 0/1/2もconsole entryを持つ普通のslotである。tableはprocess内に
 /// 閉じるため他processのfdを構造的に参照できない。`spawn`はこのtableの
-/// snapshotをchildへ渡すため、継承はcopyでありspawn後のoffsetやcloseは
-/// 互いに影響しない。ただしpipe端はcopy先が同じpipe idを指すため
-/// bufferは共有される。`dup2`も同じくslotのcopyである。
+/// snapshotをchildへ渡し、`dup2`はslotをcopyする。copyしたslotは同じ
+/// open file descriptionやpipe idを指すため、fileのoffsetとpipeのbufferは
+/// POSIXと同じく共有され、closeだけがslotごとに独立する。
 ///
 /// close-on-execの印はentryではなくslot（fd番号）側の属性で、`cloexec`の
 /// bit `fd`が立ったslotは`spawn`のsnapshotへ写らず、`exec`の成功時に
@@ -283,12 +244,10 @@ impl FileFdTable {
         Ok(fd)
     }
 
-    fn alloc_fd(&mut self, desc: FileDesc, writable: bool) -> Result<usize, isize> {
-        self.alloc_entry(FdEntry::File(FileFd {
-            desc,
-            offset: 0,
-            writable,
-        }))
+    /// open file descriptionの`id`を指すfdを割り当てfd番号を返す。
+    /// 空きslotがなければ`EMFILE`。
+    fn alloc_file_fd(&mut self, id: usize) -> Result<usize, isize> {
+        self.alloc_entry(FdEntry::File { id })
     }
 
     /// `id`のpipeの端を`write`方向で割り当てfd番号を返す。
@@ -347,12 +306,10 @@ impl FileFdTable {
     }
 
     /// `oldfd`のentryを`newfd`へcopyし、`newfd`に元々あったentryを返す。
+    /// file entryはidのcopyなので、2個のfdは同じoffsetを共有する。
     /// 呼び出し側は返ったentryがpipe端ならwaiterを起こす。`oldfd`が
     /// 未割当か、どちらかが範囲外なら`EBADF`。`oldfd == newfd`は何も
     /// 変えずに`None`を返す。
-    // ponytail: file entryはoffsetごとcopyするため、POSIXと違いdup2後の
-    // 2個のfdはoffsetを共有しない。共有するにはFileFdをprocess横断の
-    // open file tableへ移し、slotはその参照を持つ形にする。
     fn dup2(&mut self, oldfd: usize, newfd: usize) -> Result<Option<FdEntry>, isize> {
         use minios_abi::syscall::EBADF;
 
@@ -386,53 +343,26 @@ impl FileFdTable {
         ends
     }
 
-    /// `dir_location`が指すentryを開いているfdをすべて閉じる。
-    /// `unlink`したfileのclusterは即座に解放されるため、残すと再利用
-    /// されたslotやclusterを壊し得る。pipe端はdir entryを指さないため
-    /// 対象外である。
-    fn revoke_fd_at(&mut self, dir_cluster: u32, dir_index: u32) {
+    /// このtableのfile fdが指すopen file descriptionへ`live`の印を付ける。
+    /// `ProcessTable`が記述の生死を全process横断で派生するために使う。
+    fn mark_files(&self, live: &mut OpenFileMarks) {
+        for entry in self.slots.iter().flatten() {
+            if let &FdEntry::File { id } = entry {
+                live[id] = true;
+            }
+        }
+    }
+
+    /// `revoked`に印のある記述を指すfdをすべて閉じる。`unlink`したfileの
+    /// clusterは即座に解放されるため、残すと再利用されたslotやclusterを
+    /// 壊し得る。pipe端はdir entryを指さないため対象外である。
+    fn revoke_files(&mut self, revoked: &OpenFileMarks) {
         for (fd, slot) in self.slots.iter_mut().enumerate() {
-            if let Some(FdEntry::File(file)) = slot.as_mut()
-                && file.desc.dir_location() == (dir_cluster, dir_index)
+            if let Some(FdEntry::File { id }) = *slot
+                && revoked[id]
             {
                 *slot = None;
                 self.cloexec &= !Self::cloexec_bit(fd);
-            }
-        }
-    }
-
-    /// `dir_location`が指すentryを開いているfdを、長さ0のfileとして
-    /// 扱わせる。`create`が既存fileを切り詰めるとcluster chainは解放される
-    /// ため、古い`first_cluster`と`size`を残すと解放済みclusterを読み書き
-    /// し得る。offsetは保つので、以後の`read`はEOFを返し、0を超えるoffset
-    /// への`write`は穴あきとして拒否される。pipe端はdir entryを指さない
-    /// ため対象外である。
-    fn truncate_fd_at(&mut self, dir_cluster: u32, dir_index: u32) {
-        for entry in self.slots.iter_mut().flatten() {
-            if let FdEntry::File(file) = entry
-                && file.desc.dir_location() == (dir_cluster, dir_index)
-            {
-                file.desc.truncate();
-            }
-        }
-    }
-
-    /// `(old_cluster, old_index)`を指すfdのwrite-back先を
-    /// `(new_cluster, new_index)`へ書き換える。cross-directory moveで
-    /// entryが別dirのslotへ移った際、開いているfile fdを追従させる。
-    /// pipe端はdir entryを指さないため対象外である。
-    fn relocate_fd_at(
-        &mut self,
-        old_cluster: u32,
-        old_index: u32,
-        new_cluster: u32,
-        new_index: u32,
-    ) {
-        for entry in self.slots.iter_mut().flatten() {
-            if let FdEntry::File(file) = entry
-                && file.desc.dir_location() == (old_cluster, old_index)
-            {
-                file.desc.set_dir_location(new_cluster, new_index);
             }
         }
     }
@@ -789,13 +719,6 @@ impl Process {
         self.file_fds.fd(fd)
     }
 
-    /// file記述子を割り当てfd番号を返す。`writable`のfdは`write`だけを
-    /// 受理し、それ以外は`read`だけを受理する。空きslotがなければ`EMFILE`。
-    #[cfg(not(target_arch = "riscv32"))]
-    pub fn alloc_fd(&mut self, desc: FileDesc, writable: bool) -> Result<usize, isize> {
-        self.file_fds.alloc_fd(desc, writable)
-    }
-
     /// `id`のpipe端を`write`方向で割り当てfd番号を返す。
     /// 空きslotがなければ`EMFILE`。
     #[cfg(not(target_arch = "riscv32"))]
@@ -814,35 +737,6 @@ impl Process {
     #[cfg(not(target_arch = "riscv32"))]
     pub fn dup2(&mut self, oldfd: usize, newfd: usize) -> Result<Option<FdEntry>, isize> {
         self.file_fds.dup2(oldfd, newfd)
-    }
-
-    /// `(dir_cluster, dir_index)`のdir entryを指すfdを閉じる。
-    /// `unlink`成功後にtable経由で呼ばれる。
-    #[cfg(not(target_arch = "riscv32"))]
-    pub fn revoke_fd_at(&mut self, dir_cluster: u32, dir_index: u32) {
-        self.file_fds.revoke_fd_at(dir_cluster, dir_index);
-    }
-
-    /// `(dir_cluster, dir_index)`のdir entryを指すfdを長さ0へ揃える。
-    /// `create`が既存fileを切り詰めた後にtable経由で呼ばれる。
-    #[cfg(not(target_arch = "riscv32"))]
-    pub fn truncate_fd_at(&mut self, dir_cluster: u32, dir_index: u32) {
-        self.file_fds.truncate_fd_at(dir_cluster, dir_index);
-    }
-
-    /// `(old_cluster, old_index)`を指すfdのwrite-back先を
-    /// `(new_cluster, new_index)`へ書き換える。cross-directory move
-    /// 成功後にtable経由で呼ばれる。
-    #[cfg(not(target_arch = "riscv32"))]
-    pub fn relocate_fd_at(
-        &mut self,
-        old_cluster: u32,
-        old_index: u32,
-        new_cluster: u32,
-        new_index: u32,
-    ) {
-        self.file_fds
-            .relocate_fd_at(old_cluster, old_index, new_cluster, new_index);
     }
 
     /// blocked状態から`Runnable`へ戻し、再びdispatch可能にする。stdinへの
@@ -1008,6 +902,10 @@ pub struct ProcessTable {
     /// `pipe` syscallが生成したkernel所有のbuffer。slotの生死は
     /// 全processのfd tableを走査したlive端数で派生する。
     pipes: PipeTable,
+    /// `open`/`create`が作ったopen file description。slotの生死はpipeと
+    /// 同じく、全processのfd tableが持つ参照から派生する。
+    #[cfg(not(target_arch = "riscv32"))]
+    files: OpenFileTable,
 }
 
 impl Default for ProcessTable {
@@ -1029,6 +927,8 @@ impl ProcessTable {
             last_picked: None,
             exits: Vec::new(),
             pipes: PipeTable::new(),
+            #[cfg(not(target_arch = "riscv32"))]
+            files: OpenFileTable::new(),
         }
     }
 
@@ -1384,34 +1284,80 @@ impl ProcessTable {
             .map(|process| process.pid)
     }
 
+    /// 全processのfd tableが参照するopen file descriptionの印。印の無い
+    /// slotは空か死んでおり、次の割り当てで再利用できる。
+    #[cfg(not(target_arch = "riscv32"))]
+    fn live_files(&self) -> OpenFileMarks {
+        let mut live = [false; MAX_OPEN_FILE_DESCRIPTIONS];
+        for process in &self.procs {
+            process.file_fds.mark_files(&mut live);
+        }
+        live
+    }
+
+    /// `pid`のprocessへ、`desc`を指す新しいopen file descriptionとそれを
+    /// 指すfdを割り当て、fd番号を返す。`writable`の記述は`write`だけを
+    /// 受理し、それ以外は`read`だけを受理する。processが無ければ`ENOSYS`、
+    /// 空きslotがなければ`EMFILE`。fdを割り当てられなかった記述はどこからも
+    /// 参照されないため、次の割り当てが再利用する。
+    #[cfg(not(target_arch = "riscv32"))]
+    pub fn alloc_file_fd(
+        &mut self,
+        pid: usize,
+        desc: FileDesc,
+        writable: bool,
+    ) -> Result<usize, isize> {
+        use minios_abi::syscall::{EMFILE, ENOSYS};
+
+        let live = self.live_files();
+        let Some(process) = self.procs.iter_mut().find(|process| process.pid == pid) else {
+            return Err(ENOSYS);
+        };
+        let id = self
+            .files
+            .claim(FileFd::new(desc, writable), &live)
+            .ok_or(EMFILE)?;
+        process.file_fds.alloc_file_fd(id)
+    }
+
+    /// `id`のopen file descriptionを`f`へ貸し、戻った後にその先頭clusterと
+    /// sizeを同じdir entryを指す他の記述へ写す。こうして同じfileを別々に
+    /// 開いた記述も、書き込みで伸びたchainとsizeを共有する。記述が無ければ
+    /// `None`。trap窓からのみ呼ばれる。
+    #[cfg(not(target_arch = "riscv32"))]
+    pub fn with_open_file<T>(&mut self, id: usize, f: impl FnOnce(&mut FileFd) -> T) -> Option<T> {
+        let result = f(self.files.get_mut(id)?);
+        self.files.share_content(id);
+        Some(result)
+    }
+
     /// `(dir_cluster, dir_index)`のdir entryを指すfdを全processから閉じる。
     /// `unlink`したfileのclusterは即座に解放されるため、開いたままのfdを
     /// 残すと再利用されたslotやclusterを壊し得る。呼び出しprocess自身の
     /// fdも失効する。trap窓からのみ呼ばれる。
     #[cfg(not(target_arch = "riscv32"))]
     pub fn revoke_file_fds(&mut self, dir_cluster: u32, dir_index: u32) {
+        let revoked = self.files.marks_at((dir_cluster, dir_index));
         for process in self.procs.iter_mut() {
-            process.revoke_fd_at(dir_cluster, dir_index);
+            process.file_fds.revoke_files(&revoked);
         }
     }
 
-    /// `(dir_cluster, dir_index)`のdir entryを指すfdを全processで長さ0の
-    /// fileとして扱わせる。`create`が既存fileを切り詰めるとcluster chainは
-    /// 解放されるため、fdを閉じずに記述子だけを空へ揃える。fd番号は
-    /// 変わらないので、保持しているfdが別のfileを指すことはない。呼び出し
-    /// process自身のfdも対象になる。trap窓からのみ呼ばれる。
+    /// `(dir_cluster, dir_index)`のdir entryを指す記述を長さ0のfileとして
+    /// 扱わせる。`create`が既存fileを切り詰めるとcluster chainは解放される
+    /// ため、fdを閉じずに位置記述子だけを空へ揃える。fd番号もoffsetも
+    /// 変わらないので、保持しているfdが別のfileを指すことはない。
+    /// trap窓からのみ呼ばれる。
     #[cfg(not(target_arch = "riscv32"))]
     pub fn truncate_file_fds(&mut self, dir_cluster: u32, dir_index: u32) {
-        for process in self.procs.iter_mut() {
-            process.truncate_fd_at(dir_cluster, dir_index);
-        }
+        self.files
+            .for_each_at((dir_cluster, dir_index), FileDesc::truncate);
     }
 
-    /// `(old_cluster, old_index)`のdir entryを指すfdを全processで
+    /// `(old_cluster, old_index)`のdir entryを指す記述を
     /// `(new_cluster, new_index)`へ追従させる。cross-directory moveで
     /// entryの物理位置が変わってもopen fileは有効のままにするための
-    /// POSIX不変条件。呼び出しprocess自身のfdも対象になる。
-    /// trap窓からのみ呼ばれる。
+    /// POSIX不変条件。trap窓からのみ呼ばれる。
     #[cfg(not(target_arch = "riscv32"))]
     pub fn relocate_file_fds(
         &mut self,
@@ -1420,9 +1366,9 @@ impl ProcessTable {
         new_cluster: u32,
         new_index: u32,
     ) {
-        for process in self.procs.iter_mut() {
-            process.relocate_fd_at(old_cluster, old_index, new_cluster, new_index);
-        }
+        self.files.for_each_at((old_cluster, old_index), |desc| {
+            desc.set_dir_location(new_cluster, new_index);
+        });
     }
 }
 

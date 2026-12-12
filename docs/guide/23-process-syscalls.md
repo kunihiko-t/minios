@@ -67,9 +67,11 @@ argv導入前のguestは`a2`と`a3`へ0を渡していたため、そのまま�
 ### fd tableの継承
 
 `spawn_process`は、呼び出し側processの`file_fds_snapshot`を取り、childの初期fd tableとして`Process::spawn`へ渡します。
-`FileFdTable`はfd 0、1、2のconsole entryを含む`Copy`な固定長配列（slotは19個）であり、snapshot後のoffsetやcloseは親子で独立します。
+`FileFdTable`はfd 0、1、2のconsole entryを含む`Copy`な固定長配列（slotは19個）であり、snapshot後の`close`は親子で独立します。
+file entryは`ProcessTable`のopen file tableを指すidだけを持つため、copy先も同じ`FileFd`を指し、offsetは親子で共有されます（[第22章](22-file-descriptors-and-pipes.md)のfd table）。
+shellが`sh SCRIPT > FILE`でscriptを起動すると、script内のcommandはどれもこの共有された`FileFd`へ書くため、出力は前のcommandの続きに並びます。
 親が`dup2`でfd 1をpipeへ差し替えてから`spawn`すれば、childの標準出力もそのpipeを指します。
-pipe端だけはcopy先も同じpipe idを指すため、bufferは親子で共有されます。
+pipe端もcopy先が同じpipe idを指すため、bufferは親子で共有されます。
 
 `fcntl(fd, F_SETFD, FD_CLOEXEC)`で印を立てたslotは、snapshotへ写りません。
 印は`FileFdTable`のslotごとのbit集合`cloexec`として持ち、entryには付けないため、`dup2`の複製先や再利用されたslotは印のない普通のfdとして始まります。
@@ -438,7 +440,7 @@ secondary hartもschedulerへ参加するため、pipelineの各commandやbackgr
 - 同じpidを二回`waitpid`する：台帳の記録は`take_exit`で一回だけ消費され、二回目は`ECHILD`です。
 - `exec`の中で旧imageを`destroy`する：trap窓では旧page tableが`satp`に載っているため、解放はrun loopがkernel `satp`へ戻った後に行います。
 - pipelineでshellのwrite端を残す：`spawn`の後にfd 1をconsoleへ戻さないと、shellがwrite端を持ち続けるため、読み手のchildはEOFを得られません。
-- 継承したfdのoffsetが共有されると考える：fd tableはsnapshotのcopyであり、共有されるのはpipe端のbufferだけです。
+- 継承したfdのoffsetが親子で独立すると考える：fd tableのslotはcopyですが、file entryは同じ`FileFd`を指すため、childの`read`や`write`は親のoffsetも進めます。親が同じ位置から読み直すには、`waitpid`の後に`lseek`で戻します。
 - 行のどこにある`#`もcommentとして切る：`echo a#b`が`a`だけを出し、`echo "a # b"`は閉じていない引用符の構文errorになります。`#`がcommentを始めるのは、引用符の外で語の先頭にあるときだけです。
 - 構文検査に実行時の特殊parameterを使う：`$1`の無い対話shellと同じ値で`check_list`を通すと、`echo hi > $1`のようなscriptの行は引数を渡しても構文errorになります。検査はどのparameterにも値がある`CHECK_PARAMS`で行い、値が無いときの扱いは実行時の`parse`に任せます。
 - pipelineの書き手で`write`の`EPIPE`を`unwrap`する：読み手が先に終わると、panicの内容がstderrへ出て70で終わります。stdoutへは`print!`系macroか`io::write_stdout`で書きます。

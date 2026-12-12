@@ -10,7 +10,8 @@ use crate::{Errno, Result, check, fs::File, sys};
 pub type Pid = usize;
 
 /// `path`のELFをchild processとして起動する。childはfd tableのsnapshotを
-/// 引き継ぐ。`args`が空ならchildの`argv`はpathのbasenameだけ、空でなければ
+/// 引き継ぎ、file fdはparentとoffsetを共有する。
+/// `args`が空ならchildの`argv`はpathのbasenameだけ、空でなければ
 /// `args`がそのまま`argv`になる（`args[0]`がprocess名）。
 pub fn spawn(path: impl AsRef<[u8]>, args: &[&[u8]]) -> Result<Pid> {
     if args.len() > SPAWN_MAX_ARGC {
@@ -121,6 +122,7 @@ pub fn pipe() -> Result<(File, File)> {
 }
 
 /// `newfd`を閉じてから`oldfd`と同じentryを指させ、`newfd`を返す。
+/// file fdの複製は同じopen file descriptionを指すため、offsetを共有する。
 /// 複製先の`newfd`はclose-on-execの印を持たない。
 pub fn dup2(oldfd: usize, newfd: usize) -> Result<usize> {
     check(sys::sys_dup2(oldfd, newfd))

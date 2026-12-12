@@ -19,6 +19,7 @@ pub enum SyscallNumber {
     Getpid = 15,
     /// `a0`/`a1`が指すFAT32 pathのELF fileを新processとして起動し、
     /// childのpidを返す。childは親と独立してscheduleされる。
+    /// childは呼び出し側のfd tableを引き継ぎ、file fdはoffsetを共有する。
     /// `a2`は`a3`個の`SPAWN_ARG_LEN` byte entryを指し、childのargvになる。
     /// `a3`=0なら`a2`は読まず、childのargvはpathのbasename 1個だけである。
     Spawn = 16,
@@ -58,6 +59,7 @@ pub enum SyscallNumber {
     /// runnable processがなければすぐに自分へ戻る。
     Yield = 26,
     /// `a1`のfdを閉じてから`a0`のfdと同じentryを指させ、`a1`を返す。
+    /// file fdの複製は同じopen file descriptionを指し、offsetを共有する。
     /// `a0`が未割当、またはどちらかがfd tableの範囲外なら`EBADF`。
     /// `a0 == a1`は何も変えずに`a1`を返す。fd 0/1/2も対象になる。
     Dup2 = 27,

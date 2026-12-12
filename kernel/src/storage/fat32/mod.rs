@@ -156,6 +156,14 @@ impl FileDesc {
         self.size = 0;
     }
 
+    /// 同じentryを別に開いた`other`の先頭clusterとsizeへ揃える。どれかの
+    /// 記述子への書き込みでchainが作られたり伸びたりしたとき、他の記述子が
+    /// 古いchainやsizeのまま読み書きしないよう、open file tableが写す。
+    pub fn follow(&mut self, other: &Self) {
+        self.first_cluster = other.first_cluster;
+        self.size = other.size;
+    }
+
     /// host testが任意のdir位置を持つ記述子を組み立てるための構築子。
     /// fd失効の照合だけを検査する用途なので内容値は検証しない。
     #[cfg(test)]

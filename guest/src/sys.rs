@@ -157,7 +157,8 @@ pub fn sys_getpid() -> isize {
     ecall(SyscallNumber::Getpid, 0, 0, 0, 0)
 }
 
-/// `spawn`を呼ぶ。childはcallerのfd tableのsnapshotを引き継ぐ。
+/// `spawn`を呼ぶ。childはcallerのfd tableのsnapshotを引き継ぎ、file fdは
+/// callerとoffsetを共有する。
 /// `argv`は`argc`個の`[pointer, length]`を指し、childのargvになる。
 /// `argc`=0なら`argv`は読まれず、childのargvはpathのbasenameだけになる。
 /// 戻り値はchildのpidか負のerrno。

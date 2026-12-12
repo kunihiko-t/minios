@@ -3,9 +3,10 @@
 //! `GUEST.TXT`を作成して内容を書き込み、閉じてから読み専用で開き直して
 //! 内容を検証する。writable fdへの`read`とread-only fdへの`write`が
 //! `EBADF`を返すこと、既存fileへの`create`が長さ0へ切り詰め、先に
-//! 開いていたfdも空のfileとして読むこと、directoryへの`create`が
-//! `EISDIR`を返すことも確認してから42で終了する。失敗時はpanicし、
-//! 70で終了する。E2Eのfile-write検査が使う。
+//! 開いていたfdも空のfileとして読むこと、その後の書き込みが先に開いて
+//! いたfdからも読めること、directoryへの`create`が`EISDIR`を返すことも
+//! 確認してから42で終了する。失敗時はpanicし、70で終了する。
+//! E2Eのfile-write検査が使う。
 
 #![no_std]
 #![no_main]
@@ -42,11 +43,15 @@ fn main(_args: Args) -> i32 {
 
     // 既存fileへのcreateは長さ0へ切り詰める。先に開いていたfdも空の
     // fileを指すようになり、解放されたclusterに残る古い内容を読まない。
-    let mut stale = File::open(PATH).unwrap();
+    let mut earlier = File::open(PATH).unwrap();
     let mut file = File::create(PATH).unwrap();
-    assert_eq!(stale.read(&mut buffer), Ok(0));
-    stale.close().unwrap();
+    assert_eq!(earlier.read(&mut buffer), Ok(0));
+    // 同じfileを別に開いたfdも、書き込みで作られたchainとsizeを共有し、
+    // 自分のoffset（0のまま）から新しい内容を読む。
     assert_eq!(file.write(REWRITE), Ok(REWRITE.len()));
+    assert_eq!(earlier.read(&mut buffer), Ok(REWRITE.len()));
+    assert_eq!(&buffer[..REWRITE.len()], REWRITE);
+    earlier.close().unwrap();
     file.close().unwrap();
     // 短い内容で書き直しても、古い内容の後半は残らない。
     let mut file = File::open(PATH).unwrap();
