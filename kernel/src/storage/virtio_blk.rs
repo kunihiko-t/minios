@@ -77,6 +77,13 @@ impl VirtioRegion {
     }
 }
 
+// kernelは領域をframe poolの1 pageへ置く。4 KiBを超えると隣のframeを
+// 壊すため、buildの時点で止める。1 pageにちょうど重なることは型の
+// `align(4096)`が保証し、Rustの参照は必ず型の整列を満たすため、`init`は
+// 実行時に整列を検査しない。
+const _: () = assert!(core::mem::size_of::<VirtioRegion>() == 4096);
+const _: () = assert!(core::mem::align_of::<VirtioRegion>() == 4096);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VirtioError {
     BadMagic,
@@ -84,8 +91,6 @@ pub enum VirtioError {
     NotBlockDevice(u32),
     FeatureRejected,
     QueueTooSmall,
-    /// 渡された領域が4 KiB整列していない。
-    MisalignedRegion,
     /// requestしたsectorがdeviceの容量を超えた。
     BadLba,
     /// deviceが上限回数のpoll内に応じなかった。resetの完了、used ringの
@@ -145,9 +150,6 @@ impl<M: Mmio, R: DerefMut<Target = VirtioRegion>> VirtioBlk<M, R> {
     /// virtioの初期化手順を実行する。失敗時は`region`をdropし、
     /// 呼び出し側の所有権型 (frame wrapper等) が供給元へ返す。
     pub fn init(mut mmio: M, region: R) -> Result<Self, VirtioError> {
-        if !region.base().is_multiple_of(4096) {
-            return Err(VirtioError::MisalignedRegion);
-        }
         crate::virtio::begin_init(&mut mmio, DEVICE_ID_BLOCK)?;
 
         // feature negotiation: VERSION_1だけを要求する。

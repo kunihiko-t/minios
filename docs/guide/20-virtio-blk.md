@@ -39,15 +39,19 @@ register offset・ring構造・初期化の共通部は[`virtio.rs`](../../kerne
 
 [`VirtioRegion`](../../kernel/src/storage/virtio_blk.rs)は、descriptor table、avail ring、used ring、request header、status byte、512 byteのdata bufferを1 pageへ詰めた`#[repr(C, align(4096))]`の構造体です。
 queueの長さは`QUEUE_LEN`の8に固定しています。
+Rustの参照は必ず型の整列を満たすため、`&VirtioRegion`である限り領域は4 KiB整列で、driverは整列を実行時に検査しません。
+大きさと整列がどちらも4096であることは、`virtio_blk.rs`のconst assertがbuildの時点で確かめます。
 
-kernel側では[`VirtioRegionPage`](../../kernel/src/main.rs)がframe poolの1 pageを所有します。
-`new`はpage全域を0で埋めてから`VirtioRegion`として貸し出し、`Drop`でframeをpoolへ返します。
+kernel側では[`FrameRegion<VirtioRegion>`](../../kernel/src/main.rs)がframe poolの1 pageを所有します。
+`FrameRegion<T>`は、network deviceの領域も持つ汎用のwrapperです。
+`new`はpage全域を0で埋めてから`T`として貸し出し、`Drop`でframeをpoolへ返します。
+`T`が1 pageに収まり、整列が4 KiB以下であることは、`new`のconst assertが`T`ごとにbuildの時点で確かめます。
 managed RAMはidentity map済みのため、frameの物理addressがそのままdeviceへ渡すDMA addressになります。
 `used.idx`の初期値が不定だと完了判定を誤るため、0埋めは省略できません。
 
 ### 初期化手順
 
-[`VirtioBlk::init`](../../kernel/src/storage/virtio_blk.rs)は、最初に領域の4 KiB整列、`MagicValue`（`0x7472_6976`）、`Version`、`DeviceID`を検査します。
+[`VirtioBlk::init`](../../kernel/src/storage/virtio_blk.rs)は、最初に`MagicValue`（`0x7472_6976`）、`Version`、`DeviceID`を検査します。
 `Version`は2と3（modern interface）を受理し、legacy interfaceの1は`UnsupportedVersion(1)`で拒否します。
 3のdeviceは、`Status`への0のwriteが返った後もresetを続けてよく、`Status`が0に戻った時点でresetを終えます。
 次の段落のとおり、MiniOSはどちらの版でもresetの後に`Status`の0を待つため、3も2と同じ手順で扱えます。
@@ -105,7 +109,7 @@ FSを変更するopやkernel shellのように退避先の無い文脈では、�
 
 ### probeとdisk image
 
-QEMU検査の[`run_virtio_test`](../../kernel/src/main.rs)は、`virtio_mmio`の各slotで`MmioRegs`と新しい`VirtioRegionPage`を作り、`VirtioBlk::init`を試します。
+QEMU検査の[`run_virtio_test`](../../kernel/src/qemu_test.rs)は、`virtio_mmio`の各slotで`MmioRegs`と新しい`FrameRegion<VirtioRegion>`を作り、`VirtioBlk::init`を試します。
 `BadMagic`、`NotBlockDevice`、`UnsupportedVersion`は次のslotへ進み、失敗した領域はdropでpoolへ返ります。
 それ以外のerrorは即座に検査失敗です。
 blockが見つかると[`Fat32::mount`](../../kernel/src/storage/fat32/read.rs)へ渡し、root directoryに`HELLO.TXT`があること、内容が`hello from virtio\n`であることを照合します。
@@ -150,14 +154,14 @@ disk imageがkernelのFAT32 parserで読めることは、`cargo test -p xtask -
 
 ## よくある失敗
 
-- `VirtioRegionPage`を0埋めせずに使う：`used.idx`の初期値が前回値と食い違い、requestを出す前に完了と誤認します。
+- `FrameRegion`の領域を0埋めせずに使う：`used.idx`の初期値が前回値と食い違い、requestを出す前に完了と誤認します。
 - `force-legacy=false`を外す：QEMUが`Version`1を返し、`run_virtio_test`はslotを読み飛ばして`no block device found`で失敗します。
 - FEATURES_OKの読み戻しを省く：deviceがfeatureを拒否したまま初期化が進み、後続のqueue操作の意味が定まりません。
 - `QueueNumMax`をそのままqueue長にする：deviceが2の冪でない最大値を示すと、split virtqueueでは使えない長さを登録します。
 - 64-bitの容量を`ConfigGeneration`無しで読む：2回の32-bit読み取りの間にresizeが入ると、low wordとhigh wordが別の大きさから来て、diskが一度も持たなかった容量を使います。
 - `avail.idx`の更新や`QueueNotify`の前にfenceを置かない：deviceが更新前のdescriptorやstatusを読み、古いsectorや不正な要求を処理する可能性があります。
 - 書き込みでもdesc 1に`DESC_WRITE`を立てる：data bufferがdevice-writableになり、deviceはbufferを書き込み元として読めません。
-- `init`が失敗した領域を手で解放する：`VirtioRegionPage`の`Drop`がframeをpoolへ返すため、二重解放になります。
+- `init`が失敗した領域を手で解放する：`FrameRegion`の`Drop`がframeをpoolへ返すため、二重解放になります。
 
 ## 演習
 

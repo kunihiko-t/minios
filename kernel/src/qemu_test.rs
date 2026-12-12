@@ -45,7 +45,7 @@ pub(crate) fn run_virtio_test(
     frames: &mut dyn FrameSource,
 ) {
     use minios_kernel::storage::fat32::Fat32;
-    use minios_kernel::storage::virtio_blk::{VirtioBlk, VirtioError};
+    use minios_kernel::storage::virtio_blk::{VirtioBlk, VirtioError, VirtioRegion};
 
     let mut blk = None;
     for &base in &spec.virtio_mmio[..spec.virtio_mmio_count] {
@@ -55,7 +55,7 @@ pub(crate) fn run_virtio_test(
         let Some(frame) = frames.allocate() else {
             fatal_qemu_test(format_args!("virtio: region frame allocation failed"));
         };
-        match VirtioBlk::init(mmio, VirtioRegionPage::new(frame)) {
+        match VirtioBlk::init(mmio, FrameRegion::<VirtioRegion>::new(frame)) {
             Ok(device) => {
                 crate::println!(
                     "[MINIOS_TEST] virtio: block at 0x{base:x} capacity={} sectors",

@@ -367,67 +367,12 @@ impl minios_kernel::memory::frame::FrameSource for GlobalFrames {
     }
 }
 
-/// virtio queue/request領域。frame poolの1 pageを所有し、dropで返す。
-/// managed RAMは恒等map済みなので、frameの物理アドレスがそのまま
-/// deviceへ渡すDMAアドレスになる。
-#[cfg(target_arch = "riscv64")]
-struct VirtioRegionPage {
-    frame: Option<PhysFrame>,
-}
-
-#[cfg(target_arch = "riscv64")]
-impl VirtioRegionPage {
-    fn new(frame: PhysFrame) -> Self {
-        // Safety: frame poolが管理する物理pageは`KernelMapPlan`で恒等map
-        // 済み。used.idx等の初期値が不定だと完了判定を誤るため、page全域を
-        // 0で初期化してから`VirtioRegion`として使う。
-        unsafe { core::ptr::write_bytes(frame.start() as *mut u8, 0, PAGE_SIZE) };
-        Self { frame: Some(frame) }
-    }
-
-    fn start(&self) -> usize {
-        self.frame
-            .as_ref()
-            .expect("region frame is held until drop")
-            .start()
-    }
-}
-
-#[cfg(target_arch = "riscv64")]
-impl core::ops::Deref for VirtioRegionPage {
-    type Target = minios_kernel::storage::virtio_blk::VirtioRegion;
-
-    fn deref(&self) -> &Self::Target {
-        // Safety: `frame.start()`は4 KiB整列の恒等map済みpageであり、
-        // `new`で全byteを初期化済み。`VirtioRegion`はpage全域を占有する。
-        unsafe { &*(self.start() as *const Self::Target) }
-    }
-}
-
-#[cfg(target_arch = "riscv64")]
-impl core::ops::DerefMut for VirtioRegionPage {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        // Safety: `deref`と同じ領域。`VirtioBlk`が生存中はこのwrapperが
-        // 領域の唯一のaliasである。
-        unsafe { &mut *(self.start() as *mut Self::Target) }
-    }
-}
-
-#[cfg(target_arch = "riscv64")]
-impl Drop for VirtioRegionPage {
-    fn drop(&mut self) {
-        // `VirtioBlk::init`が失敗した場合と、確立済みsessionをrun終了時に
-        // 閉じる場合にframeをpoolへ返す。
-        if let Some(frame) = self.frame.take() {
-            let _ = GlobalFrames.deallocate(frame);
-        }
-    }
-}
-
 /// virtioのqueue/buffer領域の汎用wrapper。frame poolの1 pageを所有し、
-/// dropで返す。`T`は`align(4096)`を持つ4 KiB以内のregion型
-/// (`NetQueueRegion`や`NetRxBufPage`) で、managed RAMは恒等map済み
-/// なのでframeの物理アドレスがそのままdeviceへ渡すDMAアドレスになる。
+/// dropで返す。`T`は1 page以内に収まるregion型 (`VirtioRegion`、
+/// `NetQueueRegion`、`NetRxBufPage`) で、managed RAMは恒等map済みなので
+/// frameの物理アドレスがそのままdeviceへ渡すDMAアドレスになる。
+/// driverの初期化が失敗したときも、確立済みのdeviceを閉じるときも、
+/// dropがframeをpoolへ返す。
 #[cfg(target_arch = "riscv64")]
 struct FrameRegion<T> {
     frame: Option<PhysFrame>,
@@ -437,6 +382,12 @@ struct FrameRegion<T> {
 #[cfg(target_arch = "riscv64")]
 impl<T> FrameRegion<T> {
     fn new(frame: PhysFrame) -> Self {
+        // `deref`が4 KiB整列のpage先頭を`T`として参照するための前提を、
+        // `T`ごとにbuildの時点で確かめる。
+        const {
+            assert!(core::mem::size_of::<T>() <= PAGE_SIZE);
+            assert!(core::mem::align_of::<T>() <= PAGE_SIZE);
+        }
         // Safety: frame poolが管理する物理pageは`KernelMapPlan`で恒等map
         // 済み。queue/bufferの初期値が不定だと完了判定を誤るため、page全域を
         // 0で初期化してから`T`として使う。
@@ -461,7 +412,8 @@ impl<T> core::ops::Deref for FrameRegion<T> {
 
     fn deref(&self) -> &Self::Target {
         // Safety: `frame.start()`は4 KiB整列の恒等map済みpageであり、
-        // `new`で全byteを初期化済み。`T`は`align(4096)`かつ1 page以内。
+        // `new`で全byteを初期化済み。`T`が1 page以内で整列が4 KiB以下で
+        // あることは`new`のconst assertが保証する。
         unsafe { &*(self.start() as *const T) }
     }
 }
