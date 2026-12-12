@@ -195,6 +195,7 @@ impl<'a> BootPayload<'a> {
 mod tests {
     extern crate std;
 
+    use core::ops::Range;
     use std::{format, vec, vec::Vec};
 
     use super::{BootPayload, BootPayloadError};
@@ -208,9 +209,8 @@ mod tests {
 
     // kernelが検証するのはrange/lengthだけである。digestはimport側の責務なので
     // host fixtureでは0のままでよい。
-    fn canonical_bundle() -> Vec<u8> {
-        let elf = valid_riscv64_elf();
-        let manifest_end = BOOT_HEADER_LEN + MANIFEST.len();
+    fn bundle(manifest: &[u8], elf: &[u8]) -> Vec<u8> {
+        let manifest_end = BOOT_HEADER_LEN + manifest.len();
         let padding_len = (8 - manifest_end % 8) % 8;
         let elf_offset = manifest_end + padding_len;
         let total_len = elf_offset + elf.len();
@@ -221,12 +221,23 @@ mod tests {
         bytes[12..14].copy_from_slice(&(BOOT_HEADER_LEN as u16).to_le_bytes());
         bytes[16..24].copy_from_slice(&(total_len as u64).to_le_bytes());
         bytes[24..32].copy_from_slice(&(BOOT_HEADER_LEN as u64).to_le_bytes());
-        bytes[32..40].copy_from_slice(&(MANIFEST.len() as u64).to_le_bytes());
+        bytes[32..40].copy_from_slice(&(manifest.len() as u64).to_le_bytes());
         bytes[40..48].copy_from_slice(&(elf_offset as u64).to_le_bytes());
         bytes[48..56].copy_from_slice(&(elf.len() as u64).to_le_bytes());
-        bytes[BOOT_HEADER_LEN..manifest_end].copy_from_slice(MANIFEST);
-        bytes[elf_offset..].copy_from_slice(&elf);
+        bytes[BOOT_HEADER_LEN..manifest_end].copy_from_slice(manifest);
+        bytes[elf_offset..].copy_from_slice(elf);
         bytes
+    }
+
+    fn canonical_bundle() -> Vec<u8> {
+        bundle(MANIFEST, &valid_riscv64_elf())
+    }
+
+    // 予約窓の代わりに、`bytes`の先頭から`len` byteの範囲を物理窓として渡す。
+    fn window_of(bytes: &[u8], len: usize) -> Range<usize> {
+        assert!(len <= bytes.len());
+        let start = bytes.as_ptr() as usize;
+        start..start + len
     }
 
     // Catches accepting a bundle whose declared length passes the reserved
@@ -319,46 +330,13 @@ mod tests {
             elf.len(),
             elf.len()
         );
-        let manifest_bytes = manifest.into_bytes();
-        let manifest_end = BOOT_HEADER_LEN + manifest_bytes.len();
-        let padding_len = (8 - manifest_end % 8) % 8;
-        let elf_offset = manifest_end + padding_len;
-        let total_len = elf_offset + elf.len();
-
-        let mut bytes = vec![0u8; total_len];
-        bytes[0..8].copy_from_slice(b"MINICTR\0");
-        bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
-        bytes[12..14].copy_from_slice(&(BOOT_HEADER_LEN as u16).to_le_bytes());
-        bytes[16..24].copy_from_slice(&(total_len as u64).to_le_bytes());
-        bytes[24..32].copy_from_slice(&(BOOT_HEADER_LEN as u64).to_le_bytes());
-        bytes[32..40].copy_from_slice(&(manifest_bytes.len() as u64).to_le_bytes());
-        bytes[40..48].copy_from_slice(&(elf_offset as u64).to_le_bytes());
-        bytes[48..56].copy_from_slice(&(elf.len() as u64).to_le_bytes());
-        bytes[BOOT_HEADER_LEN..manifest_end].copy_from_slice(&manifest_bytes);
-        bytes[elf_offset..].copy_from_slice(&elf);
-
         assert_eq!(
-            BootPayload::parse(&bytes),
+            BootPayload::parse(&bundle(manifest.as_bytes(), &elf)),
             Err(BootPayloadError::BadImageRange)
         );
 
         // image bのrangeを領域内へ修正すれば受理される。
-        let fixed_bytes = b"version=2\nimage=a\nelf=0,16\nimage=b\nelf=16,16\n".to_vec();
-        let manifest_end = BOOT_HEADER_LEN + fixed_bytes.len();
-        let elf_offset = manifest_end + (8 - manifest_end % 8) % 8;
-        let total_len = elf_offset + elf.len();
-        let mut bytes = vec![0u8; total_len];
-        bytes[0..8].copy_from_slice(b"MINICTR\0");
-        bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
-        bytes[12..14].copy_from_slice(&(BOOT_HEADER_LEN as u16).to_le_bytes());
-        bytes[16..24].copy_from_slice(&(total_len as u64).to_le_bytes());
-        bytes[24..32].copy_from_slice(&(BOOT_HEADER_LEN as u64).to_le_bytes());
-        bytes[32..40].copy_from_slice(&(fixed_bytes.len() as u64).to_le_bytes());
-        bytes[40..48].copy_from_slice(&(elf_offset as u64).to_le_bytes());
-        bytes[48..56].copy_from_slice(&(elf.len() as u64).to_le_bytes());
-        bytes[BOOT_HEADER_LEN..manifest_end].copy_from_slice(&fixed_bytes);
-        bytes[elf_offset..].copy_from_slice(&elf);
-
+        let bytes = bundle(b"version=2\nimage=a\nelf=0,16\nimage=b\nelf=16,16\n", &elf);
         let payload = BootPayload::parse(&bytes).unwrap();
         let images: Vec<_> = payload.images().collect();
         assert_eq!(images.len(), 2);
@@ -381,14 +359,95 @@ mod tests {
         );
     }
 
-    // Catches a `from_reserved_window` aliasing that reads the window through
-    // the wrong base or length. The window read is exercised through a pinned
-    // buffer standing in for the physical window.
+    // Catches a parse that reads bytes placed after the declared length.
     #[test]
-    fn reserved_window_parse_reads_only_the_declared_prefix() {
+    fn payload_parse_reads_only_the_declared_prefix() {
         let mut bytes = canonical_bundle();
         bytes.extend_from_slice(&[0xcc; 64]);
         let payload = BootPayload::parse(&bytes).unwrap();
         assert_eq!(payload.elf().len(), valid_riscv64_elf().len());
+    }
+
+    // Catches the reserved-window entry trusting a declared length past the
+    // window it was given, refusing a bundle that fills the window exactly,
+    // or reading the window through the wrong base or length.
+    #[test]
+    fn reserved_window_parse_checks_the_declared_length_against_the_window() {
+        let bundle = canonical_bundle();
+        // 窓の外にもbytesを置き、長さの検査を誤っても確保済みの範囲だけを読ませる。
+        let mut bytes = bundle.clone();
+        bytes.extend_from_slice(&[0xcc; 64]);
+        let expected = BootPayload::parse(&bundle);
+        assert!(expected.is_ok());
+        for len in [bundle.len(), bytes.len()] {
+            // Safety: 窓は`bytes`の内側にあり、比較が終わるまで書き換えも解放もしない。
+            let payload = unsafe { BootPayload::from_reserved_window(window_of(&bytes, len)) };
+            assert_eq!(payload, expected, "window {len}");
+        }
+        // Safety: 同上。
+        let short =
+            unsafe { BootPayload::from_reserved_window(window_of(&bytes, bundle.len() - 1)) };
+        assert_eq!(short, Err(BootPayloadError::HeaderTooLarge));
+    }
+
+    // Catches the boot path taking a window for a bundle without comparing
+    // all eight bytes of the magic.
+    #[test]
+    fn reserved_window_holds_a_bundle_only_when_it_starts_with_the_magic() {
+        let mut bytes = canonical_bundle();
+        // Safety: 先頭8 byteは`bytes`の内側にある。
+        assert!(unsafe { BootPayload::reserved_window_has_bundle(bytes.as_ptr() as usize) });
+        bytes[7] ^= 1;
+        // Safety: 同上。
+        assert!(!unsafe { BootPayload::reserved_window_has_bundle(bytes.as_ptr() as usize) });
+    }
+
+    // Catches a wrong end for the header's ELF range, or a v1 image that is
+    // not given the whole ELF area.
+    #[test]
+    fn payload_gives_a_v1_image_the_whole_elf_area() {
+        let bytes = canonical_bundle();
+        let payload = BootPayload::parse(&bytes).unwrap();
+        let elf_offset = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+        assert_eq!(payload.elf_range(), elf_offset..bytes.len() as u64);
+        let images: Vec<_> = payload.images().collect();
+        assert_eq!(images.len(), 1);
+        assert_eq!(payload.image_elf(&images[0]), payload.elf());
+    }
+
+    // Catches refusing a v2 image whose `elf=` range ends exactly at the end
+    // of the ELF area.
+    #[test]
+    fn payload_accepts_an_image_that_ends_at_the_elf_area_end() {
+        let elf = valid_riscv64_elf();
+        let manifest =
+            |len: usize| format!("version=2\nimage=a\nelf=0,16\nimage=b\nelf=16,{len}\n");
+        let bytes = bundle(manifest(elf.len() - 16).as_bytes(), &elf);
+        let payload = BootPayload::parse(&bytes).unwrap();
+        let images: Vec<_> = payload.images().collect();
+        assert_eq!(payload.image_elf(&images[1]), &elf[16..]);
+        assert_eq!(
+            BootPayload::parse(&bundle(manifest(elf.len() - 15).as_bytes(), &elf)),
+            Err(BootPayloadError::BadImageRange)
+        );
+    }
+
+    // Catches refusing a bundle that fills the reserved window exactly.
+    #[test]
+    fn payload_accepts_a_bundle_that_fills_the_reserved_window() {
+        let window = BOOT_PAYLOAD_END - BOOT_PAYLOAD_START;
+        let elf_offset = canonical_bundle().len() - valid_riscv64_elf().len();
+        let bytes = bundle(MANIFEST, &vec![0; window - elf_offset]);
+        assert_eq!(bytes.len(), window);
+        assert_eq!(
+            BootPayload::parse(&bytes).unwrap().total_len(),
+            window as u64
+        );
+        // 1 byte長いbundleは窓に収まらない。
+        let bytes = bundle(MANIFEST, &vec![0; window - elf_offset + 1]);
+        assert_eq!(
+            BootPayload::parse(&bytes),
+            Err(BootPayloadError::HeaderTooLarge)
+        );
     }
 }
