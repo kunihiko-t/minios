@@ -34,12 +34,17 @@ OpenSBIは起動時に`a1`へFlattened Device Tree（FDT、そのbinaryをDTBと
 DTBの解析に失敗した場合もpanic診断は既定のUART baseから出力でき、沈黙した停止になりません。
 
 [`kernel/src/fdt.rs`](../../kernel/src/fdt.rs)のparserは`&[u8]`だけを受け取る純粋なロジックであり、host testで検証します。
-headerではmagic `0xd00d_feed`、`totalsize`、version 16以上を検査し、structure blockとstrings blockの範囲がblob内に収まることを確かめます。
+headerではmagic `0xd00d_feed`と`totalsize`を検査し、structure blockとstrings blockの範囲がblob内に収まることを確かめます。
+versionは17以上、`last_comp_version`は17以下だけを受け付けます。
+structure blockの長さを示す`size_dt_struct`はversion 17で加わったfieldであり、`last_comp_version`はそのblobを読めるもっとも古いversionだからです。
+QEMUはversion 17、`last_comp_version` 16のblobを渡します。
 `walk_structure`は`FDT_BEGIN_NODE`、`FDT_PROP`、`FDT_END_NODE`、`FDT_NOP`、`FDT_END`のtoken列を走査し、それ以外のtokenは`BadStructure`にします。
 nodeの深さは`MAX_DEPTH`（8）、名前の長さは`MAX_NAME`（64）までに制限します。
 
 `reg` propertyは、そのnode自身ではなく親nodeの`#address-cells`と`#size-cells`で解読します。
 そのため`FDT_BEGIN_NODE`の時点で親のcellsを`NodeScan::reg_cells`へ写し、`decode_reg`はcells数0、1、2だけを受け付けます。
+cellsは祖先から継承しません。
+親が書かない場合はdevicetree仕様の既定値（address 2、size 1）を使い、libfdtの`fdt_address_cells`と`fdt_size_cells`も同じ値を返します。
 各nodeの評価は`FDT_END_NODE`で行い、名前が`memory`で始まり`device_type`が`memory`の最初のnodeをRAMとします。
 UARTは`compatible`に`ns16550a`か`ns16550`を含む最初のnode、timebaseは`cpus` nodeの`timebase-frequency`です。
 `virtio,mmio`互換のnodeは発見順に`VIRTIO_MMIO_MAX`（8）個まで記録します。
@@ -147,6 +152,7 @@ host harnessが検査するのは`heap: ok`の行で、`grew`、`returned`、`to
 ## よくある失敗
 
 - `reg`を自nodeの`#address-cells`で解読する：cellsは子へ与える値であり、`reg`は親のcellsで読まないとaddressとsizeがずれます。
+- `#size-cells`の既定値を2とする：仕様の既定値は1であり、`#size-cells`を書かない親の子は`reg = <addr-hi addr-lo size>`の3 cellで1エントリになります。
 - `/cpus`の`#size-cells = <0>`を不正値として扱う：`cpu@n`の`reg`はsize fieldを持たず、`decode_reg`はcells数0を正当な形として受け付けます。
 - DTBの置き場所を確かめない：FDTがRAM最後の2 MiBの外にあるmachineではpayload窓がDTBを上書きし得るため、`discover`は`UnsupportedMachine`で拒否します。
 - ヒープ領域と離れたframeを`extend_down`へ渡す：`new_start + len`が`start`と一致しない領域は`NotContiguous`で拒否され、heapは成長しません。
