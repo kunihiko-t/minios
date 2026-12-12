@@ -2,8 +2,8 @@
 
 use crate::{
     elf::{USER_STACK_BOTTOM, USER_STACK_TOP},
-    memory::frame::PAGE_SIZE,
-    vm::{AddressSpace, FrameStore, VirtAddr, VmError},
+    user::memory::{UserMemoryError, copy_to_user},
+    vm::{AddressSpace, FrameStore},
 };
 
 /// argv blockの構築に失敗した理由。
@@ -21,6 +21,19 @@ pub enum InitialStackError<E> {
     Store(E),
 }
 
+/// argv blockの書き込みは`copy_to_user`のpage walkを通るため、その拒否理由を
+/// stack構築のerrorへ写す。
+impl<E> From<UserMemoryError<E>> for InitialStackError<E> {
+    fn from(error: UserMemoryError<E>) -> Self {
+        match error {
+            UserMemoryError::Unmapped => Self::NotMapped,
+            UserMemoryError::Permission => Self::NotWritable,
+            UserMemoryError::AddressOverflow => Self::AddressOverflow,
+            UserMemoryError::Store(store) => Self::Store(store),
+        }
+    }
+}
+
 /// 構築済み初期stackの位置情報。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InitialStack {
@@ -36,7 +49,8 @@ pub struct InitialStack {
 ///
 /// layout (低位→高位): `argc`、argv pointer列、NULL終端、空のenvp、
 /// `AT_NULL` (typeとvalueの二語)、各文字列 (NUL終端)。spは16 byteへ整列する。
-/// 書き込みはpage単位で権限を検証しながら行われ、stack領域を下回るblockは拒否される。
+/// 書き込みはsyscallと同じ`copy_to_user`がpage単位で権限を検証しながら行い、
+/// stack領域を下回るblockは拒否される。終端の0はpageの初期値に頼らず書き込む。
 pub fn write_initial_argv<M: FrameStore>(
     space: &AddressSpace,
     memory: &mut M,
@@ -144,42 +158,6 @@ pub fn write_initial_argv<M: FrameStore>(
     })
 }
 
-/// user仮想rangeへ、pageごとにU=1かつW=1を確認しながらcopyする。
-fn copy_to_user<M: FrameStore>(
-    space: &AddressSpace,
-    memory: &mut M,
-    start: u64,
-    bytes: &[u8],
-) -> Result<(), InitialStackError<M::Error>> {
-    let mut done = 0usize;
-    while done < bytes.len() {
-        let at = start + done as u64;
-        let page_offset = at as usize % PAGE_SIZE;
-        let chunk = core::cmp::min(PAGE_SIZE - page_offset, bytes.len() - done);
-        let virtual_address =
-            VirtAddr::try_new(at).map_err(|_| InitialStackError::AddressOverflow)?;
-        let (physical, flags) =
-            space
-                .translate(memory, virtual_address)
-                .map_err(|error| match error {
-                    VmError::Store(store) => InitialStackError::Store(store),
-                    _ => InitialStackError::NotMapped,
-                })?;
-        if !flags.user() || !flags.write() {
-            return Err(InitialStackError::NotWritable);
-        }
-        memory
-            .copy_into(
-                physical.as_u64() as usize - page_offset,
-                page_offset,
-                &bytes[done..done + chunk],
-            )
-            .map_err(InitialStackError::Store)?;
-        done += chunk;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -188,10 +166,13 @@ mod tests {
 
     use super::{InitialStackError, write_initial_argv};
     use crate::{
-        elf::{USER_STACK_TOP, fixture::valid_riscv64_elf, load_image},
+        elf::{USER_STACK_BOTTOM, USER_STACK_TOP, fixture::valid_riscv64_elf, load_image},
         memory::frame::{FrameAllocator, PAGE_SIZE},
-        user::context::UserContext,
-        vm::{AddressSpace, FrameStore, VirtAddr},
+        user::{
+            context::UserContext,
+            memory::{UserMemoryError, copy_to_user},
+        },
+        vm::{AddressSpace, AddressSpaceBuilder, FrameStore, PageFlags, VirtAddr, VirtPage},
     };
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,5 +420,152 @@ mod tests {
             Err(InitialStackError::TooLarge)
         );
         drop(image);
+    }
+
+    // Catches an off-by-one in the argument limit: the program name and 64
+    // arguments fill the address table exactly, and one more is refused.
+    #[test]
+    fn sixty_four_arguments_fit_and_sixty_five_do_not() {
+        let mut frames = loaded_fixture!();
+        let mut memory = TestFrameStore::default();
+        let image = load_image_from!(&mut frames, &mut memory);
+        let space = image.address_space();
+        let arguments = ["a"; 65];
+
+        let initial = write_initial_argv(space, &mut memory, "p", &arguments[..64]).unwrap();
+        assert_eq!(initial.argc, 65);
+        let last = read_word(space, &memory, initial.argv_address as u64 + 64 * 8);
+        assert_eq!(read_cstr(space, &memory, last, 2), b"a".to_vec());
+        assert_eq!(
+            write_initial_argv(space, &mut memory, "p", &arguments),
+            Err(InitialStackError::TooLarge)
+        );
+
+        drop(image);
+    }
+
+    // Catches an off-by-one at the stack floor: a block whose aligned start is
+    // exactly the bottom of the stack fits, and one more byte does not.
+    #[test]
+    fn a_block_that_exactly_fills_the_stack_fits() {
+        let mut frames = loaded_fixture!();
+        let mut memory = TestFrameStore::default();
+        let image = load_image_from!(&mut frames, &mut memory);
+        let space = image.address_space();
+        // "p"と引数のNULで3 byte、pointer blockは(2 + 4) * 8 + 8 = 56 byte。
+        let stack_bytes = (USER_STACK_TOP - USER_STACK_BOTTOM) as usize;
+        let filling = "z".repeat(stack_bytes - 3 - 56);
+
+        let initial = write_initial_argv(space, &mut memory, "p", &[filling.as_str()]).unwrap();
+        assert_eq!(initial.stack_pointer as u64, USER_STACK_BOTTOM);
+        let pointer = read_word(space, &memory, initial.argv_address as u64 + 8);
+        assert_eq!(
+            read_cstr(space, &memory, pointer, filling.len() + 1).len(),
+            filling.len()
+        );
+
+        // 1 byte増えると16 byte整列で一段下がり、stackの下端を割る。
+        let over = "z".repeat(filling.len() + 1);
+        assert_eq!(
+            write_initial_argv(space, &mut memory, "p", &[over.as_str()]),
+            Err(InitialStackError::TooLarge)
+        );
+
+        drop(image);
+    }
+
+    // Catches leaving the argv NULL, the empty envp, AT_NULL or a string's NUL
+    // to whatever the stack held before instead of writing them.
+    #[test]
+    fn terminators_are_written_over_a_dirty_stack() {
+        let mut frames = loaded_fixture!();
+        let mut memory = TestFrameStore::default();
+        let image = load_image_from!(&mut frames, &mut memory);
+        let space = image.address_space();
+        // 最上位pageを0以外で埋め、ゼロ初期化されたpageに頼る書き漏れを表に出す。
+        copy_to_user(
+            space,
+            &mut memory,
+            USER_STACK_TOP - PAGE_SIZE as u64,
+            &[0xff; PAGE_SIZE],
+        )
+        .unwrap();
+
+        let initial = write_initial_argv(space, &mut memory, "hello", &["alpha", "beta"]).unwrap();
+
+        let argv = initial.argv_address as u64;
+        for (index, expected) in ["hello", "alpha", "beta"].iter().enumerate() {
+            let pointer = read_word(space, &memory, argv + index as u64 * 8);
+            assert_eq!(
+                read_cstr(space, &memory, pointer, 8),
+                expected.as_bytes().to_vec(),
+                "argv[{index}]"
+            );
+        }
+        // argvのNULL終端、空のenvp、AT_NULLのtypeとvalue。
+        for word in 3..7 {
+            assert_eq!(read_word(space, &memory, argv + word * 8), 0, "word {word}");
+        }
+
+        drop(image);
+    }
+
+    // 最上位のstack pageだけを`flags`でmapした空間を作る。`None`なら何もmapしない。
+    fn top_stack_page(flags: Option<PageFlags>) -> (AddressSpace, TestFrameStore) {
+        let mut allocator = unsafe { FrameAllocator::<8>::new(0x1000, 0x21_000) }.unwrap();
+        let mut memory = TestFrameStore::default();
+        let mut builder = AddressSpaceBuilder::new(&mut allocator, &mut memory).unwrap();
+        if let Some(flags) = flags {
+            builder
+                .map_new_zeroed(
+                    VirtPage::from_start(USER_STACK_TOP - PAGE_SIZE as u64).unwrap(),
+                    flags,
+                )
+                .unwrap();
+        }
+        let space = builder.finish();
+        (space, memory)
+    }
+
+    // Catches writing the block into pages the user may not write, or turning
+    // the page walk's refusals into the wrong stack error.
+    #[test]
+    fn page_walk_refusals_become_stack_errors() {
+        let (space, mut memory) = top_stack_page(None);
+        assert_eq!(
+            write_initial_argv(&space, &mut memory, "p", &[]),
+            Err(InitialStackError::NotMapped)
+        );
+
+        // user read-onlyのpageと、user bitのないsupervisor RWのpage。
+        for flags in [
+            PageFlags::new(true, false, false, true).unwrap(),
+            PageFlags::new(true, true, false, false).unwrap(),
+        ] {
+            let (space, mut memory) = top_stack_page(Some(flags));
+            assert_eq!(
+                write_initial_argv(&space, &mut memory, "p", &[]),
+                Err(InitialStackError::NotWritable)
+            );
+        }
+
+        // 最小のblockは最上位pageに収まるため、そのpageだけで書ける。
+        let user_rw = PageFlags::new(true, true, false, true).unwrap();
+        let (space, mut memory) = top_stack_page(Some(user_rw));
+        assert_eq!(
+            write_initial_argv(&space, &mut memory, "p", &[]).map(|stack| stack.argc),
+            Ok(1)
+        );
+        memory.frames.clear();
+        assert_eq!(
+            write_initial_argv(&space, &mut memory, "p", &[]),
+            Err(InitialStackError::Store(TestStoreError::MissingFrame))
+        );
+
+        // stackのaddressでは起きないが、写像としては対応させておく。
+        assert_eq!(
+            InitialStackError::<TestStoreError>::from(UserMemoryError::AddressOverflow),
+            InitialStackError::AddressOverflow
+        );
     }
 }
