@@ -171,7 +171,7 @@ QEMU上では`VirtioNet`が`Link`を実装し、host testは送信frameへscript
 `drain_rx`の中ではdeviceを借用しているため、ARP replyやecho replyの送信は、借用を返した後に行う必要があるからです。
 `handle_frame`はethernet headerのEtherTypeで振り分けます。
 
-- ARP（`0x0806`）：自分宛のreplyならcacheへ記録し、自分のIP addressを問うrequestならreplyを返す。requestは、broadcastのものに加え、相手がcacheのentryを確かめるために自分のMACへunicastで送るものにも応えます。cacheは1組だけです。subnetの外への送信もgatewayのMACを使うため、QEMUの仮想networkでは事実上gatewayの1組で足ります。
+- ARP（`0x0806`）：自分宛のreplyならcacheへ記録し、自分のIP addressを問うrequestならreplyを返す。hardware type、protocol type、address長がEthernetとIPv4の組でないARPは、addressの位置がずれるため、読まずに捨てます。requestは、broadcastのものに加え、相手がcacheのentryを確かめるために自分のMACへunicastで送るものにも応えます。cacheは1組だけです。subnetの外への送信もgatewayのMACを使うため、QEMUの仮想networkでは事実上gatewayの1組で足ります。
 - IPv4（`0x0800`）：`parse_packet`がversion、header長、全長、header checksum（RFC 1071の1の補数和）を検査し、fragmentは再構成せずに捨てる。宛先が自分のpacketだけを、ICMPとUDPへ振り分けます。
 - ICMP：echo requestにはreplyを返す。宛先MACにはrequestの送信元MACをそのまま使うため、ARPを引きません。echo replyは`ping`が待つ記録へ残します。
 - UDP：checksumを検証し、宛先portが一致するsocketのqueueへ積む。queueはsocketごとに4件のringで、到着順に取り出し、満杯なら届いたdatagramを捨てます。

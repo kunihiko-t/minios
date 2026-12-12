@@ -19,7 +19,9 @@ use crate::net::arp::{
     parse_request,
 };
 use crate::net::icmp::{build_echo_reply, encode_echo_request, parse_echo};
-use crate::net::ipv4::{Ipv4Config, PROTO_ICMP, PROTO_UDP, encode_packet, parse_packet};
+use crate::net::ipv4::{
+    IPV4_HEADER_LEN, Ipv4Config, PROTO_ICMP, PROTO_UDP, encode_packet, parse_packet,
+};
 use crate::net::udp::{encode_datagram, parse_datagram};
 use crate::net::virtio_net::{ETH_FRAME_MAX, NetError};
 
@@ -158,15 +160,8 @@ impl<L: Link> Stack<L> {
         }
     }
 
-    pub fn our_ip(&self) -> [u8; 4] {
-        self.config.address
-    }
-
-    pub fn our_mac(&self) -> [u8; 6] {
-        self.link.mac()
-    }
-
-    /// linkのrxを一周drainし、frameをdemuxする。戻り値はdrainしたframe数。
+    /// linkのrxを一周drainし、frameをdemuxする。戻り値は処理したframe数。
+    /// stageは`RX_STAGE_LEN`件で、1回のdrainがそれより多く返した分は捨てる。
     /// 応答送信がdrainの借用と衝突しないよう、まずstagingへ写してから
     /// 各frameを`handle_frame`へ通す。中断しないよう、ARP解決やecho応答の
     /// 待機loopから繰り返し呼ぶ。
@@ -212,19 +207,15 @@ impl<L: Link> Stack<L> {
         for _ in 0..2 {
             self.link.transmit(&request)?;
         }
-        let mut spins = 0u32;
-        loop {
+        for _ in 0..POLL_LIMIT {
             self.poll()?;
             if let Some((ip, mac)) = self.arp_cache
                 && ip == target_ip
             {
                 return Ok(mac);
             }
-            spins += 1;
-            if spins > POLL_LIMIT {
-                return Err(StackError::Timeout);
-            }
         }
+        Err(StackError::Timeout)
     }
 
     /// `dst_ip`宛のframeを渡すnext hopを選び、そのMACを解決する。
@@ -361,8 +352,7 @@ impl<L: Link> Stack<L> {
             encode_echo_request(&mut message, id, seq, data).ok_or(StackError::PacketTooLarge)?;
         self.echo_seen = None;
         self.send_ipv4(dst_mac, dst_ip, PROTO_ICMP, &message[..msg_len])?;
-        let mut spins = 0u32;
-        loop {
+        for _ in 0..POLL_LIMIT {
             self.poll()?;
             if let Some((src_ip, seen_id, seen_seq)) = self.echo_seen
                 && src_ip == dst_ip
@@ -371,11 +361,8 @@ impl<L: Link> Stack<L> {
             {
                 return Ok(());
             }
-            spins += 1;
-            if spins > POLL_LIMIT {
-                return Err(StackError::Timeout);
-            }
         }
+        Err(StackError::Timeout)
     }
 
     /// `owner`のpidを持つUDP socketを開き、indexを返す。local portは
@@ -417,7 +404,7 @@ impl<L: Link> Stack<L> {
             .socket_local_port(owner, index)
             .ok_or(StackError::BadSocket)?;
         let dst_mac = self.resolve_next_hop(dst_ip)?;
-        let mut datagram = [0u8; ETH_FRAME_MAX - ETH_HEADER_LEN - 20];
+        let mut datagram = [0u8; ETH_FRAME_MAX - ETH_HEADER_LEN - IPV4_HEADER_LEN];
         let dgram_len = encode_datagram(
             &mut datagram,
             self.config.address,
@@ -454,6 +441,7 @@ impl<L: Link> Stack<L> {
 mod tests {
     extern crate std;
     use super::*;
+    use crate::net::udp::UDP_HEADER_LEN;
     use std::vec::Vec;
 
     const CONFIG: Ipv4Config = Ipv4Config::QEMU_USER_NET;
@@ -473,6 +461,8 @@ mod tests {
         rx: Vec<Vec<u8>>,
         tx: Vec<Vec<u8>>,
         respond: Option<Responder>,
+        /// `drain_rx`が呼ばれた回数。待機loopのpoll回数を数える。
+        drains: usize,
     }
 
     impl FakeLink {
@@ -482,6 +472,7 @@ mod tests {
                 rx: Vec::new(),
                 tx: Vec::new(),
                 respond: None,
+                drains: 0,
             }
         }
     }
@@ -502,6 +493,7 @@ mod tests {
         }
 
         fn drain_rx(&mut self, sink: &mut impl FnMut(&[u8])) -> Result<usize, NetError> {
+            self.drains += 1;
             let count = self.rx.len();
             for frame in self.rx.drain(..) {
                 sink(&frame);
@@ -672,6 +664,11 @@ mod tests {
             parse_datagram(OUR_IP, PEER_IP, packet.payload).expect("the checksum verifies");
         assert_eq!(datagram.dst_port, 7777);
         assert_eq!(datagram.data, b"udp-data");
+        // frameは組み立てたpacketの長さで切り、後ろに余分なbyteを付けない。
+        assert_eq!(
+            frame.len(),
+            ETH_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN + b"udp-data".len()
+        );
     }
 
     /// 問われたaddressがgatewayの`PEER_IP`のときだけARP replyを返す。
@@ -856,5 +853,65 @@ mod tests {
         assert_eq!(&sent[0..6], &PEER_MAC);
         assert_eq!(u16::from_be_bytes([sent[20], sent[21]]), 2);
         assert_eq!(&sent[38..42], &PEER_IP);
+    }
+
+    // Catches poll overrunning its staging area or reading a runt frame's
+    // header: one poll stages at most RX_STAGE_LEN frames and drops the rest,
+    // and a frame shorter than an Ethernet header is ignored.
+    #[test]
+    fn poll_stages_one_batch_and_ignores_runt_frames() {
+        let mut link = FakeLink::new();
+        link.rx.push(std::vec![0xff; ETH_HEADER_LEN - 4]);
+        let mut request = [0u8; ARP_FRAME_LEN];
+        encode_request(&mut request, PEER_MAC, PEER_IP, OUR_IP);
+        for _ in 0..RX_STAGE_LEN {
+            link.rx.push(request.to_vec());
+        }
+        let mut stack = Stack::new(link, CONFIG);
+        // runtと7件のrequestがstageに載り、最後のrequestは捨てられる。
+        assert_eq!(stack.poll(), Ok(RX_STAGE_LEN));
+        assert_eq!(stack.link.tx.len(), RX_STAGE_LEN - 1);
+    }
+
+    // Catches the wait loops giving up early or polling past their bound:
+    // resolve and ping poll exactly POLL_LIMIT times for an answer that never
+    // comes, then report Timeout.
+    #[test]
+    fn resolve_and_ping_give_up_after_poll_limit_polls() {
+        let mut stack = Stack::new(FakeLink::new(), CONFIG);
+        assert_eq!(stack.resolve(PEER_IP), Err(StackError::Timeout));
+        assert_eq!(stack.link.drains, POLL_LIMIT as usize);
+        // ARP requestは取りこぼしに備えて2回送る。
+        assert_eq!(stack.link.tx.len(), 2);
+
+        // gatewayのMACをcacheへ入れてから、誰も答えないpingを送る。
+        stack.link.rx.push(arp_reply_frame());
+        stack.poll().expect("drains");
+        stack.link.drains = 0;
+        assert_eq!(stack.ping(PEER_IP, 1, 1, b"x"), Err(StackError::Timeout));
+        assert_eq!(stack.link.drains, POLL_LIMIT as usize);
+    }
+
+    // Catches a datagram buffer with less room than one Ethernet frame: a
+    // payload that fills the frame goes out as exactly ETH_FRAME_MAX bytes,
+    // and one byte more is refused as too large.
+    #[test]
+    fn a_udp_payload_can_fill_one_ethernet_frame_and_no_more() {
+        let mut link = FakeLink::new();
+        link.respond = Some(answer_arp_for_the_gateway_only);
+        let mut stack = Stack::new(link, CONFIG);
+        let index = stack.socket_open(7).expect("socket");
+        let room = ETH_FRAME_MAX - ETH_HEADER_LEN - IPV4_HEADER_LEN - UDP_HEADER_LEN;
+        let data = std::vec![0x5a; room + 1];
+
+        stack
+            .socket_send_to(7, index, PEER_IP, 7777, &data[..room])
+            .expect("a payload filling the frame is sent");
+        let frame = stack.link.tx.last().expect("the datagram is transmitted");
+        assert_eq!(frame.len(), ETH_FRAME_MAX);
+        assert_eq!(
+            stack.socket_send_to(7, index, PEER_IP, 7777, &data),
+            Err(StackError::PacketTooLarge)
+        );
     }
 }

@@ -45,17 +45,29 @@ pub fn encode_request(
     frame[38..42].copy_from_slice(&target_ip);
 }
 
+/// ARP payloadのhardware type、protocol type、2つのaddress長が、Ethernet
+/// とIPv4の組（1、0x0800、6、4）かを見る。RFC 826の受信側は、知らない
+/// hardwareやprotocolのpacketを捨てる。address長が違えば後続のaddressの
+/// 位置もずれるため、固定offsetで読む前に確かめる必要がある。
+fn is_ethernet_ipv4(frame: &[u8]) -> bool {
+    u16::from_be_bytes([frame[14], frame[15]]) == ARP_HTYPE_ETHERNET
+        && u16::from_be_bytes([frame[16], frame[17]]) == ETH_TYPE_IPV4
+        && frame[18] == 6
+        && frame[19] == 4
+}
+
 /// `frame`を検査し、`our_ip`を問い合わせるARP requestなら送信者情報を返す。
 /// 宛先MACはbroadcastか`our_mac`であること。Linuxなどは、cacheした
 /// entryがまだ届くかを確かめるとき、requestを相手のMACへunicastで送る
 /// （RFC 1122 2.3.2.1のunicast poll）。これに応えないと、相手はentryを
 /// 失効させ、broadcastで引き直すまで送信を止める。
-/// ARP以外のframe、request以外、他のIP宛、不正な長さは`None`。
+/// ARP以外のframe、Ethernet/IPv4以外のARP、request以外、他のIP宛、
+/// 不正な長さは`None`。
 pub fn parse_request(frame: &[u8], our_mac: &[u8; 6], our_ip: [u8; 4]) -> Option<ArpReply> {
     if frame.len() < ARP_FRAME_LEN {
         return None;
     }
-    if u16::from_be_bytes([frame[12], frame[13]]) != ETH_TYPE_ARP {
+    if u16::from_be_bytes([frame[12], frame[13]]) != ETH_TYPE_ARP || !is_ethernet_ipv4(frame) {
         return None;
     }
     // broadcastまたは自分宛のrequestだけを受け付ける。
@@ -104,12 +116,13 @@ pub fn build_reply(
 }
 
 /// `frame`を検査し、`our_mac`宛のARP replyなら送信者情報を返す。
-/// ARP以外のframe、他者宛、request、不正な長さは`None`。
+/// ARP以外のframe、Ethernet/IPv4以外のARP、他者宛、request、不正な
+/// 長さは`None`。
 pub fn parse_reply(frame: &[u8], our_mac: &[u8; 6]) -> Option<ArpReply> {
     if frame.len() < ARP_FRAME_LEN {
         return None;
     }
-    if u16::from_be_bytes([frame[12], frame[13]]) != ETH_TYPE_ARP {
+    if u16::from_be_bytes([frame[12], frame[13]]) != ETH_TYPE_ARP || !is_ethernet_ipv4(frame) {
         return None;
     }
     // 自分宛かbroadcastのreplyだけを受け付ける。
@@ -229,5 +242,94 @@ mod tests {
             parse_request(&request[..ARP_FRAME_LEN - 1], &SENDER_MAC, SENDER_IP),
             None
         );
+    }
+
+    // Catches the codec refusing frames padded to Ethernet's 60-byte minimum,
+    // or writing past a short buffer: a padded request is answered into a
+    // larger buffer, a padded reply is parsed, and so is a reply sent to the
+    // broadcast MAC whose target hardware address is ours. A request or an
+    // output buffer shorter than an ARP frame is refused.
+    #[test]
+    fn padded_frames_and_broadcast_replies_are_accepted_and_short_buffers_refused() {
+        let peer_mac = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
+        let peer = ArpReply {
+            sender_mac: peer_mac,
+            sender_ip: TARGET_IP,
+        };
+        // peerが自分を問うrequestを60 byteまでpadして受け取る。
+        let mut request = [0u8; 60];
+        let mut unpadded = [0u8; ARP_FRAME_LEN];
+        encode_request(&mut unpadded, peer_mac, TARGET_IP, SENDER_IP);
+        request[..ARP_FRAME_LEN].copy_from_slice(&unpadded);
+        assert_eq!(parse_request(&request, &SENDER_MAC, SENDER_IP), Some(peer));
+        let mut out = [0u8; 64];
+        assert_eq!(
+            build_reply(&request, SENDER_MAC, SENDER_IP, &mut out),
+            Some(ARP_FRAME_LEN)
+        );
+        assert_eq!(&out[0..6], &peer_mac);
+        assert_eq!(&out[32..38], &peer_mac);
+        assert_eq!(&out[38..42], &TARGET_IP);
+        // 短いrequestと短い出力bufferには書かない。
+        assert_eq!(
+            build_reply(
+                &unpadded[..ARP_FRAME_LEN - 1],
+                SENDER_MAC,
+                SENDER_IP,
+                &mut out
+            ),
+            None
+        );
+        let mut short = [0u8; ARP_FRAME_LEN - 1];
+        assert_eq!(
+            build_reply(&unpadded, SENDER_MAC, SENDER_IP, &mut short),
+            None
+        );
+
+        // 自分のrequestへのreplyを60 byteで受け取る。宛先がbroadcastでも、
+        // target hardware addressが自分なら受け付ける。
+        let mut ours = [0u8; ARP_FRAME_LEN];
+        encode_request(&mut ours, SENDER_MAC, SENDER_IP, TARGET_IP);
+        let mut reply = [0u8; 60];
+        build_reply(&ours, peer_mac, TARGET_IP, &mut reply).expect("fits");
+        assert_eq!(parse_reply(&reply, &SENDER_MAC), Some(peer));
+        reply[0..6].copy_from_slice(&BROADCAST_MAC);
+        assert_eq!(parse_reply(&reply, &SENDER_MAC), Some(peer));
+    }
+
+    // Catches reading an ARP packet for another hardware or protocol type at
+    // the Ethernet/IPv4 offsets: a request or reply whose hardware type,
+    // protocol type or either address length differs is dropped.
+    #[test]
+    fn parse_drops_arp_packets_that_are_not_ethernet_and_ipv4() {
+        let peer_mac = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
+        // peerが自分を問うrequestと、自分のrequestへのpeerのreply。
+        let mut request = [0u8; ARP_FRAME_LEN];
+        encode_request(&mut request, peer_mac, TARGET_IP, SENDER_IP);
+        let mut ours = [0u8; ARP_FRAME_LEN];
+        encode_request(&mut ours, SENDER_MAC, SENDER_IP, TARGET_IP);
+        let mut reply = [0u8; ARP_FRAME_LEN];
+        build_reply(&ours, peer_mac, TARGET_IP, &mut reply).expect("fits");
+        let peer = Some(ArpReply {
+            sender_mac: peer_mac,
+            sender_ip: TARGET_IP,
+        });
+        assert_eq!(parse_request(&request, &SENDER_MAC, SENDER_IP), peer);
+        assert_eq!(parse_reply(&reply, &SENDER_MAC), peer);
+
+        // hardware type（6はIEEE 802）、protocol type、hardware address長、
+        // protocol address長を1つずつ変える。
+        for (offset, value) in [(15, 6), (16, 0x86), (18, 8), (19, 16)] {
+            let mut bad_request = request;
+            bad_request[offset] = value;
+            assert_eq!(
+                parse_request(&bad_request, &SENDER_MAC, SENDER_IP),
+                None,
+                "byte {offset}"
+            );
+            let mut bad_reply = reply;
+            bad_reply[offset] = value;
+            assert_eq!(parse_reply(&bad_reply, &SENDER_MAC), None, "byte {offset}");
+        }
     }
 }

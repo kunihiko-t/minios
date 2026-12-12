@@ -118,4 +118,43 @@ mod tests {
         // 短いoutは拒否する。
         assert!(build_echo_reply(&req[..len], &mut out[..4]).is_none());
     }
+
+    // Catches off-by-one length checks in the codec: a buffer exactly as long
+    // as the message is enough, an echo without data is a valid 8-byte
+    // message, and anything shorter than the header is refused without
+    // reading past its end, even when its checksum adds up.
+    #[test]
+    fn exact_fits_and_empty_echoes_pass_and_short_messages_are_refused() {
+        let mut exact = [0u8; ICMP_ECHO_HEADER_LEN + 4];
+        assert_eq!(
+            encode_echo_request(&mut exact, 1, 2, b"data"),
+            Some(ICMP_ECHO_HEADER_LEN + 4)
+        );
+        let mut short = [0u8; ICMP_ECHO_HEADER_LEN + 3];
+        assert_eq!(encode_echo_request(&mut short, 1, 2, b"data"), None);
+
+        // dataの無いecho requestは8 byteで、parseもreplyの生成もできる。
+        let mut request = [0u8; ICMP_ECHO_HEADER_LEN];
+        assert_eq!(
+            encode_echo_request(&mut request, 1, 2, &[]),
+            Some(ICMP_ECHO_HEADER_LEN)
+        );
+        let echo = parse_echo(&request).expect("an echo without data parses");
+        assert!(!echo.reply);
+        assert!(echo.data.is_empty());
+        let mut reply = [0u8; ICMP_ECHO_HEADER_LEN];
+        assert_eq!(
+            build_echo_reply(&request, &mut reply),
+            Some(ICMP_ECHO_HEADER_LEN)
+        );
+        assert!(parse_echo(&reply).expect("the reply parses").reply);
+        // requestより短い出力bufferには書かない。
+        assert_eq!(build_echo_reply(&exact, &mut reply), None);
+
+        // headerより短いmessageは、checksumが合っても読まずに拒む。
+        let truncated = [TYPE_ECHO_REQUEST, 0, 0xf7, 0xff, 0, 0, 0];
+        assert_eq!(checksum(&truncated), 0);
+        assert!(parse_echo(&truncated).is_none());
+        assert_eq!(build_echo_reply(&truncated, &mut reply), None);
+    }
 }
