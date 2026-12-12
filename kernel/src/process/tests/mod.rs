@@ -134,11 +134,11 @@ impl SpawnFixture {
         self.frames.stats()
     }
 
-    fn spawn(&mut self, name: &'static str) -> Process {
+    fn spawn(&mut self, name: &'static str) -> Box<Process> {
         self.spawn_with_fds(name, FileFdTable::new())
     }
 
-    fn spawn_with_fds(&mut self, name: &'static str, file_fds: FileFdTable) -> Process {
+    fn spawn_with_fds(&mut self, name: &'static str, file_fds: FileFdTable) -> Box<Process> {
         let bytes = valid_riscv64_elf();
         Process::spawn(
             name,

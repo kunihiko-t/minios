@@ -386,6 +386,12 @@ impl FileFdTable {
 /// 回収する (`reload_context`)。fd tableはprocess dropとともに死ぬため、
 /// 終了時の明示的なcloseは要らない。
 /// `pid`は`ProcessTable::insert`が採番する。`usize::MAX`は未割当を示す。
+///
+/// `spawn`は`Box`に入れたprocessを返し、tableは同じ`Box`を`insert`で受け取り
+/// `take`で返す。processは生成から回収まで同じheap上の位置にとどまり、
+/// 1 KiBを超える本体をcall chainの各frameへ値で写さない。最適化のない
+/// debug buildでは値渡しのたびにframeが本体分ずつ伸び、`spawn` syscallが
+/// kernel trap stackの最深経路になっていた。
 pub struct Process {
     /// `spawn`と`exec`のたびにheapへ確保し、processのdropで解放する。
     /// 静的領域やleakした`String`を指させると、shellが繰り返す`spawn`で
@@ -429,7 +435,8 @@ impl Process {
     ///
     /// 所有権台帳はimage内のaddress spaceが所有するため専用arenaの受け渡しは
     /// 要らない。`kernel_mappings`はsupervisor専用の借用mappingとして
-    /// 各user spaceへ複写される。
+    /// 各user spaceへ複写される。返すprocessは`ProcessTable::insert`が
+    /// そのまま受け取れる`Box`に入っている。
     pub fn spawn<M: FrameStore, I: IntoIterator<Item = KernelMapping>>(
         name: &str,
         elf: impl ElfSource,
@@ -438,7 +445,7 @@ impl Process {
         allocator: &mut dyn FrameSource,
         memory: &mut M,
         kernel_mappings: I,
-    ) -> Result<Self, SpawnFailure<M::Error>> {
+    ) -> Result<Box<Self>, SpawnFailure<M::Error>> {
         let mut image =
             match load_image_with_kernel_mappings(elf, allocator, memory, kernel_mappings) {
                 Ok(image) => image,
@@ -484,7 +491,7 @@ impl Process {
             .expect("loaded image roots are page-aligned physical page numbers");
         let user_satp = sv39_satp_bits(user_root);
 
-        Ok(Self {
+        Ok(Box::new(Self {
             name: String::from(name),
             cwd: String::new(),
             pid: usize::MAX,
@@ -496,7 +503,7 @@ impl Process {
             state: ProcessState::Runnable,
             on_cpu: false,
             file_fds,
-        })
+        }))
     }
 
     /// 呼び出しprocessのimageを`elf`で置き換える (`exec` syscall)。
@@ -951,9 +958,9 @@ impl ProcessTable {
     ///
     /// Errがprocess全体を返すのは、callerが拒否されたprocessの所有frameを
     /// 回収するためであり、`deallocate_recoverable`が失敗時にframeを返すのと
-    /// 同じ規約である。
-    #[allow(clippy::result_large_err)]
-    pub fn insert(&mut self, mut process: Process) -> Result<usize, Process> {
+    /// 同じ規約である。`spawn`が作った`Box`をそのまま預かるため、本体は
+    /// 登録でも拒否でも動かない。
+    pub fn insert(&mut self, mut process: Box<Process>) -> Result<usize, Box<Process>> {
         if self.procs.len() == MAX_PROCS {
             return Err(process);
         }
@@ -963,7 +970,7 @@ impl ProcessTable {
         let pid = self.next_pid;
         self.next_pid = next;
         process.pid = pid;
-        self.procs.push(Box::new(process));
+        self.procs.push(process);
         Ok(pid)
     }
 
@@ -991,33 +998,33 @@ impl ProcessTable {
 
     /// tableからprocessを取り出す。呼び出し側が`reclaim`で所有frameを
     /// 回収する。`swap_remove`ではなく`remove`を使い、残るprocessの
-    /// 並び (round-robin順) を変えない。
+    /// 並び (round-robin順) を変えない。`insert`で預かった`Box`ごと返す。
     ///
     /// # Panics
     /// hartが実行中（`is_on_cpu`）のprocessを渡すと止まる。そのhartは
     /// まだkernel stackとcontextを使っており、回収すれば解放済みの
     /// 領域へ戻ることになるため、呼び出し側の不変条件違反として扱う。
-    pub fn take(&mut self, pid: usize) -> Option<Process> {
+    pub fn take(&mut self, pid: usize) -> Option<Box<Process>> {
         let index = self.procs.iter().position(|process| process.pid == pid)?;
         Some(self.remove_at(index))
     }
 
     /// 先頭のprocessを取り出す。table全回収のdrain経路で使う。
     /// 実行中のprocessについては`take`と同じく止まる。
-    pub fn take_oldest(&mut self) -> Option<Process> {
+    pub fn take_oldest(&mut self) -> Option<Box<Process>> {
         if self.procs.is_empty() {
             return None;
         }
         Some(self.remove_at(0))
     }
 
-    fn remove_at(&mut self, index: usize) -> Process {
+    fn remove_at(&mut self, index: usize) -> Box<Process> {
         assert!(
             !self.procs[index].on_cpu,
             "process pid={} is still running on a hart",
             self.procs[index].pid
         );
-        *self.procs.remove(index)
+        self.procs.remove(index)
     }
 
     /// live processをmanifest順に走査する。spawn一覧の表示に使う。

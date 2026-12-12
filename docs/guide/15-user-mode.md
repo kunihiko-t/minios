@@ -46,7 +46,11 @@ guard pageが知らせるのは溢れた後であり、溢れる手前まで余�
 debug buildのpayloadは、processを回収する前にこの値を`KERNEL_STACK_BUDGET`（stackの3/4、48 KiB）と比べます。
 超えていれば`MiniOS payload: kernel stack pid=... used ...`を出して停止するため、深いsyscallを足したQEMU testは溢れる前に失敗します。
 release buildも同じ模様で塗りますが、予算と比べるのはdebug buildだけです。
-測った使用量は`KERNEL_STACK_PAGES`のコメントにあり、最も深いのはchildの`Process`をstack上で組み立てる`spawn`です。
+測った使用量は`KERNEL_STACK_PAGES`のコメントにあり、最も深いのは`exec`と同じELFの読み込みをchildの組み立ての下で行う`spawn`です。
+
+最適化しないdebug buildでは、値で受け渡す大きなstructが、通るframeごとに本体分の場所を取ります。
+1 KiBを超える`Process`を値で返していたころの`spawn`は、返り値を受ける各frameにその写しを置き、37,856 byteを使っていました。
+いまは`Process::spawn`が`Box`に入れて返し、`ProcessTable`も同じ`Box`を`insert`で受け取り`take`で返すため、26,864 byteに収まります。
 
 system call番号は`a7`です。
 `write`は`a0=fd`、`a1=buffer`、`a2=len`を受け、`exit`は`a0=code`を受けます。
@@ -93,6 +97,7 @@ $ cargo xtask test user-trap
 - `sscratch`へuser stackを残す：trap入口が信頼できないuser stackへ保存するため、U-modeへ入る直前にkernel stack topを置きます。
 - guard pageをkernel address spaceからだけ外す：syscall処理中はuser address spaceがactiveなため、そちらのidentity mappingから外さなければ溢れを検出できません。
 - 0で塗ったstackを走査する：0で初期化した配列のように0を書いた語を未使用と数えるため、使用量を少なく見積もります。
+- 大きなstructをsyscallの経路で値渡しする：debug buildでは渡すたびに各frameが本体分伸びるため、`Process`のように1 KiBを超えるものは`Box`のまま受け渡します。
 - `a7`以外からsystem call番号を読む：RISC-Vの呼び出し規約とずれ、`write`と`exit`を区別できません。
 - user pointerを直接読む：PTEの`U`とread権限を確認せずS-modeがaccessするため、page単位のchecked copyを使います。
 - Exit frameの前にimageを破棄する：終了codeの報告中に必要な状態を失うため、frame送信後に回収します。

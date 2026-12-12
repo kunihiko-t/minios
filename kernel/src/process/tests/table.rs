@@ -44,12 +44,44 @@ fn table_rejects_overflow_and_returns_process() {
     assert_eq!(table.len(), MAX_PROCS);
 
     let extra = fixture.spawn("extra");
+    let extra_address = &raw const *extra;
     let mut rejected = table
         .insert(extra)
         .expect_err("table must reject a fifth process");
+    assert_eq!(&raw const *rejected, extra_address);
     rejected
         .reclaim(&mut fixture.frames)
         .unwrap_or_else(|error| panic!("reclaim must succeed: {error:?}"));
+}
+
+// Catches the table copying a process body on insert or take: the Box
+// from spawn must stay at one heap address until take hands it back, or
+// every debug-build frame on the spawn path grows by the 1 KiB body.
+#[test]
+fn insert_and_take_keep_the_spawned_box_in_place() {
+    let mut fixture = SpawnFixture::new();
+    let baseline = fixture.baseline();
+    let mut table = ProcessTable::new();
+
+    let process = fixture.spawn("boxed");
+    let address = &raw const *process;
+    let pid = table.insert(process).expect("insert boxed");
+    assert_eq!(
+        table.get(pid).map(|process| &raw const *process),
+        Some(address)
+    );
+    assert_eq!(
+        table.get_mut(pid).map(|process| &raw const *process),
+        Some(address)
+    );
+
+    let mut taken = table.take(pid).expect("boxed is live");
+    assert_eq!(&raw const *taken, address);
+    assert_eq!(taken.pid(), pid);
+    taken
+        .reclaim(&mut fixture.frames)
+        .unwrap_or_else(|error| panic!("reclaim must succeed: {error:?}"));
+    assert_eq!(fixture.frames.stats(), baseline);
 }
 
 // Catches the scheduler running a process after its slot was taken, or

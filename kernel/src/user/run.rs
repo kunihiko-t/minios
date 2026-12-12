@@ -19,10 +19,13 @@ use minios_abi::control::FrameKind;
 /// - FAT32を通る`open`、`read`、`write`、`stat`：最大18,944 byte、`unlink`は
 ///   19,280 byte、`mkdir`は20,512 byte、`readdir`は23,328 byte、`exec`は
 ///   24,328 byte、`rename`は25,168 byte
-/// - `spawn`：37,856 byte（childの`Process`をstack上で組み立てて返すため）
+/// - `spawn`：26,864 byte（`exec`と同じELFの読み込みを、childを組み立てる
+///   frameの下で行うため）
 ///
 /// 2026-10の`spawn`は32,096 byteで、32 KiBでは余裕が672 byteしかなかったため、
-/// 64 KiBで約2倍を持たせた。いまの余裕は約1.7倍である。
+/// 64 KiBで約2倍を持たせた。その後37,856 byteまで深くなったが、1 KiBを超える
+/// childの`Process`を`Box`に入れたまま返すようにして26,864 byteへ減り、
+/// いまの余裕は約2.4倍である。
 /// 溢れはguard pageのpage faultとして`kernel stack overflow`の診断で止まる。
 /// 溢れる前に余裕が減ったことは、debug buildのpayloadがprocessの回収時に
 /// `KernelStack::high_water`で測り、`KERNEL_STACK_BUDGET`と比べて知らせる。
