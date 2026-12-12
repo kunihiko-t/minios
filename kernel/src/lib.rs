@@ -84,6 +84,19 @@ mod tests {
         assert_eq!(memory::FDT_RESERVED_END, 0x8800_0000);
     }
 
+    // Catches the initial heap drifting from the documented layout: the
+    // guide and the memory map promise 1 MiB at 0x8770_0000..0x8780_0000
+    // under QEMU virt -m 128M, as a whole number of frames.
+    #[test]
+    fn the_initial_heap_is_the_documented_mebibyte_below_managed_memory() {
+        assert_eq!(memory::KERNEL_HEAP_LEN, 0x10_0000);
+        assert_eq!(
+            memory::PHYSICAL_MEMORY_END - memory::KERNEL_HEAP_LEN,
+            0x8770_0000
+        );
+        assert!(memory::KERNEL_HEAP_LEN.is_multiple_of(memory::frame::PAGE_SIZE));
+    }
+
     #[test]
     fn kernel_sections_require_page_aligned_non_overlapping_ranges() {
         let sections = memory::KernelSections::new(
