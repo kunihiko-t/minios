@@ -166,6 +166,35 @@ mod tests {
         assert_eq!(&out[8..72], &payload[..]);
     }
 
+    // Catches the read position not moving past the bytes already read: a
+    // second read must continue where the first one stopped, also when the
+    // bytes it continues with sit across the end of the ring.
+    #[test]
+    fn pipe_reads_continue_where_the_last_read_stopped() {
+        let mut pipe = Pipe::new();
+        assert_eq!(pipe.write(b"hello world"), 11);
+        let mut out = [0u8; 5];
+        assert_eq!(pipe.read(&mut out), 5);
+        assert_eq!(&out, b"hello");
+        let mut out = [0u8; 8];
+        assert_eq!(pipe.read(&mut out), 6);
+        assert_eq!(&out[..6], b" world");
+
+        // headをringの末尾4 byte手前へ進め、続く読み出しが末尾をまたぐ配置にする。
+        let mut drain = [0u8; PIPE_CAPACITY];
+        let filler = PIPE_CAPACITY - 4 - 11;
+        assert_eq!(pipe.write(&drain[..filler]), filler);
+        assert_eq!(pipe.read(&mut drain), filler);
+        let payload: alloc::vec::Vec<u8> = (100..120u8).collect();
+        assert_eq!(pipe.write(&payload), payload.len());
+        for chunk in payload.chunks(3) {
+            let mut out = [0u8; 3];
+            assert_eq!(pipe.read(&mut out[..chunk.len()]), chunk.len());
+            assert_eq!(&out[..chunk.len()], chunk);
+        }
+        assert!(pipe.is_empty());
+    }
+
     #[test]
     fn pipe_table_claims_and_vacates_slots() {
         let mut table = PipeTable::new();
