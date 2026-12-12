@@ -53,6 +53,8 @@ libraryは生のwrapperの上に、syscall 1回を1 methodへ包む薄い型を�
 [`io`](../../guest/src/io.rs)は`read`、`write_all`と、`print!`、`println!`、`eprint!`、`eprintln!`を提供します。
 kernelは`write` 1回を1 frameとしてhostへ送りますが、`core::fmt`は1回の書式化を何度もの`write_str`へ分けます。
 そこで`print!`は1回分を256 byteのstack bufferへ溜めてから`write`し、bufferに収まる出力を1 frameにします。
+kernelは1回の`read`と`write`を4,096 byte（`MAX_READ_LEN`と`MAX_WRITE_LEN`）までに限り、超える長さを`EINVAL`で拒みます。
+そのため`write_all`は長いbyte列を4,096 byteずつに分けて書き、`io::read`と`File`の読み書きは1回に渡す長さをその上限までに抑えます。
 [`fs`](../../guest/src/fs.rs)の`File`は`open`、`create`、`read`、`write`、`seek`、`pread`、`pwrite`、`stat`を持ち、dropで`close`します。
 [`process`](../../guest/src/process.rs)は`spawn`、`wait`、`exec`、`exit`、`pipe`、`dup2`などを提供します。
 失敗は負のerrnoを包んだ`Errno`として`Result`で返ります。

@@ -12,23 +12,33 @@
 
 use core::fmt::{self, Write};
 
-use minios_abi::syscall::{EIO, EPIPE, STDERR, STDOUT};
+use minios_abi::syscall::{EIO, EPIPE, MAX_READ_LEN, MAX_WRITE_LEN, STDERR, STDOUT};
 
 use crate::{BROKEN_PIPE_EXIT, Errno, Result, check, sys};
 
 /// `print!` 1回分を溜めるstack bufferの長さ。超えた分は満杯ごとに`write`する。
 pub const PRINT_BUFFER_LEN: usize = 256;
 
-/// `fd`から最大`buf.len()` byteを読む。0はEOF。
+/// `fd`から最大`buf.len()` byteを読む。0はEOF。kernelは1回の`read`を
+/// [`MAX_READ_LEN`] byteまでに限るため、それより長い`buf`でも1回に読むのは
+/// その長さまでである。
 pub fn read(fd: usize, buf: &mut [u8]) -> Result<usize> {
-    check(sys::sys_read(fd, buf.as_mut_ptr(), buf.len()))
+    check(sys::sys_read(
+        fd,
+        buf.as_mut_ptr(),
+        buf.len().min(MAX_READ_LEN),
+    ))
 }
 
-/// `bytes`を全部書くまで`write`を繰り返す。consoleは1回で書き切るため、
-/// 1回の呼び出しが1 frameになる。空の`bytes`も`write`を1回呼ぶ。
+/// `bytes`を全部書くまで`write`を繰り返す。kernelは1回の`write`を
+/// [`MAX_WRITE_LEN`] byteまでに限り、超える長さは`EINVAL`で拒むため、長い
+/// `bytes`はその長さずつに分けて書く。consoleは1回で書き切るため、
+/// [`MAX_WRITE_LEN`] byte以下の呼び出しは1 frameになる。空の`bytes`も
+/// `write`を1回呼ぶ。
 pub fn write_all(fd: usize, mut bytes: &[u8]) -> Result<()> {
     loop {
-        let written = check(sys::sys_write(fd, bytes.as_ptr(), bytes.len()))?;
+        let len = bytes.len().min(MAX_WRITE_LEN);
+        let written = check(sys::sys_write(fd, bytes.as_ptr(), len))?;
         bytes = &bytes[written..];
         if bytes.is_empty() {
             return Ok(());
