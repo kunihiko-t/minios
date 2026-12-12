@@ -4,7 +4,7 @@ use std::{boxed::Box, cell::Cell, collections::BTreeMap, vec::Vec};
 
 use super::{AddressSpaceBuilder, VmError};
 use crate::{
-    memory::frame::{FrameAllocator, FrameError, FrameStats},
+    memory::frame::{FrameAllocator, FrameError, FrameSource, FrameStats, PhysFrame},
     vm::{FrameStore, PageFlags, PhysAddr, VirtAddr, VirtPage},
 };
 
@@ -146,6 +146,54 @@ fn test_allocator<const WORDS: usize>(base: usize, end: usize) -> FrameAllocator
     // Safety: each test owns its independent bitmap model and never dereferences these
     // synthetic physical addresses.
     unsafe { FrameAllocator::new(base, end) }.unwrap()
+}
+
+/// 実allocatorへ委譲しつつ、所有権を戻す返却（`deallocate_recoverable`）
+/// だけを拒むframe供給元。拒否時は本物と同じくframeを呼び出し側へ返す。
+struct RefusingSource<'a> {
+    inner: &'a mut FrameAllocator<8>,
+}
+
+impl FrameSource for RefusingSource<'_> {
+    fn allocate(&mut self) -> Option<PhysFrame> {
+        self.inner.allocate()
+    }
+
+    fn allocate_at(&mut self, start: usize) -> Option<PhysFrame> {
+        self.inner.allocate_at(start)
+    }
+
+    fn allocate_contiguous(&mut self, frames: &mut [Option<PhysFrame>]) -> bool {
+        self.inner.allocate_contiguous(frames)
+    }
+
+    fn deallocate(&mut self, frame: PhysFrame) -> Result<(), FrameError> {
+        self.inner.deallocate(frame)
+    }
+
+    fn deallocate_recoverable(&mut self, frame: PhysFrame) -> Result<(), (FrameError, PhysFrame)> {
+        Err((FrameError::DoubleFree, frame))
+    }
+
+    fn allocator_id(&self) -> u64 {
+        self.inner.allocator_id()
+    }
+
+    fn stats(&self) -> FrameStats {
+        self.inner.stats()
+    }
+}
+
+/// 確定済みのspaceに、user pageを1枚だけmapして返す。
+fn space_with_one_user_page(
+    allocator: &mut FrameAllocator<8>,
+    store: &mut TestFrameStore,
+) -> (super::AddressSpace, VirtPage, PhysAddr, PageFlags) {
+    let mut space = AddressSpaceBuilder::new(allocator, store).unwrap().finish();
+    let page = VirtPage::from_start(0x0010_0000).unwrap();
+    let flags = PageFlags::new(true, true, false, true).unwrap();
+    let mapped = space.map_new_zeroed(allocator, store, page, flags).unwrap();
+    (space, page, mapped.physical(), flags)
 }
 
 #[test]
@@ -688,6 +736,197 @@ fn same_range_allocator_instance_cannot_destroy_the_space() {
     assert_eq!(same_range.stats().allocated, 0);
 
     let (_, space) = failure.into_parts();
+    space.destroy(&mut allocator).unwrap();
+    assert_eq!(allocator.stats(), before);
+}
+
+// Catches is_empty disagreeing with the ledger: a new ledger is empty,
+// and a finished space's ledger holds at least its root table.
+#[test]
+fn storage_reports_empty_only_without_frames() {
+    let mut allocator = test_allocator::<8>(0x1000, 0x21_000);
+    let mut store = TestFrameStore::default();
+    assert!(super::AddressSpaceStorage::new().is_empty());
+
+    let space = AddressSpaceBuilder::new(&mut allocator, &mut store)
+        .unwrap()
+        .finish();
+    assert!(!space.storage.is_empty());
+    assert_eq!(space.storage.len(), space.owned_frames());
+    space.destroy(&mut allocator).unwrap();
+}
+
+// Catches the megapage alignment check accepting a pair where only one
+// side is aligned: the virtual page and the physical frame must both sit
+// on a 2 MiB boundary.
+#[test]
+fn megapage_mapping_requires_both_addresses_aligned() {
+    let mut allocator = test_allocator::<16>(0x1000, 0x41_000);
+    let mut store = TestFrameStore::default();
+    let mut builder = AddressSpaceBuilder::new(&mut allocator, &mut store).unwrap();
+    for (virt, phys) in [(0x8040_0000, 0x8041_0000), (0x8041_0000, 0x8040_0000)] {
+        assert_eq!(
+            builder.map_borrowed_mega(
+                VirtPage::from_start(virt).unwrap(),
+                PhysAddr::try_new(phys).unwrap(),
+                PageFlags::supervisor_rw()
+            ),
+            Err(VmError::Address(crate::vm::AddressError::Unaligned)),
+            "{virt:#x} -> {phys:#x}"
+        );
+    }
+}
+
+// Catches a failed PTE write leaving its fresh frame on the ledger until
+// the builder drops: the frame must leave the ledger at once, so a
+// builder that carries on owns only the tables it linked.
+#[test]
+fn failed_pte_writes_drop_their_frame_from_the_ledger_at_once() {
+    let page = VirtPage::from_start(0x0010_0000).unwrap();
+    let flags = PageFlags::new(true, true, false, true).unwrap();
+    // 1回目のwriteはrootへのbranch、3回目はleafのPTEである。
+    for (failing_write, owned) in [(1, 1), (3, 3)] {
+        let mut allocator = test_allocator::<8>(0x1000, 0x21_000);
+        let before = allocator.stats();
+        let mut store = TestFrameStore::fail_on_write(failing_write);
+        let mut builder = AddressSpaceBuilder::new(&mut allocator, &mut store).unwrap();
+        assert_eq!(
+            builder.map_new_zeroed(page, flags),
+            Err(VmError::Store(TestStoreError::InjectedFailure))
+        );
+
+        let space = builder.finish();
+        assert_eq!(space.owned_frames(), owned, "write {failing_write}");
+        space.destroy(&mut allocator).unwrap();
+        assert_eq!(allocator.stats(), before);
+    }
+}
+
+// Catches a failed megapage split keeping its half-built table: when the
+// branch that replaces the megapage cannot be written, the table leaves
+// the ledger, its frame returns to the allocator, and the megapage still
+// maps the page.
+#[test]
+fn failed_megapage_split_returns_its_table_and_keeps_the_megapage() {
+    let mut allocator = test_allocator::<16>(0x1000, 0x41_000);
+    let before = allocator.stats();
+    let mut store = TestFrameStore::default();
+    let rw = PageFlags::supervisor_rw();
+    let mut builder = AddressSpaceBuilder::new(&mut allocator, &mut store).unwrap();
+    builder
+        .map_borrowed_mega(
+            VirtPage::from_start(0x8040_0000).unwrap(),
+            PhysAddr::try_new(0x8040_0000).unwrap(),
+            rw,
+        )
+        .unwrap();
+    let mut space = builder.finish();
+    let owned = space.owned_frames();
+    let allocated = allocator.stats().allocated;
+
+    // 新しいtableへleafを512個書いた後、megapageを差し替えるbranchで失敗させる。
+    store.fail_write = Some(store.writes + 513);
+    let guard = VirtPage::from_start(0x8045_6000).unwrap();
+    assert_eq!(
+        space.unmap_identity(&mut allocator, &mut store, guard),
+        Err(VmError::Store(TestStoreError::InjectedFailure))
+    );
+    assert_eq!(space.owned_frames(), owned);
+    assert_eq!(allocator.stats().allocated, allocated);
+    assert_eq!(
+        space.translate(&store, guard.start()),
+        Ok((PhysAddr::try_new(0x8045_6000).unwrap(), rw))
+    );
+
+    // 失敗が止めば同じpageを外せる。
+    store.fail_write = None;
+    assert_eq!(
+        space.unmap_identity(&mut allocator, &mut store, guard),
+        Ok(true)
+    );
+    assert_eq!(space.owned_frames(), owned + 1);
+    space.destroy(&mut allocator).unwrap();
+    assert_eq!(allocator.stats(), before);
+}
+
+// Catches a failed PTE clear dropping the frame from the ledger: the page
+// stays mapped, so the space must still own its frame.
+#[test]
+fn failed_user_unmap_write_keeps_the_page_and_its_frame() {
+    let mut allocator = test_allocator::<8>(0x1000, 0x21_000);
+    let before = allocator.stats();
+    let mut store = TestFrameStore::default();
+    let (mut space, page, physical, flags) = space_with_one_user_page(&mut allocator, &mut store);
+    let owned = space.owned_frames();
+
+    store.fail_write = Some(store.writes + 1);
+    assert_eq!(
+        space.unmap_owned_user(&mut allocator, &mut store, page),
+        Err(VmError::Store(TestStoreError::InjectedFailure))
+    );
+    assert_eq!(space.owned_frames(), owned);
+    assert_eq!(space.translate(&store, page.start()), Ok((physical, flags)));
+
+    // 失敗が止めば同じpageを外せ、frameはallocatorへ戻る。
+    store.fail_write = None;
+    assert_eq!(
+        space.unmap_owned_user(&mut allocator, &mut store, page),
+        Ok(true)
+    );
+    assert_eq!(space.owned_frames(), owned - 1);
+    space.destroy(&mut allocator).unwrap();
+    assert_eq!(allocator.stats(), before);
+}
+
+// Catches a refused frame return leaving the page unmapped or the frame
+// off the ledger: unmap_owned_user must write the PTE back and keep
+// owning the frame it could not return.
+#[test]
+fn refused_user_frame_return_restores_the_mapping() {
+    let mut allocator = test_allocator::<8>(0x1000, 0x21_000);
+    let before = allocator.stats();
+    let mut store = TestFrameStore::default();
+    let (mut space, page, physical, flags) = space_with_one_user_page(&mut allocator, &mut store);
+    let owned = space.owned_frames();
+
+    let mut refusing = RefusingSource {
+        inner: &mut allocator,
+    };
+    assert_eq!(
+        space.unmap_owned_user(&mut refusing, &mut store, page),
+        Err(VmError::OutOfFrames)
+    );
+    assert_eq!(space.owned_frames(), owned);
+    assert_eq!(space.translate(&store, page.start()), Ok((physical, flags)));
+
+    space.destroy(&mut allocator).unwrap();
+    assert_eq!(allocator.stats(), before);
+}
+
+// Catches destroy losing a frame the allocator refused: the space handed
+// back must still own it, so a retry returns every frame, and the error's
+// Debug output names the refusal.
+#[test]
+fn refused_destroy_keeps_the_refused_frame_for_retry() {
+    let mut allocator = test_allocator::<8>(0x1000, 0x21_000);
+    let before = allocator.stats();
+    let mut store = TestFrameStore::default();
+    let (space, _, _, _) = space_with_one_user_page(&mut allocator, &mut store);
+    let owned = space.owned_frames();
+
+    let failure = space
+        .destroy(&mut RefusingSource {
+            inner: &mut allocator,
+        })
+        .unwrap_err();
+    assert_eq!(
+        std::format!("{failure:?}"),
+        "DestroyError { frame_error: DoubleFree, .. }"
+    );
+    let (error, space) = failure.into_parts();
+    assert_eq!(error, FrameError::DoubleFree);
+    assert_eq!(space.owned_frames(), owned);
+
     space.destroy(&mut allocator).unwrap();
     assert_eq!(allocator.stats(), before);
 }
