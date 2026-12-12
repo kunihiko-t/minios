@@ -31,6 +31,11 @@ mod wc_count;
 #[path = "bin/head/lines.rs"]
 mod head_lines;
 
+// `grep`（`GREP.ELF`）の引数の読み方と行の組み立て方、選び方。binの`mod select`をhost上で検査する。
+#[cfg(test)]
+#[path = "bin/grep/select.rs"]
+mod grep_select;
+
 use core::{ffi::CStr, iter::FusedIterator};
 
 /// panic時の終了code。全sample guestが失敗時に使う値と同じ。

@@ -2215,7 +2215,7 @@ const USER_SHELL_LAST_LINE_OVER_LIMIT: [u8; USER_SHELL_LINE_MAX + 1] =
 
 /// user-shell検査でshellへ送るscript。Stdin frame 1個ずつの中身で、
 /// 1 frameに2行を詰めた場合と、1行を2 frameへ分けた場合を含める。
-const USER_SHELL_SCRIPT: [&[u8]; 68] = [
+const USER_SHELL_SCRIPT: [&[u8]; 75] = [
     b"echo hello world\ncat HELLO.TXT\n",
     b"cat HELLO",
     b".TXT | wc\n",
@@ -2243,6 +2243,15 @@ const USER_SHELL_SCRIPT: [&[u8]; 68] = [
     // pipeの容量と`head`が1回のreadで受け取る量の和（512 byte）より長い。
     b"ls -l DOCS BIN | head -n 1\n",
     b"head -n x\n",
+    // `grep`はpatternを含む行を出す。複数fileなら`名前:`を付け、`-v`は含まない行を選ぶ。
+    // 1行ずつ書くため、前段の終了とframeの順が揺れないよう`grep`をpipelineの先頭に置く。
+    b"grep note DOCS/NOTE.TXT\n",
+    b"grep vir < HELLO.TXT\n",
+    b"grep o HELLO.TXT DOCS/NOTE.TXT\n",
+    b"grep -v line DOCS/LINES.TXT; echo $?\n",
+    b"grep 05 DOCS/LINES.TXT | wc\n",
+    b"grep x nosuch.txt; echo $?\n",
+    b"grep\n",
     // 引用符の外で語の先頭にある`#`から行末まではcomment。語の途中の`#`は文字のまま残る。
     b"# comment only\n",
     b"echo a#b # trailing comment\n",
@@ -2426,6 +2435,35 @@ fn user_shell_expected_frames() -> Vec<Vec<u8>> {
         control_frame(FrameKind::Exit, &141u32.to_le_bytes()),
         // head -n x：読めない行数は使い方を出して2で終わる。
         control_frame(FrameKind::Stderr, b"usage: head [-n lines] [file...]\n"),
+        control_frame(FrameKind::Exit, &2u32.to_le_bytes()),
+        // grep note DOCS/NOTE.TXT
+        stdout(crate::disk::NOTE_TXT),
+        exit(),
+        // grep vir < HELLO.TXT：file引数がなければstdinを読む。
+        stdout(crate::disk::HELLO_TXT),
+        exit(),
+        // grep o HELLO.TXT DOCS/NOTE.TXT：選んだ行ごとに1回書く。
+        stdout(b"HELLO.TXT:hello from virtio\n"),
+        stdout(b"DOCS/NOTE.TXT:note inside docs\n"),
+        exit(),
+        // grep -v line DOCS/LINES.TXT; echo $?：選んだ行が無ければ1で終わる。
+        control_frame(FrameKind::Exit, &1u32.to_le_bytes()),
+        stdout(b"1\n"),
+        exit(),
+        // grep 05 DOCS/LINES.TXT | wc：`line 005`と`line 050`から`line 059`の11行。
+        exit(),
+        stdout(b"11 22 99\n"),
+        exit(),
+        // grep x nosuch.txt; echo $?：開けないfileは2で終わる。
+        control_frame(
+            FrameKind::Stderr,
+            b"grep: nosuch.txt: cannot open (errno -2)\n",
+        ),
+        control_frame(FrameKind::Exit, &2u32.to_le_bytes()),
+        stdout(b"2\n"),
+        exit(),
+        // grep：patternが無ければ使い方を出して2で終わる。
+        control_frame(FrameKind::Stderr, b"usage: grep [-v] pattern [file...]\n"),
         control_frame(FrameKind::Exit, &2u32.to_le_bytes()),
         // # comment only：commentだけの行は何も起動しない。
         // echo a#b # trailing comment
