@@ -188,6 +188,17 @@ file操作のtoolはそれぞれ`readdir`、`mkdir`、`rmdir`、`unlink`、`rena
 `"…"`か`'…'`で囲んだ語は、中の空白や`|`、`<`、`>`を文字として含む1語になるため、LFNの`"my notes.txt"`のような名前もtoolへ渡せます。
 escapeはなく、引用符は語の全体を囲む必要があります。閉じていない引用符や`a"b"`のような語の途中の引用符は構文errorで、何も起動しません。
 
+引用符で囲まないcommandの語の最後の要素が`*`（0文字以上の任意の文字列）か`?`（任意の1文字）を含めば、shellはその要素に合うdirectoryのentryを名前順に並べた語へ展開します。
+`echo DOCS/*.TXT`は`echo DOCS/LINES.TXT DOCS/NOTE.TXT`になり、`ls *.txt`は空白を含む`Long File Name.txt`も1語のまま`ls`へ渡します。
+FAT32の名前の照合に合わせて大文字と小文字は区別せず、`.`で始まる名前はpatternも`.`で始まるときだけ合います。
+合う名前が無い語はそのまま残り、`D*/NOTE.TXT`のように最後の要素より前にある`*`と`?`と、redirectのfile名は展開しません。
+引用符で囲んだ語は`parse`の後では見分けられないため、`parse`が語ごとに展開するかどうかの印（`Stage::is_glob`）を付けます。
+引用符で囲まない`$1`の値が`*`を含む場合も、置き換えた後の語に印が付きます。
+directoryを読んで名前を集めるのはshellのbinの`expand`で、built-inの判定より前に展開するため、`cd D*`は`cd DOCS`として動きます。
+集める名前の数は前もって分からないため、shellはここだけguest libraryの`SbrkAllocator`のheapから`Vec`を使います。
+展開でcommandの語が`SPAWN_MAX_ARGC`（17個）を超えれば、何も起動せずに`sh: too many arguments after expansion`を出して2を返します。
+patternを照合する`glob_matches`も`syntax.rs`にあり、`cargo test -p minios-guest --lib`が検査します。
+
 MiniOSには`fork`がないため、childのfd 0、1、2を差し替える場所はshell自身のfd tableです。
 shellは起動時にconsoleのfd 0、1、2を`dup2`でtable末尾の3個へ退避し、各commandを次の手順で起動します。
 redirect先のfileは、最初のcommandを起動する前にまとめて開くため、一つでも開けなければ何も起動しません。
@@ -355,9 +366,17 @@ grep -v line DOCS/LINES.TXT; echo $?
 grep 05 DOCS/LINES.TXT | wc
 grep x nosuch.txt; echo $?
 grep
+grep x nosuch.txt 2> err.txt | wc; cat err.txt
+grep x nosuch.txt 2>&1 | wc
+echo to stderr >&2
+grep x nosuch.txt 2>&1 > out2.txt; cat out2.txt; rm err.txt out2.txt
+ls *.txt; echo DOCS/*.TXT; cat DOCS/N?TE.TXT
+echo '*.TXT' *.xyz; cd D*; pwd; cd /
+echo /BIN/* /BIN/*; echo $?
 # comment only
 echo a#b # trailing comment
 sh DOCS/DEMO.SH; echo $?
+sh DOCS/DEMO.SH > demo.txt; cat demo.txt; rm demo.txt
 echo false > f.sh
 sh f.sh; echo $?
 rm f.sh
@@ -381,6 +400,10 @@ echo こんにちは > メモ.txt
 ls
 cat メモ.txt
 rm メモ.txt
+cp HELLO.TXT copy.txt; cp copy.txt ./copy.txt; cat copy.txt
+cp copy.txt DOCS; cat DOCS/copy.txt; rm copy.txt DOCS/copy.txt
+cp nosuch.txt copy.txt; echo $?
+cp
 mkdir work
 mv notes.backup work/saved.notes
 cd work
@@ -405,19 +428,26 @@ wait
 cd / &
 sleep 5 & kill $!; wait $!; echo $?
 nosuch
+x…x（xを257個並べ、改行のないままEOFになる最終行）
 ```
 
 標準出力には`hello world`、`hello from virtio`、`1 3 18`、`redirected`、`ls -l`の3行、`1 3 18`、`2 6 35`、`1 3 6`、`1 3 6`が順に届きます。
 続いて`head`が出す`line 001`と`line 002`、`hello from virtio`、見出しを付けた`hello from virtio`と`note inside docs`、pipelineの`head`が出す`line 001`と`line 002`、`echo $?`の`0`、`ls -l DOCS BIN`の1行目が届きます。
 `grep`は`note inside docs`、stdinから選んだ`hello from virtio`、名前を付けた`HELLO.TXT:hello from virtio`と`DOCS/NOTE.TXT:note inside docs`を出し、1行も選ばない`grep -v line`の後の`echo $?`は`1`を出します。
 `grep 05 DOCS/LINES.TXT | wc`は、`line 005`と`line 050`から`line 059`までの11行を数えた`11 22 99`を出します。
+`2> err.txt`を付けた`grep`のerrorはfileへ入るためpipeには何も流れず、`wc`の`0 0 0`の後に`cat err.txt`がそのerrorの行を出します。
+`2>&1`でerrorをpipeへ流した`wc`は`1 6 41`を出し、`2>&1 > out2.txt`の`grep`のerrorは元の標準出力であるconsoleへ出ます。
+`ls *.txt`は`HELLO.TXT`、`Long File Name.txt`、`out.txt`を1行ずつ出し、`echo DOCS/*.TXT`は`DOCS/LINES.TXT DOCS/NOTE.TXT`を、`cat DOCS/N?TE.TXT`は`note inside docs`を出します。
+`echo '*.TXT' *.xyz`は`*.TXT *.xyz`を出し、`cd D*`の後の`pwd`は`/DOCS`を出します。
+展開で語が上限を超えた`echo /BIN/* /BIN/*`は何も起動せず、続く`echo $?`は`2`を出します。
 commentだけの行は何も起動せず、`echo a#b # trailing comment`は`a#b`を出します。
 `DOCS/DEMO.SH`は`script start`、`1 3 18`、`recovered`を出してから`exit 3`で終わり、`echo $?`が`3`を出します。
+出力を`demo.txt`へredirectした2回目の実行では、続く`cat demo.txt`が同じ3行をまとめて出します。
 `false`だけのscriptはEOFで`false`の終了statusを返すため、続く`echo $?`は`1`を出します。
 引用符で囲んだ`'echo $0 $# $2 $3 $1'`は外のshellでは置き換わらずにそのまま`a.sh`へ書かれ、`sh a.sh x 'y z'`は無い`$3`を除いた`a.sh 2 y z x`を出します。
 `$1`へredirectする`b.sh`は、`got.txt`へ書いた`hi`を続く`cat`で読み戻させ、`$1`の無い実行では`echo $?`が`2`を出します。
-その後に`saved`、`quoted words`、`a | b`が順に届き、日本語の名前で作った`メモ.txt`を含むrootの一覧と`こんにちは`、続いて`pwd`の`/work`、作業directoryを一覧する`ls`の`saved.notes`、`saved`、`cd ..`の後の`pwd`の`/`、片付け後の`ls`が出すrootの一覧、`rm`の終了statusを出す`echo $?`の`1`、`yes`、`a`、`b`、`a;b && c $?`、backgroundの`sleep`より先に終わる`now`、killした`sleep`の終了code`75`が届きます。
-標準エラーには、8段のpipelineへの`sh: too many commands in a pipeline (max 7)`、`head -n x`への`usage: head [-n lines] [file...]`（終了code 2）、`grep x nosuch.txt`への`grep: nosuch.txt: cannot open (errno -2)`（終了code 2）、patternの無い`grep`への`usage: grep [-v] pattern [file...]`（終了code 2）、存在しないscriptへの`sh: nosuch.sh: cannot open (errno -2)`（終了code 127）、redirect先の`$1`が無い`sh b.sh`への`sh: ambiguous redirect`（終了code 2）、閉じていない引用符への`sh: unterminated quote`、257 byteの行への`sh: line too long (max 256 bytes)`、存在しないdirectoryへの`sh: cd: nosuchdir: cannot change directory (errno -2)`、`rm nosuch.txt`の`rm: nosuch.txt: cannot remove (errno -2)`（終了code 1）、`cd / &`への`sh: cd: built-in commands cannot run in the background`、`sh: nosuch: not found (errno -2)`が届きます。
+その後に`saved`、`quoted words`、`a | b`が順に届き、日本語の名前で作った`メモ.txt`を含むrootの一覧と`こんにちは`、`cp`で写した`copy.txt`と`DOCS/copy.txt`がそれぞれ出す`hello from virtio`、`cp nosuch.txt`の後の`echo $?`の`1`、続いて`pwd`の`/work`、作業directoryを一覧する`ls`の`saved.notes`、`saved`、`cd ..`の後の`pwd`の`/`、片付け後の`ls`が出すrootの一覧、`rm`の終了statusを出す`echo $?`の`1`、`yes`、`a`、`b`、`a;b && c $?`、backgroundの`sleep`より先に終わる`now`、killした`sleep`の終了code`75`が届きます。
+標準エラーには、8段のpipelineへの`sh: too many commands in a pipeline (max 7)`、`head -n x`への`usage: head [-n lines] [file...]`（終了code 2）、`grep x nosuch.txt`への`grep: nosuch.txt: cannot open (errno -2)`（終了code 2）、patternの無い`grep`への`usage: grep [-v] pattern [file...]`（終了code 2）、`>&2`を付けた`echo`の`to stderr`、展開で語が上限を超えた`echo /BIN/* /BIN/*`への`sh: too many arguments after expansion`、存在しないscriptへの`sh: nosuch.sh: cannot open (errno -2)`（終了code 127）、redirect先の`$1`が無い`sh b.sh`への`sh: ambiguous redirect`（終了code 2）、閉じていない引用符への`sh: unterminated quote`、257 byteの行への`sh: line too long (max 256 bytes)`、`cp nosuch.txt copy.txt`への`cp: nosuch.txt: cannot open (errno -2)`（終了code 1）、引数の無い`cp`への`usage: cp <from> <to>`（終了code 2）、存在しないdirectoryへの`sh: cd: nosuchdir: cannot change directory (errno -2)`、`rm nosuch.txt`の`rm: nosuch.txt: cannot remove (errno -2)`（終了code 1）、`cd / &`への`sh: cd: built-in commands cannot run in the background`、`sh: nosuch: not found (errno -2)`、改行のないままEOFになる257 byteの最終行への2回目の`sh: line too long (max 256 bytes)`が届きます。
 pipelineでconsoleへ書くのは最後のcommandだけで、そのcommandは前段が全員終了してwrite端が消えた後にEOFを読んでから出力します。
 このため前段のExit frameは必ず最後のcommandの出力より前に並び、harnessはframe列を完全一致で照合できます。
 前段より先に終わる`head`では順序が逆になり、`head`の出力とExit frameの後に、`EPIPE`を受け取った書き手の終了code 141のExit frameが並びます。
@@ -465,6 +495,7 @@ secondary hartもschedulerへ参加するため、pipelineの各commandやbackgr
 - 継承したfdのoffsetが親子で独立すると考える：fd tableのslotはcopyですが、file entryは同じ`FileFd`を指すため、childの`read`や`write`は親のoffsetも進めます。親が同じ位置から読み直すには、`waitpid`の後に`lseek`で戻します。
 - 行のどこにある`#`もcommentとして切る：`echo a#b`が`a`だけを出し、`echo "a # b"`は閉じていない引用符の構文errorになります。`#`がcommentを始めるのは、引用符の外で語の先頭にあるときだけです。
 - 構文検査に実行時の特殊parameterを使う：`$1`の無い対話shellと同じ値で`check_list`を通すと、`echo hi > $1`のようなscriptの行は引数を渡しても構文errorになります。検査はどのparameterにも値がある`CHECK_PARAMS`で行い、値が無いときの扱いは実行時の`parse`に任せます。
+- 引用符を外した後で展開する語を選ぶ：`parse`が返す語では`'*.TXT'`と`*.TXT`の区別が消えているため、引用符で囲んだ語まで展開されます。展開する語の印は、引用符の有無が分かる`parse`の中で付けます。
 - `cp`で複製先を直接`create`する：`<from>`と同じfileだった場合、切り詰めで読む前の内容が消え、空のfileが残ります。一時fileへ写してから`rename`で置き換えます。
 - pipelineの書き手で`write`の`EPIPE`を`unwrap`する：読み手が先に終わると、panicの内容がstderrへ出て70で終わります。stdoutへは`print!`系macroか`io::write_stdout`で書きます。
 
@@ -487,6 +518,10 @@ scriptを読むshellはEOFで最後に実行したcommandの終了statusを返�
 
 [`guest/src/bin/sh/main.rs`](../../guest/src/bin/sh/main.rs)の`run`から、`spawn`の後にfd 2を戻す`dup2(SAVED_STDERR, STDERR)`を消したとき、`cargo xtask test user-shell`の`grep x nosuch.txt 2>&1 | wc`がどうなるかを予想してください。
 `wc`がEOFを得るには、pipeのwrite端が全processのfd tableから消える必要がある点が手がかりです。
+予想を確かめてから、元へ戻します。
+
+[`guest/src/bin/sh/main.rs`](../../guest/src/bin/sh/main.rs)の`push_matches`で、名前順の位置へ挿し込む`names.insert`を`names.push`へ変えたとき、`cargo xtask test user-shell`のどの行の出力が変わるかを予想してください。
+`readdir`はdirectoryのentryをdisk上の並び順に返し、fixtureの`DOCS`では`NOTE.TXT`が`LINES.TXT`より前に並ぶ点が手がかりです。
 予想を確かめてから、元へ戻します。
 
 ## 次の章

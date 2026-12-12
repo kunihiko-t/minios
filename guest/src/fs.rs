@@ -173,7 +173,7 @@ pub fn rename(from: impl AsRef<[u8]>, to: impl AsRef<[u8]>) -> Result<()> {
     .map(|_| ())
 }
 
-/// directoryのentryをindex順に返すiterator。空pathはroot directory。
+/// directoryのentryをindex順に返すiterator。空pathは作業directory（既定はroot）。
 pub fn read_dir(path: &[u8]) -> ReadDir<'_> {
     ReadDir {
         path,
