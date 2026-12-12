@@ -133,6 +133,8 @@ built-inは`exit [code]`、`cd [dir]`、`pwd`、`true`、`false`、`wait [pid...
 `;`は前の結果に関係なく、`&&`は直前の終了statusが0のときだけ、`||`は0以外のときだけ次のpipelineを実行し、3つは同じ優先度で左から順に評価します（`false && echo no || echo yes`は`yes`を出します）。
 `split_list`が引用符の外の区切りで行を分け、`check_list`が全部を構文検査してから実行するため、構文errorのある行は1つも起動しません。
 引用符で囲まない語`$?`は直前の終了statusの10進数へ置き換わり、`'$?'`は文字のまま残ります。
+引用符の外で語の先頭（行頭か、空白、tab、`;`、`&`、`|`、`<`、`>`の直後）にある`#`から行末まではcommentとして読み飛ばします。
+`echo a#b`のように語の途中にある`#`と、引用符の中の`#`は文字のまま残ります。
 
 末尾か区切りの位置の`&`は、そのpipelineをbackgroundで起動して待たずに次へ進みます（`sleep 1 & echo now`）。
 shellは起動したpidを`Jobs`へ記録し、built-inの`wait`が起動順にまとめて`waitpid`します。
@@ -191,6 +193,16 @@ pipelineの段数はshellを含めて`MAX_PROCS`（8）に収まる7個までで
 `spawn`の失敗は、不在pathの`ENOENT`を`not found`、table満杯やframe不足の`ENOMEM`をprocess枠かmemoryの不足として標準エラーへ1行出し、次の行へ進みます。
 2段目以降で失敗した場合、前段のpipeのread端を持つのはshellだけなので、shellはそのfdを閉じてから待ちます。
 前段の書き手はbufferが満杯になっても止まらず、次の`write`で`EPIPE`を受け取ります。
+
+`sh FILE`は、stdinの代わりに`FILE`を1行ずつ読んで実行します。
+shell自身も`BIN/SH.ELF`としてdiskに置くため、user shellで`sh DOCS/DEMO.SH`と打つと、子のshellがscriptを実行します。
+子のshellはscriptのfdにclose-on-execを立てるので、scriptから起動したcommandはscriptのfdを継承せず、stdinは子のshell自身のstdin（ここではconsole）のままです。
+fileの終わりでは最後の終了statusで終了するため、scriptの結果は親のshellの`$?`に残ります。
+stdinを読むshellがEOFで常に0を返すのとはここが違います。
+`exit`の行に来れば、その後ろの行は読まずに終了します。
+開けないfileは`sh: nosuch.sh: cannot open (errno -2)`のように標準エラーへ1行出し、`not found`と同じ127で終わります。
+directoryを渡した場合も`open`が`EISDIR`（-21）で失敗するため、同じ形で終わります。
+子のshellもprocess tableを1つ使うため、shellから起動したscriptのpipelineは6段までです。
 
 ## 実行と確認
 
@@ -300,6 +312,13 @@ head -n 1 HELLO.TXT DOCS/NOTE.TXT
 cat DOCS/LINES.TXT | head -n 2; echo $?
 ls -l DOCS BIN | head -n 1
 head -n x
+# comment only
+echo a#b # trailing comment
+sh DOCS/DEMO.SH; echo $?
+echo false > f.sh
+sh f.sh; echo $?
+rm f.sh
+sh nosuch.sh
 echo saved > notes.backup
 cat notes.backup
 echo "quoted words" > "my notes.txt"
@@ -341,8 +360,11 @@ nosuch
 
 標準出力には`hello world`、`hello from virtio`、`1 3 18`、`redirected`、`ls -l`の3行、`1 3 18`、`2 6 35`、`1 3 6`、`1 3 6`が順に届きます。
 続いて`head`が出す`line 001`と`line 002`、`hello from virtio`、見出しを付けた`hello from virtio`と`note inside docs`、pipelineの`head`が出す`line 001`と`line 002`、`echo $?`の`0`、`ls -l DOCS BIN`の1行目が届きます。
+commentだけの行は何も起動せず、`echo a#b # trailing comment`は`a#b`を出します。
+`DOCS/DEMO.SH`は`script start`、`1 3 18`、`recovered`を出してから`exit 3`で終わり、`echo $?`が`3`を出します。
+`false`だけのscriptはEOFで`false`の終了statusを返すため、続く`echo $?`は`1`を出します。
 その後に`saved`、`quoted words`、`a | b`が順に届き、日本語の名前で作った`メモ.txt`を含むrootの一覧と`こんにちは`、続いて`pwd`の`/work`、作業directoryを一覧する`ls`の`saved.notes`、`saved`、`cd ..`の後の`pwd`の`/`、片付け後の`ls`が出すrootの一覧、`rm`の終了statusを出す`echo $?`の`1`、`yes`、`a`、`b`、`a;b && c $?`、backgroundの`sleep`より先に終わる`now`、killした`sleep`の終了code`75`が届きます。
-標準エラーには、8段のpipelineへの`sh: too many commands in a pipeline (max 7)`、`head -n x`への`usage: head [-n lines] [file...]`（終了code 2）、閉じていない引用符への`sh: unterminated quote`、257 byteの行への`sh: line too long (max 256 bytes)`、存在しないdirectoryへの`sh: cd: nosuchdir: cannot change directory (errno -2)`、`rm nosuch.txt`の`rm: nosuch.txt: cannot remove (errno -2)`（終了code 1）、`cd / &`への`sh: cd: built-in commands cannot run in the background`、`sh: nosuch: not found (errno -2)`が届きます。
+標準エラーには、8段のpipelineへの`sh: too many commands in a pipeline (max 7)`、`head -n x`への`usage: head [-n lines] [file...]`（終了code 2）、存在しないscriptへの`sh: nosuch.sh: cannot open (errno -2)`（終了code 127）、閉じていない引用符への`sh: unterminated quote`、257 byteの行への`sh: line too long (max 256 bytes)`、存在しないdirectoryへの`sh: cd: nosuchdir: cannot change directory (errno -2)`、`rm nosuch.txt`の`rm: nosuch.txt: cannot remove (errno -2)`（終了code 1）、`cd / &`への`sh: cd: built-in commands cannot run in the background`、`sh: nosuch: not found (errno -2)`が届きます。
 pipelineでconsoleへ書くのは最後のcommandだけで、そのcommandは前段が全員終了してwrite端が消えた後にEOFを読んでから出力します。
 このため前段のExit frameは必ず最後のcommandの出力より前に並び、harnessはframe列を完全一致で照合できます。
 前段より先に終わる`head`では順序が逆になり、`head`の出力とExit frameの後に、`EPIPE`を受け取った書き手の終了code 141のExit frameが並びます。
@@ -386,6 +408,7 @@ secondary hartもschedulerへ参加するため、pipelineの各commandやbackgr
 - `exec`の中で旧imageを`destroy`する：trap窓では旧page tableが`satp`に載っているため、解放はrun loopがkernel `satp`へ戻った後に行います。
 - pipelineでshellのwrite端を残す：`spawn`の後にfd 1をconsoleへ戻さないと、shellがwrite端を持ち続けるため、読み手のchildはEOFを得られません。
 - 継承したfdのoffsetが共有されると考える：fd tableはsnapshotのcopyであり、共有されるのはpipe端のbufferだけです。
+- 行のどこにある`#`もcommentとして切る：`echo a#b`が`a`だけを出し、`echo "a # b"`は閉じていない引用符の構文errorになります。`#`がcommentを始めるのは、引用符の外で語の先頭にあるときだけです。
 - pipelineの書き手で`write`の`EPIPE`を`unwrap`する：読み手が先に終わると、panicの内容がstderrへ出て70で終わります。stdoutへは`print!`系macroか`io::write_stdout`で書きます。
 
 ## 演習
@@ -400,6 +423,10 @@ secondary hartもschedulerへ参加するため、pipelineの各commandやbackgr
 [`guest/src/bin/cat.rs`](../../guest/src/bin/cat.rs)の`io::write_stdout`を`io::write_all(STDOUT, ...)`へ戻したとき、`cargo xtask test user-shell`の`cat DOCS/LINES.TXT | head -n 2`のframe列がどう変わるかを予想してください。
 `write_all`は`EPIPE`を`Err`で返すだけで、`copy`の`?`と`main`の`unwrap`がそれをpanicへ変える点が手がかりです。
 予想をtestの失敗時の診断で確かめてから、`io::write_stdout`へ戻します。
+
+[`xtask/src/disk.rs`](../../xtask/src/disk.rs)の`DEMO_SH`から`exit 3`の行を消したとき、`sh DOCS/DEMO.SH; echo $?`の出力がどう変わるかを予想してください。
+scriptを読むshellはEOFで最後に実行したcommandの終了statusを返し、最後の行は`echo not reached`になる点が手がかりです。
+予想を`cargo xtask test user-shell`の失敗時の診断で確かめてから、元へ戻します。
 
 ## 次の章
 

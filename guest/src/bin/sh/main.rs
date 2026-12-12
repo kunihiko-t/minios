@@ -1,8 +1,9 @@
 //! MiniOS user shell（`SH.ELF`）。
 //!
-//! stdinを1行ずつ読み、`|`で区切った最大7個のcommandをpipelineとして
-//! 起動する。最初のcommandには`< file`、最後のcommandには`> file`を付け
-//! られる。`"…"`か`'…'`で囲んだ語は空白や演算子を含められる。
+//! `sh [-i] [file]`。stdin（file引数があればそのfile）を1行ずつ読み、
+//! `|`で区切った最大7個のcommandをpipelineとして起動する。最初の
+//! commandには`< file`、最後のcommandには`> file`を付けられる。
+//! `"…"`か`'…'`で囲んだ語は空白や演算子を含められる。
 //! 1行には`;`、`&&`、`||`でpipelineを並べられる。`;`は前の結果に関係なく、
 //! `&&`は直前の終了statusが0のときだけ、`||`は0以外のときだけ次を実行する
 //! （3つは同じ優先度で左から順に評価する）。末尾か区切りの`&`はその
@@ -14,9 +15,14 @@
 //! `/`を含まない名前`NAME`は`/BIN/NAME.ELF`（大文字）へ、`/`を
 //! 含む語はそのままpathとして解決する。built-inは`exit [code]`、`cd [dir]`、
 //! `pwd`、`true`、`false`、`wait [pid...]`、`kill pid...`で、作業directoryは
-//! kernelがprocessごとに持ち、
-//! spawnしたchildへ引き継がれる。stdinのEOFで0で終了する。`-i`を渡すと
-//! `$ `を出す。
+//! kernelがprocessごとに持ち、spawnしたchildへ引き継がれる。stdinのEOFで
+//! 0で終了する。`-i`を渡すと`$ `を出す。引用符の外で語の先頭にある`#`から
+//! 行末まではcommentとして読み飛ばす。
+//!
+//! file引数を渡すと、そのfileをscriptとして読む。scriptのfdにはclose-on-execを
+//! 立てるため、childは読まない。childのstdinはshell自身のstdinのままである。
+//! EOFでは最後に実行したcommandの終了statusで終了し、`-i`は無視する。
+//! 開けないfileはstderrへ1行出して127で終了する。
 //!
 //! 各commandは「dup2してからspawn」で起動する。kernelは`spawn`時に
 //! fd tableを複製するため、shell自身のfd 0/1をpipe端やredirect先へ
@@ -28,8 +34,9 @@
 //! childは起動順に`waitpid`し、最後のcommandの終了codeを覚える。
 //!
 //! process tableは`MAX_PROCESSES`=8（shellを含む）なので、7段のpipelineで
-//! 満杯になる。spawnの失敗（`ENOENT`、満杯やframe不足の`ENOMEM`など）は
-//! stderrへ1行出して次の行へ進む。
+//! 満杯になる。shellから`sh FILE`で起動したscriptでは子のshellも1つ使う
+//! ため、pipelineは6段までになる。spawnの失敗（`ENOENT`、満杯やframe不足の
+//! `ENOMEM`など）はstderrへ1行出して次の行へ進む。
 //!
 //! syscallを呼ばない行の組み立てと字句・構文の解析は`syntax`にあり、
 //! host上の`cargo test -p minios-guest --lib`が検査する。
@@ -48,7 +55,7 @@ use minios_guest::{
 };
 use syntax::{
     Connector, LINE_MAX, LineBuffer, LineTooLong, MAX_STAGES, Params, Pipeline, check_list,
-    format_status, parse, parse_code, resolve, split_list,
+    format_status, parse, parse_code, resolve, split_list, strip_comment,
 };
 
 /// consoleのstdin/stdoutを退避しておくfd。tableの末尾2個を使う。
@@ -213,6 +220,7 @@ fn run(pipeline: &Pipeline<'_>, jobs: &mut Jobs, background: bool) -> i32 {
 
 /// 1行を実行し、新しい終了statusを返す。構文errorのある行は何も実行しない。
 fn execute_line(line: &[u8], status: i32, jobs: &mut Jobs) -> i32 {
+    let line = strip_comment(line);
     if let Err(message) = check_list(line) {
         eprintln!("sh: {message}");
         return SYNTAX_STATUS;
@@ -397,7 +405,32 @@ fn report_line_too_long() {
 minios_guest::entry!(main);
 
 fn main(args: Args) -> i32 {
-    let prompt = args.skip(1).any(|arg| arg == b"-i");
+    let mut interactive = false;
+    let mut script_path = None;
+    for arg in args.skip(1) {
+        if arg == b"-i" {
+            interactive = true;
+        } else if script_path.replace(arg).is_some() {
+            eprintln!("usage: sh [-i] [file]");
+            return SYNTAX_STATUS;
+        }
+    }
+    // scriptのfileはmainの終わりまで開いておく。childへは渡さない。
+    let script = match script_path {
+        None => None,
+        Some(path) => match File::open(path) {
+            Ok(file) => {
+                file.set_cloexec(true).unwrap();
+                Some(file)
+            }
+            Err(Errno(errno)) => {
+                eprintln!("sh: {}: cannot open (errno {errno})", text(path));
+                return SPAWN_STATUS;
+            }
+        },
+    };
+    let input = script.as_ref().map_or(STDIN, File::as_raw_fd);
+    let prompt = interactive && script.is_none();
     dup2(STDIN, SAVED_STDIN).unwrap();
     dup2(STDOUT, SAVED_STDOUT).unwrap();
     set_cloexec(SAVED_STDIN, true).unwrap();
@@ -416,21 +449,20 @@ fn main(args: Args) -> i32 {
         if prompt && line.is_empty() {
             print!("$ ");
         }
-        let read = io::read(STDIN, &mut chunk).unwrap();
+        let read = io::read(input, &mut chunk).unwrap();
         if read == 0 {
             // 改行のない最終行も1行として実行し、上限を超えていれば知らせる。
             match line.finish() {
-                Some(Ok(input)) => {
-                    execute_line(input, status, &mut jobs);
-                }
+                Some(Ok(command)) => status = execute_line(command, status, &mut jobs),
                 Some(Err(LineTooLong)) => report_line_too_long(),
                 None => {}
             }
-            return 0;
+            // stdinを読むshellはEOFで0、scriptを読むshellは最後の終了statusで終わる。
+            return if script.is_some() { status } else { 0 };
         }
         for &byte in &chunk[..read] {
             match line.push(byte) {
-                Some(Ok(input)) => status = execute_line(input, status, &mut jobs),
+                Some(Ok(command)) => status = execute_line(command, status, &mut jobs),
                 Some(Err(LineTooLong)) => report_line_too_long(),
                 None => {}
             }

@@ -656,17 +656,18 @@ pub fn run_kernel() -> Result<(), QemuError> {
 
 /// user shellのdiskへ置くfileを`(disk上のpath, 中身)`で返す。`BIN/`には
 /// `SHELL_TOOLS`の全toolのELFを、`DOCS/`には`head`で先頭だけを読む
-/// 100行の`LINES.TXT`を置く。
+/// 100行の`LINES.TXT`と、`sh`で実行するscriptの`DEMO.SH`を置く。
 fn shell_tool_files() -> Result<Vec<(&'static str, Vec<u8>)>, QemuError> {
     let mut files = crate::guest::SHELL_TOOLS
         .iter()
         .map(|&(path, bin)| Ok((path, built_bin_elf_bytes(bin)?)))
         .collect::<Result<Vec<_>, QemuError>>()?;
     files.push(("DOCS/LINES.TXT", crate::disk::lines_txt()));
+    files.push(("DOCS/DEMO.SH", crate::disk::DEMO_SH.to_vec()));
     Ok(files)
 }
 
-/// user shellの`BIN/`へ`SHELL_TOOLS`の全toolを、`DOCS/`へ`LINES.TXT`を置いたdisk imageを作る。
+/// user shellの`BIN/`へ`SHELL_TOOLS`の全toolを、`DOCS/`へ`LINES.TXT`と`DEMO.SH`を置いたdisk imageを作る。
 /// `persist`が`Some(path)`なら、そのpathのimageを使うか新しく作り、終了後も
 /// 残す。無ければtemp dirへ作り、終了時に消す。`cargo xtask sh`とuser-shell
 /// 検査が同じ中身のimageを使う。
@@ -2214,7 +2215,7 @@ const USER_SHELL_LAST_LINE_OVER_LIMIT: [u8; USER_SHELL_LINE_MAX + 1] =
 
 /// user-shell検査でshellへ送るscript。Stdin frame 1個ずつの中身で、
 /// 1 frameに2行を詰めた場合と、1行を2 frameへ分けた場合を含める。
-const USER_SHELL_SCRIPT: [&[u8]; 55] = [
+const USER_SHELL_SCRIPT: [&[u8]; 62] = [
     b"echo hello world\ncat HELLO.TXT\n",
     b"cat HELLO",
     b".TXT | wc\n",
@@ -2238,10 +2239,20 @@ const USER_SHELL_SCRIPT: [&[u8]; 55] = [
     // 読み手の`head`が2行を出して先に終わると、書き手の`cat`は次の`write`で
     // `EPIPE`を受け取り、何も出さずに141で終わる。pipelineの終了statusは最後の`head`の0。
     b"cat DOCS/LINES.TXT | head -n 2; echo $?\n",
-    // `println!`で書く`ls`も同じく141で終わる。`ls -l DOCS BIN`の出力は628 byteで、
+    // `println!`で書く`ls`も同じく141で終わる。`ls -l DOCS BIN`の出力（約700 byte）は、
     // pipeの容量と`head`が1回のreadで受け取る量の和（512 byte）より長い。
     b"ls -l DOCS BIN | head -n 1\n",
     b"head -n x\n",
+    // 引用符の外で語の先頭にある`#`から行末まではcomment。語の途中の`#`は文字のまま残る。
+    b"# comment only\n",
+    b"echo a#b # trailing comment\n",
+    // `sh FILE`はfileをscriptとして1行ずつ実行し、`exit`かEOFで終わる。EOFでは
+    // 最後に実行したcommandの終了statusを返す。
+    b"sh DOCS/DEMO.SH; echo $?\n",
+    b"echo false > f.sh\n",
+    b"sh f.sh; echo $?\n",
+    b"rm f.sh\n",
+    b"sh nosuch.sh\n",
     // 8.3へ正規化できない名前はLFNで作られ、同じ名前で読み戻せる。
     b"echo saved > notes.backup\n",
     b"cat notes.backup\n",
@@ -2407,6 +2418,36 @@ fn user_shell_expected_frames() -> Vec<Vec<u8>> {
         // head -n x：読めない行数は使い方を出して2で終わる。
         control_frame(FrameKind::Stderr, b"usage: head [-n lines] [file...]\n"),
         control_frame(FrameKind::Exit, &2u32.to_le_bytes()),
+        // # comment only：commentだけの行は何も起動しない。
+        // echo a#b # trailing comment
+        stdout(b"a#b\n"),
+        exit(),
+        // sh DOCS/DEMO.SH; echo $?：scriptのcommandの出力と、`exit 3`で終わった
+        // shellのExit（3）の後に、外のshellの`echo $?`が3を出す。
+        stdout(b"script start\n"),
+        exit(),
+        exit(),
+        stdout(b"1 3 18\n"),
+        exit(),
+        stdout(b"recovered\n"),
+        exit(),
+        control_frame(FrameKind::Exit, &3u32.to_le_bytes()),
+        stdout(b"3\n"),
+        exit(),
+        // echo false > f.sh
+        exit(),
+        // sh f.sh; echo $?：EOFで最後のcommand（built-inの`false`）の1を返す。
+        control_frame(FrameKind::Exit, &1u32.to_le_bytes()),
+        stdout(b"1\n"),
+        exit(),
+        // rm f.sh
+        exit(),
+        // sh nosuch.sh：開けないscriptはstderrへ1行出して127で終わる。
+        control_frame(
+            FrameKind::Stderr,
+            b"sh: nosuch.sh: cannot open (errno -2)\n",
+        ),
+        control_frame(FrameKind::Exit, &127u32.to_le_bytes()),
         // echo saved > notes.backup
         exit(),
         // cat notes.backup

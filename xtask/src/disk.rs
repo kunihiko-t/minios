@@ -41,6 +41,16 @@ pub fn lines_txt() -> Vec<u8> {
         .collect()
 }
 
+/// user shellのdiskへ`DOCS/DEMO.SH`として置くscript。`sh DOCS/DEMO.SH`で
+/// 1行ずつ実行され、comment、pipeline、`||`、`exit`を通る。`exit 3`の後ろの
+/// 行は実行されない。
+pub const DEMO_SH: &[u8] = b"# MiniOS user shell script\n\
+echo script start\n\
+cat HELLO.TXT | wc # a comment after a command\n\
+false || echo recovered\n\
+exit 3\n\
+echo not reached\n";
+
 const SECTOR: usize = 512;
 /// fixtureのentryが持つFATの日付（1980-01-01）。年は1980年からの7 bit、
 /// 月は4 bit、日は5 bitで、`(0 << 9) | (1 << 5) | 1`である。

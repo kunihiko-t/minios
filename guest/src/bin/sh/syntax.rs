@@ -310,6 +310,29 @@ pub enum Connector {
     Background,
 }
 
+/// 直後の文字を新しい語の先頭にするbyte。空白、tab、演算子の文字である。
+fn ends_word(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b';' | b'&' | b'|' | b'<' | b'>')
+}
+
+/// `#`から行末までのcommentを除いた部分を返す。`#`がcommentを始めるのは、
+/// 引用符の外で語の先頭にある場合（行頭か、空白・tab・`;`・`&`・`|`・`<`・`>`の
+/// 直後）だけである。`a#b`のような語の途中の`#`と、引用符の中の`#`は文字のまま
+/// 残る。閉じていない引用符の後ろは引用符の中とみなし、`parse`が構文errorにする。
+pub fn strip_comment(line: &[u8]) -> &[u8] {
+    let mut quote = None;
+    for (index, &byte) in line.iter().enumerate() {
+        match (quote, byte) {
+            (Some(open), _) if byte == open => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(byte),
+            (None, b'#') if index == 0 || ends_word(line[index - 1]) => return &line[..index],
+            (None, _) => {}
+        }
+    }
+    line
+}
+
 /// 1行を`;`、`&`、`&&`、`||`で区切り、各pipelineの部分と、その後ろの区切りを
 /// 順に返す。最後の部分の区切りは`None`である。引用符の中の`;`、`&`、`|`は
 /// 区切らない。閉じていない引用符は行末まで1つの部分として返し、`parse`が
@@ -403,7 +426,8 @@ pub fn format_status(status: i32, buffer: &mut [u8; 11]) -> &[u8] {
 mod tests {
     use super::{
         CHECK_PARAMS, Connector, LINE_MAX, LineBuffer, LineTooLong, MAX_STAGES, Params, Pipeline,
-        Token, check_list, format_status, parse, parse_code, resolve, split_list, tokens,
+        Token, check_list, format_status, parse, parse_code, resolve, split_list, strip_comment,
+        tokens,
     };
     use minios_abi::syscall::{MAX_PATH_LEN, SPAWN_MAX_ARGC};
 
@@ -666,6 +690,28 @@ mod tests {
             vec![("a ", Some(Connector::Or)), ("| b", None)]
         );
         assert_eq!(segments("echo \"a; b"), vec![("echo \"a; b", None)]);
+    }
+
+    // Catches a `#` inside a word or inside quotes starting a comment, or a
+    // comment after an operator being kept as a command.
+    #[test]
+    fn strips_comments_that_start_a_word() {
+        for (line, kept) in [
+            ("# whole line", ""),
+            ("echo a # note", "echo a "),
+            ("echo a\t#note", "echo a\t"),
+            ("echo a;# c", "echo a;"),
+            ("sleep 1 &# c", "sleep 1 &"),
+            ("echo a|#c", "echo a|"),
+            ("wc <#c", "wc <"),
+            ("echo a#b", "echo a#b"),
+            ("echo '# not' \"#\" x", "echo '# not' \"#\" x"),
+            ("echo \"a # b", "echo \"a # b"),
+            ("echo 'a' #c", "echo 'a' "),
+            ("", ""),
+        ] {
+            assert_eq!(text(strip_comment(line.as_bytes())), kept, "{line:?}");
+        }
     }
 
     // Catches a line with a syntax error in a later pipeline running its
