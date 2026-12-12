@@ -229,6 +229,33 @@ mod tests {
         );
     }
 
+    // Catches decoding a non-zero entry without V as anything but invalid, or
+    // refusing to decode the plain branch that the encoder produces.
+    #[test]
+    fn pte_decoding_requires_v_and_round_trips_a_branch() {
+        // V以外はleafとして正しいbit列でも、Vがなければ無効なentryである。
+        assert_eq!(
+            PageTableEntry::from_bits(0x0000_0000_048d_14ca),
+            Err(PteError::InvalidEntry)
+        );
+        let branch = PageTableEntry::branch(PhysPageNum::try_new(0x12345).unwrap()).unwrap();
+        assert_eq!(PageTableEntry::from_bits(branch.bits()), Ok(branch));
+    }
+
+    // Catches decoding a branch that carries U, A, or D: the privileged spec
+    // reserves those bits on non-leaf entries, so raw page-table memory must
+    // not decode them as a pointer to the next level.
+    #[test]
+    fn pte_rejects_user_accessed_or_dirty_bits_on_a_branch() {
+        // U、A、Dの順に1 bitずつ足す。
+        for leaf_only_bit in [0x10, 0x40, 0x80] {
+            assert_eq!(
+                PageTableEntry::from_bits(0x0000_0000_048d_1401 | leaf_only_bit),
+                Err(PteError::InvalidBranch)
+            );
+        }
+    }
+
     // Catches raw PTE decoding that silently reintroduces G even though this
     // VM fixes every mapping as address-space-local.
     #[test]

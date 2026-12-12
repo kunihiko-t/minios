@@ -405,6 +405,82 @@ mod tests {
         );
     }
 
+    // Catches an off-by-one slot limit (refusing the eighth device page or
+    // letting a ninth one take the PLIC slot) and a slot index that writes a
+    // device page over one of the default mappings.
+    #[test]
+    fn kernel_plan_fills_every_device_slot_and_keeps_the_default_mappings() {
+        let sections = fixture_sections();
+        let plan = KernelMapPlan::new(&sections, 0x8021_5000, 0x8780_0000, 0x1000_0000).unwrap();
+        // QEMU `virt`のvirtio-mmio 8個と同じ配置に、重複しない9個目を足す。
+        let bases: Vec<usize> = (0..9).map(|slot| 0x1000_1000 + slot * PAGE_SIZE).collect();
+        let pages = |plan: &KernelMapPlan| {
+            plan.mappings()
+                .map(|mapping| (mapping.page().start().as_u64() as usize, mapping.flags()))
+                .collect::<Vec<_>>()
+        };
+
+        // 9個は互いに重複しないので、拒否の理由はslot数だけである。
+        assert_eq!(
+            plan.clone().with_device_pages(&bases),
+            Err(KernelMapError::InvalidDeviceRange)
+        );
+
+        let devices = plan.clone().with_device_pages(&bases[..8]).unwrap();
+        let mut expected = pages(&plan);
+        expected.extend(
+            bases[..8]
+                .iter()
+                .map(|&base| (base, PageFlags::supervisor_rw())),
+        );
+        assert_eq!(pages(&devices), expected);
+
+        // device slotを使い切っても、PLIC専用slotは空いたまま残る。
+        let with_plic = devices.with_plic_page(0x0c00_0000, 1).unwrap();
+        assert_eq!(
+            with_plic.flags_at(0x0c00_0000),
+            Some(PageFlags::supervisor_rw())
+        );
+        assert_eq!(
+            with_plic.flags_at(bases[7]),
+            Some(PageFlags::supervisor_rw())
+        );
+    }
+
+    // Catches treating a device page or PLIC window that only touches
+    // another mapping as an overlap, and missing a device page that lies
+    // inside the PLIC window away from both of its ends.
+    #[test]
+    fn kernel_plan_rejects_only_real_overlaps_with_device_and_plic_windows() {
+        let sections = fixture_sections();
+        let plan = KernelMapPlan::new(&sections, 0x8021_5000, 0x8780_0000, 0x1000_0000).unwrap();
+        let rw = Some(PageFlags::supervisor_rw());
+
+        // UART pageの直下で終わるdevice pageは、接しているだけで重複しない。
+        let below_uart = plan.clone().with_device_pages(&[0x0fff_f000]).unwrap();
+        assert_eq!(below_uart.flags_at(0x0fff_f000), rw);
+
+        // context 1のPLIC窓は0x0c00_0000..0x0c20_2000であり、
+        // 両端に接するdevice pageとは共存できる。
+        let touching = plan
+            .clone()
+            .with_device_pages(&[0x0bff_f000, 0x0c20_2000])
+            .unwrap()
+            .with_plic_page(0x0c00_0000, 1)
+            .unwrap();
+        for address in [0x0bff_f000, 0x0c00_0000, 0x0c20_1fff, 0x0c20_2000] {
+            assert_eq!(touching.flags_at(address), rw);
+        }
+
+        // 窓の内側にあるdevice pageは、窓のどちらの端にも接していなくても重複である。
+        assert_eq!(
+            plan.with_device_pages(&[0x0c10_0000])
+                .unwrap()
+                .with_plic_page(0x0c00_0000, 1),
+            Err(KernelMapError::InvalidDeviceRange)
+        );
+    }
+
     // Catches mapping only up to hart 0's claim block: a kernel booted on
     // hart 1 of QEMU `virt` claims through context 3 at base + 0x20_3004,
     // which must lie inside the window while the following block stays
@@ -554,6 +630,34 @@ mod tests {
         );
         assert_eq!(
             base.with_payload_pages(0x8780_0000..0x87e0_0000, 6 * 1024 * 1024 + 1),
+            Err(KernelMapError::InvalidPayloadRange)
+        );
+    }
+
+    // Catches refusing a payload that fills the reserved window exactly, and
+    // accepting a window whose end is not page-aligned or that is empty.
+    #[test]
+    fn payload_pages_fill_an_exact_window_and_reject_malformed_windows() {
+        let sections = fixture_sections();
+        let base = KernelMapPlan::new(&sections, 0x8021_5000, 0x8780_0000, 0x1000_0000).unwrap();
+
+        // 6 MiBちょうどのpayloadは窓の最後のpageまでmapし、窓の外はmapしない。
+        let exact = base
+            .clone()
+            .with_payload_pages(0x8780_0000..0x87e0_0000, 6 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(exact.flags_at(0x87df_ffff), Some(PageFlags::supervisor_r()));
+        assert_eq!(exact.flags_at(0x87e0_0000), None);
+
+        // 窓の終端が非整列なら、payloadが先頭pageに収まっても拒否する。
+        assert_eq!(
+            base.clone()
+                .with_payload_pages(0x8780_0000..0x8780_2001, 0x1000),
+            Err(KernelMapError::InvalidPayloadRange)
+        );
+        // 空の窓は、payloadが空でも拒否する。
+        assert_eq!(
+            base.with_payload_pages(0x8780_0000..0x8780_0000, 0),
             Err(KernelMapError::InvalidPayloadRange)
         );
     }
