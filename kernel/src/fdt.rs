@@ -42,6 +42,12 @@ pub const PLIC_SOURCES_MAX: u32 = 1024;
 const IRQ_S_EXT: u32 = 9;
 
 const HEADER_LEN: usize = 40;
+/// このparserが読めるFDTのversion。`size_dt_struct`はversion 17で加わった。
+const FDT_VERSION: u32 = 17;
+/// 親nodeが`#address-cells`と`#size-cells`を書かないときの既定値。
+/// devicetree仕様の既定値であり、libfdtの`fdt_address_cells`と
+/// `fdt_size_cells`も同じ値を返す。
+const DEFAULT_CELLS: (u32, u32) = (2, 1);
 
 /// DTBから取り出したmachine記述。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,8 +187,11 @@ fn parse_machine_spec(bytes: &[u8]) -> Result<MachineSpec, FdtError> {
     let off_struct = read_be32(dtb, 8)? as usize;
     let off_strings = read_be32(dtb, 12)? as usize;
     let version = read_be32(dtb, 20)?;
-    // version 16でsize_dt_struct等の長さfieldが揃う。QEMUは17を出す。
-    if version < 16 {
+    let last_compatible = read_be32(dtb, 24)?;
+    // version 17より前のheaderは`size_dt_struct`を持たない。`last_comp_version`は
+    // そのblobを読めるもっとも古いversionであり、17を超えるblobはversion 17の
+    // 読み手と互換がない。QEMUはversion 17、last_comp_version 16を出す。
+    if version < FDT_VERSION || last_compatible > FDT_VERSION {
         return Err(FdtError::UnsupportedVersion);
     }
     let size_strings = read_be32(dtb, 32)? as usize;
@@ -210,7 +219,7 @@ fn prop_name(strings: &[u8], offset: usize) -> Result<&str, FdtError> {
 }
 
 /// `reg`の先頭エントリを`#address-cells`/`#size-cells`で解読する。
-/// cellsは1または2 (32/64ビット) だけを受け付ける。
+/// cellsは0、1、2 (field無し、32ビット、64ビット) だけを受け付ける。
 fn decode_reg(value: &[u8], cells: (u32, u32)) -> Result<(u64, u64), FdtError> {
     fn cell_bytes(value: &[u8], cursor: &mut usize, cells: u32) -> Result<u64, FdtError> {
         match cells {
@@ -319,7 +328,8 @@ fn walk_structure(structure: &[u8], strings: &[u8]) -> Result<MachineSpec, FdtEr
     let mut depth = 0usize;
     // cells[depth]はその深さのnodeが子に与えるcells。nodeの`reg`自体は
     // 親のcellsで解読するため、BEGIN時点の親cellsを`reg_cells`へ写す。
-    let mut cells = [(2u32, 2u32); MAX_DEPTH];
+    // cellsは祖先から継承せず、書かれていなければ既定値を使う。
+    let mut cells = [DEFAULT_CELLS; MAX_DEPTH];
     let mut scans: [Option<NodeScan<'_>>; MAX_DEPTH] = Default::default();
     let mut ram: Option<(u64, u64)> = None;
     let mut uart: Option<u64> = None;
@@ -354,14 +364,18 @@ fn walk_structure(structure: &[u8], strings: &[u8]) -> Result<MachineSpec, FdtEr
                 let name = core::str::from_utf8(&structure[cursor..cursor + name_end])
                     .map_err(|_| FdtError::BadStructure)?;
                 cursor = (cursor + name_end + 1 + 3) & !3;
-                let parent_cells = if depth == 0 { (2, 2) } else { cells[depth - 1] };
+                let parent_cells = if depth == 0 {
+                    DEFAULT_CELLS
+                } else {
+                    cells[depth - 1]
+                };
                 scans[depth] = Some(NodeScan {
                     name_is_memory: name.starts_with("memory"),
                     name_is_cpus: name == "cpus",
                     reg_cells: parent_cells,
                     ..NodeScan::default()
                 });
-                cells[depth] = (2, 2);
+                cells[depth] = DEFAULT_CELLS;
                 depth += 1;
             }
             FDT_END_NODE => {
@@ -509,7 +523,9 @@ mod tests {
 
     use std::vec::Vec;
 
-    use super::{FDT_RESERVED_LEN, FdtError, MachineSpec, PLIC_HARTS_MAX, PLIC_SOURCES_MAX};
+    use super::{
+        FDT_RESERVED_LEN, FdtError, MachineSpec, PLIC_HARTS_MAX, PLIC_SOURCES_MAX, VIRTIO_MMIO_MAX,
+    };
     use minios_abi::boot::BUNDLE_MAX_LEN;
 
     struct Prop {
@@ -544,13 +560,15 @@ mod tests {
         value
     }
 
-    /// cpu nodeひとつ分の記述。`intc_cells`は子のcpu-intcが宣言する
-    /// `#interrupt-cells`で、cpu node自身のphandleはcpu-intcのものと区別する。
+    /// cpu nodeひとつ分の記述。`intc_cells`と`intc_compatible`は子の
+    /// interrupt controllerが宣言する`#interrupt-cells`と`compatible`で、
+    /// cpu node自身のphandleはinterrupt controllerのものと区別する。
     struct Cpu {
         hart: u32,
         cpu_phandle: u32,
         intc_phandle: u32,
         intc_cells: u32,
+        intc_compatible: &'static [u8],
     }
 
     fn cpu(hart: u32, cpu_phandle: u32, intc_phandle: u32) -> Cpu {
@@ -559,6 +577,7 @@ mod tests {
             cpu_phandle,
             intc_phandle,
             intc_cells: 1,
+            intc_compatible: b"riscv,cpu-intc\0",
         }
     }
 
@@ -609,9 +628,14 @@ mod tests {
         })
     }
 
+    /// 組み立てた名前をtestの間だけ`Node`と`Prop`へ渡すため、`'static`にする。
+    fn leak(name: std::string::String) -> &'static str {
+        std::boxed::Box::leak(name.into_boxed_str())
+    }
+
     fn cpu_node(cpu: &Cpu) -> Node {
         Node {
-            name: std::boxed::Box::leak(std::format!("cpu@{}", cpu.hart).into_boxed_str()),
+            name: leak(std::format!("cpu@{}", cpu.hart)),
             props: std::vec![
                 prop("phandle", be32(cpu.cpu_phandle)),
                 prop("device_type", b"cpu\0".to_vec()),
@@ -622,7 +646,7 @@ mod tests {
                 props: std::vec![
                     prop("#interrupt-cells", be32(cpu.intc_cells)),
                     prop("interrupt-controller", std::vec![]),
-                    prop("compatible", b"riscv,cpu-intc\0".to_vec()),
+                    prop("compatible", cpu.intc_compatible.to_vec()),
                     prop("phandle", be32(cpu.intc_phandle)),
                 ],
                 children: std::vec![],
@@ -631,6 +655,24 @@ mod tests {
     }
 
     fn layout_dtb(layout: &Layout) -> Vec<u8> {
+        build_dtb(&layout_tree(layout))
+    }
+
+    /// QEMU `virt`の形の木を`edit`で書き換えてからDTBにする。
+    fn qemu_dtb_edited(edit: impl FnOnce(&mut Node)) -> Vec<u8> {
+        let mut root = layout_tree(&Layout::qemu());
+        edit(&mut root);
+        build_dtb(&root)
+    }
+
+    fn child<'a>(node: &'a mut Node, name: &str) -> &'a mut Node {
+        node.children
+            .iter_mut()
+            .find(|child| child.name == name)
+            .unwrap()
+    }
+
+    fn layout_tree(layout: &Layout) -> Node {
         let mut cpus_props = std::vec![
             prop("#address-cells", be32(1)),
             prop("#size-cells", be32(0)),
@@ -716,7 +758,7 @@ mod tests {
         } else {
             std::vec![memory, cpus, soc]
         };
-        build_dtb(&Node {
+        Node {
             name: "",
             props: std::vec![
                 prop("#address-cells", be32(2)),
@@ -724,7 +766,7 @@ mod tests {
                 prop("compatible", b"riscv-virtio\0".to_vec()),
             ],
             children,
-        })
+        }
     }
 
     const FDT_BEGIN_NODE: u32 = 1;
@@ -1047,6 +1089,275 @@ mod tests {
         assert_eq!(
             MachineSpec::from_dtb(&dtb),
             Err(FdtError::UnsupportedVersion)
+        );
+    }
+
+    // Catches reading `size_dt_struct` from a version 16 header, which ends
+    // before that field, and parsing a blob whose `last_comp_version` says a
+    // version 17 reader cannot read it.
+    #[test]
+    fn accepts_only_versions_a_version_17_reader_understands() {
+        for (version, last_compatible, expected) in [
+            (16, 16, Err(FdtError::UnsupportedVersion)),
+            (17, 17, Ok(())),
+            (18, 16, Ok(())),
+            (18, 18, Err(FdtError::UnsupportedVersion)),
+        ] {
+            let mut dtb = qemu_virt_dtb();
+            dtb[20..24].copy_from_slice(&u32::to_be_bytes(version));
+            dtb[24..28].copy_from_slice(&u32::to_be_bytes(last_compatible));
+            assert_eq!(
+                MachineSpec::from_dtb(&dtb).map(|_| ()),
+                expected,
+                "version {version}, last_comp_version {last_compatible}"
+            );
+        }
+    }
+
+    // Catches reading header fields past a blob or a `totalsize` shorter than
+    // the 40-byte header: both are truncation whatever the bytes they do hold
+    // say, while a header of exactly 40 bytes with empty blocks reaches the
+    // structure check.
+    #[test]
+    fn a_blob_or_totalsize_shorter_than_the_header_is_truncated() {
+        assert_eq!(MachineSpec::from_dtb(&[0; 39]), Err(FdtError::Truncated));
+
+        let mut short_total = qemu_virt_dtb();
+        short_total[4..8].copy_from_slice(&39_u32.to_be_bytes());
+        // versionも壊れていても、先に長さの不足を報告する。
+        short_total[20..24].copy_from_slice(&1_u32.to_be_bytes());
+        assert_eq!(
+            MachineSpec::from_dtb(&short_total),
+            Err(FdtError::Truncated)
+        );
+
+        let header_only: Vec<u8> = [0xd00d_feed_u32, 40, 40, 40, 40, 17, 16, 0, 0, 0]
+            .iter()
+            .flat_map(|word| word.to_be_bytes())
+            .collect();
+        assert_eq!(
+            MachineSpec::from_dtb(&header_only),
+            Err(FdtError::BadStructure)
+        );
+    }
+
+    // Catches accepting RAM when only one of its ends is page aligned: the
+    // frame allocator and the payload window both count whole pages.
+    #[test]
+    fn rejects_ram_that_starts_or_ends_inside_a_page() {
+        for (start, len) in [(0x8000_0800, 0x07ff_f800), (0x8000_0000, 0x0800_0800)] {
+            let dtb = qemu_dtb_edited(|root| {
+                child(root, "memory@80000000").props[1] = prop("reg", reg((2, 2), start, len));
+            });
+            assert_eq!(
+                MachineSpec::from_dtb(&dtb),
+                Err(FdtError::UnsupportedMachine),
+                "ram {start:#x} + {len:#x}"
+            );
+        }
+    }
+
+    // Catches an off-by-one in the 64-byte name limit: a node or property
+    // name of exactly 64 bytes parses, and one byte more rejects the blob.
+    #[test]
+    fn node_and_property_names_may_be_64_bytes() {
+        for (len, expected) in [(64, Ok(())), (65, Err(FdtError::BadStructure))] {
+            let with_node = qemu_dtb_edited(|root| {
+                root.children.push(Node {
+                    name: leak("n".repeat(len)),
+                    props: std::vec![],
+                    children: std::vec![],
+                });
+            });
+            let with_prop = qemu_dtb_edited(|root| {
+                root.props.push(prop(leak("p".repeat(len)), std::vec![]));
+            });
+            for dtb in [with_node, with_prop] {
+                assert_eq!(
+                    MachineSpec::from_dtb(&dtb).map(|_| ()),
+                    expected,
+                    "{len}-byte name"
+                );
+            }
+        }
+    }
+
+    // Catches reading a one-cell size from the address's offset, dropping a
+    // two-cell value's high word, and assuming two size cells where the
+    // parent leaves `#size-cells` out: devicetree's defaults are two address
+    // cells and one size cell, as libfdt's `fdt_size_cells` also returns.
+    #[test]
+    fn reg_follows_the_parent_cells_or_their_defaults() {
+        for (cells, value, ram) in [
+            (
+                Some((1, 1)),
+                reg((1, 1), 0x8000_0000, 0x0800_0000),
+                0x8000_0000..0x8800_0000,
+            ),
+            (
+                Some((2, 2)),
+                reg((2, 2), 0x8000_0000, 0x1_0000_0000),
+                0x8000_0000..0x1_8000_0000,
+            ),
+            (
+                None,
+                reg((2, 1), 0x8000_0000, 0x0800_0000),
+                0x8000_0000..0x8800_0000,
+            ),
+        ] {
+            let dtb = qemu_dtb_edited(|root| {
+                root.props.retain(|entry| !entry.name.ends_with("-cells"));
+                if let Some((address, size)) = cells {
+                    root.props.push(prop("#address-cells", be32(address)));
+                    root.props.push(prop("#size-cells", be32(size)));
+                }
+                child(root, "memory@80000000").props[1] = prop("reg", value);
+            });
+            assert_eq!(MachineSpec::from_dtb(&dtb).unwrap().ram, ram, "{cells:?}");
+        }
+    }
+
+    // Catches taking a node on its name or position alone: RAM needs
+    // `device_type = "memory"`, only `riscv,cpu-intc` names a hart's local
+    // interrupt controller, and the timer frequency comes from `/cpus`.
+    #[test]
+    fn nodes_count_only_with_the_type_and_place_they_are_read_for() {
+        let not_memory = qemu_dtb_edited(|root| {
+            child(root, "memory@80000000").props[0] = prop("device_type", b"reserved\0".to_vec());
+        });
+        assert_eq!(
+            MachineSpec::from_dtb(&not_memory),
+            Err(FdtError::MissingMemory)
+        );
+
+        let other_intc = MachineSpec::from_dtb(&layout_dtb(&Layout {
+            cpus: std::vec![
+                cpu(0, 3, 4),
+                Cpu {
+                    intc_compatible: b"vendor,other-intc\0",
+                    ..cpu(1, 1, 2)
+                },
+            ],
+            ..Layout::qemu()
+        }))
+        .unwrap();
+        assert_eq!(other_intc.plic_s_context(0), Some(1));
+        assert_eq!(other_intc.plic_s_context(1), None);
+
+        // `/soc`は`/cpus`より後に閉じるが、そのpropertyでtimebaseは変わらない。
+        let stray_timebase = qemu_dtb_edited(|root| {
+            child(root, "soc")
+                .props
+                .push(prop("timebase-frequency", be32(1)));
+        });
+        assert_eq!(
+            MachineSpec::from_dtb(&stray_timebase).unwrap().timebase_hz,
+            10_000_000
+        );
+    }
+
+    // Catches a later memory node replacing the first, and a machine without
+    // a PLIC borrowing another node's address as its PLIC base: RAM is the
+    // first `memory` node, and without a PLIC the kernel only polls.
+    #[test]
+    fn the_first_memory_node_is_the_ram_and_the_plic_is_optional() {
+        let two_banks = qemu_dtb_edited(|root| {
+            root.children.push(Node {
+                name: "memory@100000000",
+                props: std::vec![
+                    prop("device_type", b"memory\0".to_vec()),
+                    prop("reg", reg((2, 2), 0x1_0000_0000, 0x1000_0000)),
+                ],
+                children: std::vec![],
+            });
+        });
+        assert_eq!(
+            MachineSpec::from_dtb(&two_banks).unwrap().ram,
+            0x8000_0000..0x8800_0000
+        );
+
+        let without_plic = qemu_dtb_edited(|root| {
+            child(root, "soc")
+                .children
+                .retain(|node| !node.name.starts_with("plic"));
+        });
+        let spec = MachineSpec::from_dtb(&without_plic).unwrap();
+        assert_eq!(spec.plic_base, 0);
+        assert_eq!(spec.plic_s_contexts, [None; PLIC_HARTS_MAX]);
+    }
+
+    // Catches rejecting FDT_NOP: libfdt's `fdt_nop_property` removes a
+    // property by overwriting it with NOP tokens in place, so a blob whose
+    // root `compatible` became NOPs describes the same machine.
+    #[test]
+    fn nop_tokens_are_skipped() {
+        let original = qemu_virt_dtb();
+        let mut dtb = original.clone();
+        let value = dtb
+            .windows(13)
+            .position(|window| window == b"riscv-virtio\0")
+            .unwrap();
+        // FDT_PROP、長さ、名前offsetの12 byteと、4 byteへ揃えた値の16 byte。
+        for word in (value - 12..value + 16).step_by(4) {
+            dtb[word..word + 4].copy_from_slice(&4_u32.to_be_bytes());
+        }
+        assert_eq!(
+            MachineSpec::from_dtb(&dtb),
+            MachineSpec::from_dtb(&original)
+        );
+    }
+
+    // Catches spending one of the eight cpu-intc slots on a hart MiniOS cannot
+    // run, and writing past the slots: cpu@8 comes first and a second cpu@0
+    // comes last, yet harts 0-7 all get their S-mode contexts.
+    #[test]
+    fn cpu_intc_slots_go_to_the_harts_the_table_holds() {
+        let mut cpus = std::vec![cpu(8, 100, 101)];
+        cpus.extend((0..8).map(|hart| cpu(hart, 20 + hart, 40 + hart)));
+        cpus.push(cpu(0, 102, 103));
+        let mut contexts = std::vec![];
+        for hart in 0..8 {
+            contexts.extend([40 + hart, 11, 40 + hart, 9]);
+        }
+        let spec = MachineSpec::from_dtb(&layout_dtb(&Layout {
+            cpus,
+            plic_contexts: Some(contexts),
+            ..Layout::qemu()
+        }))
+        .unwrap();
+        for hart in 0..PLIC_HARTS_MAX {
+            assert_eq!(spec.plic_s_context(hart), Some(2 * hart + 1), "hart {hart}");
+        }
+    }
+
+    // Catches writing past the eight virtio-mmio slots: a ninth node is left
+    // out instead of overflowing the table.
+    #[test]
+    fn virtio_mmio_nodes_beyond_eight_are_left_out() {
+        let dtb = qemu_dtb_edited(|root| {
+            let soc = child(root, "soc");
+            for slot in 1..=VIRTIO_MMIO_MAX as u64 {
+                let base = 0x1000_1000 + slot * 0x1000;
+                soc.children.push(Node {
+                    name: leak(std::format!("virtio_mmio@{base:x}")),
+                    props: std::vec![
+                        prop("reg", reg((2, 2), base, 0x1000)),
+                        prop("compatible", b"virtio,mmio\0".to_vec()),
+                        prop("interrupts", be32(slot as u32 + 1)),
+                    ],
+                    children: std::vec![],
+                });
+            }
+        });
+        let spec = MachineSpec::from_dtb(&dtb).unwrap();
+        assert_eq!(spec.virtio_mmio_count, VIRTIO_MMIO_MAX);
+        assert_eq!(
+            spec.virtio_mmio,
+            core::array::from_fn(|slot| 0x1000_1000 + slot * 0x1000)
+        );
+        assert_eq!(
+            spec.virtio_mmio_irq,
+            core::array::from_fn(|slot| slot as u32 + 1)
         );
     }
 }
