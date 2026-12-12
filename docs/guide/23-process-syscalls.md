@@ -204,6 +204,13 @@ stdinを読むshellがEOFで常に0を返すのとはここが違います。
 directoryを渡した場合も`open`が`EISDIR`（-21）で失敗するため、同じ形で終わります。
 子のshellもprocess tableを1つ使うため、shellから起動したscriptのpipelineは6段までです。
 
+`sh FILE arg...`のようにfileの後ろへ置いた引数は、scriptの中で引用符で囲まない語`$1`から`$9`に、その個数は`$#`に、fileのpathは`$0`に置き換わります。
+stdinを読むshellでは`$0`は`sh`、`$#`は`0`です。
+`-i`はfileより前に置いた場合だけoptionとして読み、fileより後ろの語は全てscriptの引数です。
+無い番号の`$N`は、値の無い`$!`と同じく語ごと消えます。
+ただし`echo hi > $1`のredirect先が消えると書き込み先が決まらないため、その行は何も起動せずに`sh: ambiguous redirect`を出して2を返します。
+構文検査の`check_list`は、どの特殊parameterにも値がある`CHECK_PARAMS`で行を解析するため、実行時の値で検査の結果は変わりません。
+
 ## 実行と確認
 
 guestは[`guest/src/bin/file_spawn.rs`](../../guest/src/bin/file_spawn.rs)、[`file_waitpid.rs`](../../guest/src/bin/file_waitpid.rs)、[`file_exec.rs`](../../guest/src/bin/file_exec.rs)、[`file_fdinherit.rs`](../../guest/src/bin/file_fdinherit.rs)です。
@@ -319,6 +326,12 @@ echo false > f.sh
 sh f.sh; echo $?
 rm f.sh
 sh nosuch.sh
+echo 'echo $0 $# $2 $3 $1' > a.sh
+sh a.sh x 'y z'
+echo 'echo hi > $1' > b.sh
+sh b.sh got.txt; cat got.txt
+sh b.sh; echo $?
+rm a.sh b.sh got.txt
 echo saved > notes.backup
 cat notes.backup
 echo "quoted words" > "my notes.txt"
@@ -363,8 +376,10 @@ nosuch
 commentだけの行は何も起動せず、`echo a#b # trailing comment`は`a#b`を出します。
 `DOCS/DEMO.SH`は`script start`、`1 3 18`、`recovered`を出してから`exit 3`で終わり、`echo $?`が`3`を出します。
 `false`だけのscriptはEOFで`false`の終了statusを返すため、続く`echo $?`は`1`を出します。
+引用符で囲んだ`'echo $0 $# $2 $3 $1'`は外のshellでは置き換わらずにそのまま`a.sh`へ書かれ、`sh a.sh x 'y z'`は無い`$3`を除いた`a.sh 2 y z x`を出します。
+`$1`へredirectする`b.sh`は、`got.txt`へ書いた`hi`を続く`cat`で読み戻させ、`$1`の無い実行では`echo $?`が`2`を出します。
 その後に`saved`、`quoted words`、`a | b`が順に届き、日本語の名前で作った`メモ.txt`を含むrootの一覧と`こんにちは`、続いて`pwd`の`/work`、作業directoryを一覧する`ls`の`saved.notes`、`saved`、`cd ..`の後の`pwd`の`/`、片付け後の`ls`が出すrootの一覧、`rm`の終了statusを出す`echo $?`の`1`、`yes`、`a`、`b`、`a;b && c $?`、backgroundの`sleep`より先に終わる`now`、killした`sleep`の終了code`75`が届きます。
-標準エラーには、8段のpipelineへの`sh: too many commands in a pipeline (max 7)`、`head -n x`への`usage: head [-n lines] [file...]`（終了code 2）、存在しないscriptへの`sh: nosuch.sh: cannot open (errno -2)`（終了code 127）、閉じていない引用符への`sh: unterminated quote`、257 byteの行への`sh: line too long (max 256 bytes)`、存在しないdirectoryへの`sh: cd: nosuchdir: cannot change directory (errno -2)`、`rm nosuch.txt`の`rm: nosuch.txt: cannot remove (errno -2)`（終了code 1）、`cd / &`への`sh: cd: built-in commands cannot run in the background`、`sh: nosuch: not found (errno -2)`が届きます。
+標準エラーには、8段のpipelineへの`sh: too many commands in a pipeline (max 7)`、`head -n x`への`usage: head [-n lines] [file...]`（終了code 2）、存在しないscriptへの`sh: nosuch.sh: cannot open (errno -2)`（終了code 127）、redirect先の`$1`が無い`sh b.sh`への`sh: ambiguous redirect`（終了code 2）、閉じていない引用符への`sh: unterminated quote`、257 byteの行への`sh: line too long (max 256 bytes)`、存在しないdirectoryへの`sh: cd: nosuchdir: cannot change directory (errno -2)`、`rm nosuch.txt`の`rm: nosuch.txt: cannot remove (errno -2)`（終了code 1）、`cd / &`への`sh: cd: built-in commands cannot run in the background`、`sh: nosuch: not found (errno -2)`が届きます。
 pipelineでconsoleへ書くのは最後のcommandだけで、そのcommandは前段が全員終了してwrite端が消えた後にEOFを読んでから出力します。
 このため前段のExit frameは必ず最後のcommandの出力より前に並び、harnessはframe列を完全一致で照合できます。
 前段より先に終わる`head`では順序が逆になり、`head`の出力とExit frameの後に、`EPIPE`を受け取った書き手の終了code 141のExit frameが並びます。
@@ -409,6 +424,7 @@ secondary hartもschedulerへ参加するため、pipelineの各commandやbackgr
 - pipelineでshellのwrite端を残す：`spawn`の後にfd 1をconsoleへ戻さないと、shellがwrite端を持ち続けるため、読み手のchildはEOFを得られません。
 - 継承したfdのoffsetが共有されると考える：fd tableはsnapshotのcopyであり、共有されるのはpipe端のbufferだけです。
 - 行のどこにある`#`もcommentとして切る：`echo a#b`が`a`だけを出し、`echo "a # b"`は閉じていない引用符の構文errorになります。`#`がcommentを始めるのは、引用符の外で語の先頭にあるときだけです。
+- 構文検査に実行時の特殊parameterを使う：`$1`の無い対話shellと同じ値で`check_list`を通すと、`echo hi > $1`のようなscriptの行は引数を渡しても構文errorになります。検査はどのparameterにも値がある`CHECK_PARAMS`で行い、値が無いときの扱いは実行時の`parse`に任せます。
 - pipelineの書き手で`write`の`EPIPE`を`unwrap`する：読み手が先に終わると、panicの内容がstderrへ出て70で終わります。stdoutへは`print!`系macroか`io::write_stdout`で書きます。
 
 ## 演習
