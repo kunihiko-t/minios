@@ -402,9 +402,12 @@ fn materialize_segment<S: ElfSource, M: FrameStore>(
 mod tests {
     extern crate std;
 
-    use std::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
+    use std::{boxed::Box, collections::BTreeMap, format, vec, vec::Vec};
 
-    use super::{LoadError, LoadedImage, load_image, load_image_with_kernel_mappings};
+    use super::{
+        ELF_HEADER_LEN, ElfSource, LoadError, LoadedImage, load_image,
+        load_image_with_kernel_mappings,
+    };
     use crate::{
         elf::{USER_GUARD_BOTTOM, USER_STACK_BOTTOM, USER_STACK_TOP, fixture},
         memory::{
@@ -768,7 +771,8 @@ mod tests {
 
     // Catches sbrk starting anywhere but the image end, moving the break on
     // a rejected request, mapping heap pages executable, double-mapping
-    // after a partial failure, or leaking heap frames past destroy.
+    // after a partial failure, unmapping the partial pages on a query of
+    // the break, or leaking heap frames past destroy.
     #[test]
     fn sbrk_grows_from_the_image_end_and_keeps_partial_maps_on_exhaustion() {
         use minios_abi::syscall::{EINVAL, ENOMEM};
@@ -816,6 +820,9 @@ mod tests {
             Err(ENOMEM)
         );
         assert_eq!(image.brk(), start + 10);
+        assert_eq!(allocator.stats().free, 0);
+        // increment 0はbreakを返すだけで、残ったpageを外さない。
+        assert_eq!(image.sbrk(0, &mut allocator, &mut memory), Ok(start + 10));
         assert_eq!(allocator.stats().free, 0);
 
         // map済みの範囲に収まる成長はframeを確保せず成功する。
@@ -1142,7 +1149,8 @@ mod tests {
     }
 
     // Catches consuming LoadedImage metadata/ownership on a different-range
-    // allocator error instead of returning a complete retryable image.
+    // allocator error instead of returning a complete retryable image, or a
+    // Debug form that drops the allocator error a panic message needs.
     #[test]
     fn wrong_allocator_destroy_preserves_image_for_origin_retry() {
         let bytes = fixture::valid_riscv64_elf();
@@ -1155,6 +1163,10 @@ mod tests {
 
         let failure = image.destroy(&mut other).unwrap_err();
         assert_eq!(failure.frame_error(), FrameError::WrongAllocator);
+        assert_eq!(
+            format!("{failure:?}"),
+            "LoadedImageDestroyError { frame_error: WrongAllocator, .. }"
+        );
         assert_eq!(allocator.stats(), loaded);
         assert_eq!(other.stats().allocated, 0);
 
@@ -1322,6 +1334,89 @@ mod tests {
             LoadError::Elf(ElfError::TooManyProgramHeaders)
         );
         assert_eq!(source.reads, [(0, 64)]);
+        assert_eq!(allocator.stats(), before);
+    }
+
+    // Catches ElfSource::is_empty disagreeing with len: a source is empty
+    // exactly when it holds no bytes.
+    #[test]
+    fn elf_sources_are_empty_only_without_bytes() {
+        let empty: &[u8] = &[];
+        let one_byte: &[u8] = &[0x7f];
+
+        assert!(ElfSource::is_empty(&empty));
+        assert!(!ElfSource::is_empty(&one_byte));
+    }
+
+    // Catches the heap page limit refusing a request that fits exactly:
+    // image and heap pages may total MAX_USER_IMAGE_PAGES, so that request
+    // passes the limit and starts mapping (here until frames run out),
+    // while one page more is refused before any frame is taken.
+    #[test]
+    fn heap_may_grow_until_image_and_heap_pages_reach_the_limit() {
+        use crate::elf::MAX_USER_IMAGE_PAGES;
+        use minios_abi::syscall::ENOMEM;
+
+        let bytes = fixture::valid_riscv64_elf();
+        let mut allocator = fixture_allocator();
+        let mut memory = TestFrameStore::default();
+        let mut image = load_image(&bytes, &mut allocator, &mut memory).unwrap();
+        let start = image.brk();
+        let loaded = allocator.stats();
+        // fixtureのimageはtextとdataの2 pageで、heapは残りのpageまで伸ばせる。
+        assert_eq!(image.heap.image_pages, 2);
+        let heap_pages = MAX_USER_IMAGE_PAGES - 2;
+        let fits = isize::try_from(heap_pages * PAGE_SIZE).unwrap();
+        let page = isize::try_from(PAGE_SIZE).unwrap();
+
+        assert_eq!(
+            image.sbrk(fits + page, &mut allocator, &mut memory),
+            Err(ENOMEM)
+        );
+        assert_eq!(allocator.stats(), loaded);
+        // 上限ちょうどの要求は上限を通り、frameが尽きるまでpageをmapする。
+        assert!(loaded.free < heap_pages);
+        assert_eq!(image.sbrk(fits, &mut allocator, &mut memory), Err(ENOMEM));
+        assert_eq!(allocator.stats().free, 0);
+        assert_eq!(image.brk(), start);
+        image.destroy(&mut allocator).unwrap();
+    }
+
+    // Catches the loader refusing a file of exactly the header size as too
+    // short: 64 bytes hold a whole file header, so the loader must read it
+    // and let the header's own checks decide, while one byte fewer is
+    // refused before anything is read.
+    #[test]
+    fn a_file_of_exactly_the_header_size_is_read_and_checked() {
+        use crate::elf::ElfError;
+
+        let bytes = fixture::valid_riscv64_elf();
+        let mut allocator = fixture_allocator();
+        let before = allocator.stats();
+        let mut memory = TestFrameStore::default();
+
+        for (len, error, reads) in [
+            (
+                ELF_HEADER_LEN,
+                ElfError::ProgramHeaderTableOutOfBounds,
+                &[(0_usize, ELF_HEADER_LEN)][..],
+            ),
+            (ELF_HEADER_LEN - 1, ElfError::HeaderSize, &[][..]),
+        ] {
+            let mut source = RecordingSource::new(bytes[..len].to_vec());
+            assert_eq!(
+                load_image_with_kernel_mappings(
+                    &mut source,
+                    &mut allocator,
+                    &mut memory,
+                    core::iter::empty(),
+                )
+                .err()
+                .unwrap(),
+                LoadError::Elf(error)
+            );
+            assert_eq!(source.reads, reads);
+        }
         assert_eq!(allocator.stats(), before);
     }
 }
