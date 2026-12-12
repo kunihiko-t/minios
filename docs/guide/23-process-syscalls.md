@@ -155,7 +155,7 @@ pathを受けるsyscallは[`kernel/src/path.rs`](../../kernel/src/path.rs)の`re
 `spawn`したchildは呼び出し側の作業directoryを引き継ぐため、`cd work`の後の`ls`や`cat a.txt`は`work`の中で動きます。
 shellはcommandを`/BIN/NAME.ELF`という絶対pathへ解決するので、作業directoryを変えてもtoolは見つかります。
 `cd`と`pwd`は1段のcommandでredirectがない場合だけbuilt-inとして扱います。
-起動されるtoolは[`cat.rs`](../../guest/src/bin/cat.rs)、[`wc/main.rs`](../../guest/src/bin/wc/main.rs)、[`echo.rs`](../../guest/src/bin/echo.rs)と、file操作の[`ls.rs`](../../guest/src/bin/ls.rs)、[`mkdir.rs`](../../guest/src/bin/mkdir.rs)、[`rmdir.rs`](../../guest/src/bin/rmdir.rs)、[`rm.rs`](../../guest/src/bin/rm.rs)、[`mv.rs`](../../guest/src/bin/mv.rs)、実時刻を出す[`date.rs`](../../guest/src/bin/date.rs)、指定した秒数だけ待つ[`sleep.rs`](../../guest/src/bin/sleep.rs)、process一覧を出す[`ps.rs`](../../guest/src/bin/ps.rs)、先頭の行だけを出す[`head/main.rs`](../../guest/src/bin/head/main.rs)、文字列を含む行を選ぶ[`grep/main.rs`](../../guest/src/bin/grep/main.rs)です。
+起動されるtoolは[`cat.rs`](../../guest/src/bin/cat.rs)、[`wc/main.rs`](../../guest/src/bin/wc/main.rs)、[`echo.rs`](../../guest/src/bin/echo.rs)と、file操作の[`ls.rs`](../../guest/src/bin/ls.rs)、[`mkdir.rs`](../../guest/src/bin/mkdir.rs)、[`rmdir.rs`](../../guest/src/bin/rmdir.rs)、[`rm.rs`](../../guest/src/bin/rm.rs)、[`mv.rs`](../../guest/src/bin/mv.rs)、[`cp/main.rs`](../../guest/src/bin/cp/main.rs)、実時刻を出す[`date.rs`](../../guest/src/bin/date.rs)、指定した秒数だけ待つ[`sleep.rs`](../../guest/src/bin/sleep.rs)、process一覧を出す[`ps.rs`](../../guest/src/bin/ps.rs)、先頭の行だけを出す[`head/main.rs`](../../guest/src/bin/head/main.rs)、文字列を含む行を選ぶ[`grep/main.rs`](../../guest/src/bin/grep/main.rs)です。
 `wc`は引数のfile（なければstdin）の行数、単語数、byte数の合計を1行で出します。単語はfileの境界をまたがないため、合計はfileごとの数の和です。数え方は[`count.rs`](../../guest/src/bin/wc/count.rs)へ分けてあり、`syntax.rs`と同じくhost上の`cargo test -p minios-guest --lib`が検査します。
 `head [-n lines] [file...]`は引数のfile（なければstdin）の先頭`lines`行（既定は10行）を出し、fileが2個以上なら各fileの前に`==> 名前 <==`の見出しを付けます。必要な行を出したら残りは読みません。引数の読み方と行の切り出しは[`lines.rs`](../../guest/src/bin/head/lines.rs)へ分けてあり、これも`cargo test -p minios-guest --lib`が検査します。
 `grep [-v] pattern [file...]`は、引数のfile（なければstdin）からpatternを含む行を選んで出し、`-v`なら含まない行を選びます。
@@ -163,6 +163,13 @@ patternは正規表現ではなく、byte列としてそのまま探します。
 fileが2個以上なら各行の前に`名前:`を付けます。
 選んだ行があれば0、なければ1で終わり、開けないfileや512 byteを超える行があれば2で終わります。
 readの区切りにまたがる行の組み立てと行の選び方は[`select.rs`](../../guest/src/bin/grep/select.rs)へ分けてあり、これも`cargo test -p minios-guest --lib`が検査します。
+`cp <from> <to>`はfileの内容を写し、`<to>`が既存のdirectoryなら、その中へ`<from>`と同じ名前で写します。
+内容は複製先と同じdirectoryの一時file（`CP<pid>.TMP`）へ書き、最後に`rename`で複製先を置き換えます。
+複製先を直接`create`すると、`cp a.txt ./a.txt`のように`<from>`と同じfileを指していた場合に、`create`の切り詰めで読む前の内容を失うからです。
+MiniOSの`Stat`はinode番号のようなfileの同一性を持たず、`./`を含むpathや8.3 aliasもあるため、名前を比べても同じfileかどうかは確かめられません。
+途中で失敗したときは一時fileを消すので、複製先は元のまま残ります。
+置き換えは`rename`なので、複製先を開いていたfdは`unlink`と同じく失効します。
+pathの組み立ては[`paths.rs`](../../guest/src/bin/cp/paths.rs)へ分けてあり、これも`cargo test -p minios-guest --lib`が検査します。
 file操作のtoolはそれぞれ`readdir`、`mkdir`、`rmdir`、`unlink`、`rename`を1回ずつ呼ぶだけの薄いprogramで、`ls`はdirectoryの名前に`/`を付けます。
 `ls -l`は`DirEnt`の`size`と`mtime`から`- 18 1980-01-01 00:00 HELLO.TXT`の形の行を作り、fileを指す引数には`stat`の値を使います。
 `"…"`か`'…'`で囲んだ語は、中の空白や`|`、`<`、`>`を文字として含む1語になるため、LFNの`"my notes.txt"`のような名前もtoolへ渡せます。
@@ -443,6 +450,7 @@ secondary hartもschedulerへ参加するため、pipelineの各commandやbackgr
 - 継承したfdのoffsetが親子で独立すると考える：fd tableのslotはcopyですが、file entryは同じ`FileFd`を指すため、childの`read`や`write`は親のoffsetも進めます。親が同じ位置から読み直すには、`waitpid`の後に`lseek`で戻します。
 - 行のどこにある`#`もcommentとして切る：`echo a#b`が`a`だけを出し、`echo "a # b"`は閉じていない引用符の構文errorになります。`#`がcommentを始めるのは、引用符の外で語の先頭にあるときだけです。
 - 構文検査に実行時の特殊parameterを使う：`$1`の無い対話shellと同じ値で`check_list`を通すと、`echo hi > $1`のようなscriptの行は引数を渡しても構文errorになります。検査はどのparameterにも値がある`CHECK_PARAMS`で行い、値が無いときの扱いは実行時の`parse`に任せます。
+- `cp`で複製先を直接`create`する：`<from>`と同じfileだった場合、切り詰めで読む前の内容が消え、空のfileが残ります。一時fileへ写してから`rename`で置き換えます。
 - pipelineの書き手で`write`の`EPIPE`を`unwrap`する：読み手が先に終わると、panicの内容がstderrへ出て70で終わります。stdoutへは`print!`系macroか`io::write_stdout`で書きます。
 
 ## 演習

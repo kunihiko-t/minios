@@ -424,16 +424,26 @@ fn image_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
     set(&mut fat, CHILD_CLUSTER, 0x0fff_ffff);
     set(&mut fat, FDCHILD_CLUSTER, 0x0fff_ffff);
     set(&mut fat, PIPECH_CLUSTER, 0x0fff_ffff);
+    // `first`から連続する`clusters`個のclusterを1本のchainとしてつなぐ。
+    let set_chain = |fat: &mut [u8], first: u32, clusters: u32| {
+        for cluster in first..first + clusters {
+            let last = cluster + 1 == first + clusters;
+            set(fat, cluster, if last { 0x0fff_ffff } else { cluster + 1 });
+        }
+    };
     // 追加fileのcluster割り当て。`BIN` directoryを先に、fileを順に置く。
+    // `BIN`のchainは、`.`と`..`に全fileのrecordを足した数が入る長さにする。
     let mut next_cluster = EXTRA_FIRST_CLUSTER;
-    let bin_cluster = files
+    let bin_files = files
         .iter()
-        .any(|(path, _)| path.starts_with("BIN/"))
-        .then(|| {
-            set(&mut fat, next_cluster, 0x0fff_ffff);
-            next_cluster += 1;
-            next_cluster - 1
-        });
+        .filter(|(path, _)| path.starts_with("BIN/"))
+        .count();
+    let bin_cluster = (bin_files > 0).then(|| {
+        let clusters = (2 + bin_files).div_ceil(DIR_RECORDS) as u32;
+        set_chain(&mut fat, next_cluster, clusters);
+        next_cluster += clusters;
+        next_cluster - clusters
+    });
     let mut placed = Vec::new();
     for (path, bytes) in files {
         let (parent, name) = path.split_once('/').expect("fixture path needs a parent");
@@ -442,14 +452,7 @@ fn image_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
             "fixture parent {parent} is not supported"
         );
         let clusters = bytes.len().div_ceil(SECTOR).max(1) as u32;
-        for cluster in next_cluster..next_cluster + clusters {
-            let last = cluster + 1 == next_cluster + clusters;
-            set(
-                &mut fat,
-                cluster,
-                if last { 0x0fff_ffff } else { cluster + 1 },
-            );
-        }
+        set_chain(&mut fat, next_cluster, clusters);
         placed.push((parent, short_name(name), next_cluster, *bytes));
         next_cluster += clusters;
     }
@@ -546,16 +549,21 @@ fn image_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
         }
     }
 
-    // --- BIN directory: `.`/`..` + 追加file ---
+    // --- BIN directory: `.`/`..` + 追加file。recordはchainのclusterを順に埋める ---
     if let Some(bin_cluster) = bin_cluster {
-        let bin_start = (data_start + (bin_cluster - 2)) as usize * SECTOR;
-        let bin = &mut image[bin_start..bin_start + SECTOR];
-        dir_entry(bin, 0, b".          ", 0x10, bin_cluster, 0);
-        dir_entry(bin, 1, b"..         ", 0x10, 0, 0);
-        let files = placed.iter().filter(|file| file.0 == "BIN");
-        for (index, (_, name, cluster, bytes)) in (2..).zip(files) {
-            assert!(index < DIR_RECORDS, "BIN fixture directory is full");
-            dir_entry(bin, index, name, 0x20, *cluster, bytes.len() as u32);
+        let dots = [
+            (b".          ", 0x10, bin_cluster, 0),
+            (b"..         ", 0x10, 0, 0),
+        ];
+        let files = placed
+            .iter()
+            .filter(|file| file.0 == "BIN")
+            .map(|(_, name, cluster, bytes)| (name, 0x20, *cluster, bytes.len() as u32));
+        for (index, (name, attr, cluster, size)) in dots.into_iter().chain(files).enumerate() {
+            let record_cluster = bin_cluster + (index / DIR_RECORDS) as u32;
+            let start = (data_start + (record_cluster - 2)) as usize * SECTOR;
+            let records = &mut image[start..start + SECTOR];
+            dir_entry(records, index % DIR_RECORDS, name, attr, cluster, size);
         }
     }
 
@@ -814,8 +822,8 @@ impl Drop for DiskImage {
 #[cfg(test)]
 mod tests {
     use super::{
-        FAT_COUNT, HELLO_TXT, LFN_TXT, NOTE_TXT, RESERVED_SECTORS, SECTOR, SliceReader,
-        fat_sectors, find_program, image_bytes, reports_uncorrected_problem,
+        DIR_RECORDS, FAT_COUNT, HELLO_TXT, LFN_TXT, NOTE_TXT, RESERVED_SECTORS, SECTOR,
+        SliceReader, fat_sectors, find_program, image_bytes, reports_uncorrected_problem,
     };
     use minios_kernel::storage::fat32::Fat32;
     use minios_kernel::storage::{SectorReader, SectorWriter};
@@ -962,6 +970,38 @@ mod tests {
             fs.read_file(path, |chunk| content.extend_from_slice(chunk))
                 .unwrap_or_else(|error| panic!("{path} must be readable: {error:?}"));
             assert_eq!(&content, expected, "{path}");
+        }
+    }
+
+    // Catches a BIN directory that keeps only one cluster of records: with more
+    // tools than fit in one cluster, the records must continue on a chained
+    // cluster so every tool is listed in order and reads back.
+    #[test]
+    fn bin_directory_continues_on_a_chained_cluster_when_full() {
+        let paths: Vec<String> = (0..DIR_RECORDS + 3)
+            .map(|index| format!("BIN/T{index:02}.ELF"))
+            .collect();
+        let contents: Vec<Vec<u8>> = (0..paths.len())
+            .map(|index| vec![index as u8; 3 + index * 40])
+            .collect();
+        let files: Vec<(&str, &[u8])> = paths
+            .iter()
+            .map(String::as_str)
+            .zip(contents.iter().map(Vec::as_slice))
+            .collect();
+        let image = image_bytes(&files);
+        let mut fs = Fat32::mount(SliceReader { bytes: &image }).expect("image must mount");
+
+        let mut bin = Vec::new();
+        fs.for_each_entry("BIN", |entry| bin.push(entry.name().to_owned()))
+            .expect("BIN listing must succeed");
+        let expected: Vec<&str> = paths.iter().map(|path| &path["BIN/".len()..]).collect();
+        assert_eq!(bin, expected);
+        for (path, content) in paths.iter().zip(&contents) {
+            let mut read = Vec::new();
+            fs.read_file(path, |chunk| read.extend_from_slice(chunk))
+                .unwrap_or_else(|error| panic!("{path} must be readable: {error:?}"));
+            assert_eq!(&read, content, "{path}");
         }
     }
 
