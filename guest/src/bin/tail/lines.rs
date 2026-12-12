@@ -170,6 +170,33 @@ mod tests {
         }
     }
 
+    // Catches the limit drifting from the 64 KiB the README promises: a last
+    // line of 65,536 bytes with its newline is printed, one byte more is not.
+    #[test]
+    fn the_kept_limit_is_the_documented_64_kib() {
+        let at_limit = joined(&[&[b'x'; 65_535], b"\n"]);
+        let over_limit = joined(&[&[b'x'; 65_536], b"\n"]);
+        assert_eq!(tail_of(1, &at_limit, 4096), at_limit);
+        assert_eq!(try_tail(1, &over_limit, 4096), Err(TooLong));
+    }
+
+    // Catches the overflow trim keeping more than the limit, or an empty read
+    // forgetting that the last lines were cut: the kept bytes never exceed the
+    // limit, and only a later newline can clear the cut.
+    #[test]
+    fn overflow_keeps_at_most_the_limit_until_a_newline_clears_it() {
+        let mut tail = Tail::new(2);
+        for _ in 0..3 {
+            tail.push(&[b'x'; KEPT_MAX + 4]);
+            assert_eq!(tail.kept.len(), KEPT_MAX);
+        }
+        // 空のreadでは、欠けたことを忘れない。
+        tail.push(b"");
+        assert_eq!(tail.lines(), Err(TooLong));
+        tail.push(b"\na\nb\n");
+        assert_eq!(tail.lines(), Ok(&b"a\nb\n"[..]));
+    }
+
     // 上限を超えた行も、後の行が来て最後の行から外れれば出力に影響しない。
     #[test]
     fn a_long_line_before_the_last_lines_does_not_matter() {

@@ -257,6 +257,15 @@ mod tests {
         assert_eq!(uniq.output(), b"b\n");
     }
 
+    // Catches the line limit drifting from the 64 KiB the README promises: a
+    // line of 65,536 bytes is kept and one byte more is refused.
+    #[test]
+    fn the_line_limit_is_the_documented_64_kib() {
+        let mut uniq = Uniq::new(false);
+        uniq.push(&[b'x'; 65_536]).unwrap();
+        assert_eq!(uniq.push(b"x"), Err(TooLong));
+    }
+
     #[test]
     fn a_line_longer_than_the_limit_is_rejected_and_dropped() {
         let fits = [b'x'; LINE_MAX];
