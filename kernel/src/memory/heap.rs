@@ -565,6 +565,42 @@ mod tests {
         ));
     }
 
+    // Catches the overlap check in insert_free never firing: a span freed
+    // again after it merged into the free block below it keeps a valid
+    // header, so only the overlap with that block can refuse it.
+    #[test]
+    fn dealloc_rejects_a_span_freed_again_after_it_merged_downward() {
+        let (mut heap, _region) = fresh_heap();
+        let a = heap.alloc(layout(64)).unwrap();
+        let b = heap.alloc(layout(64)).unwrap();
+        let _c = heap.alloc(layout(64)).unwrap();
+        unsafe { heap.dealloc(a) }.unwrap();
+        // bはaの空きブロックへ併合され、b自身のheaderは書き換わらない。
+        unsafe { heap.dealloc(b) }.unwrap();
+        let before = heap.stats();
+
+        assert_eq!(unsafe { heap.dealloc(b) }, Err(HeapError::DoubleFree));
+        assert_eq!(heap.stats(), before);
+    }
+
+    // Catches the overlap check refusing a free block that ends below the
+    // freed span: freeing on both sides of a live span is not a double free.
+    #[test]
+    fn dealloc_keeps_free_blocks_apart_across_a_live_span() {
+        let (mut heap, _region) = fresh_heap();
+        let a = heap.alloc(layout(64)).unwrap();
+        let b = heap.alloc(layout(64)).unwrap();
+        let c = heap.alloc(layout(64)).unwrap();
+        unsafe { heap.dealloc(a) }.unwrap();
+        // aの空きブロックはbの手前で終わり、cとは重ならない。
+        unsafe { heap.dealloc(c) }.unwrap();
+        assert_eq!(heap.stats().free_blocks, 2);
+
+        unsafe { heap.dealloc(b) }.unwrap();
+        assert_eq!(heap.stats().free_blocks, 1);
+        assert_eq!(heap.stats().allocated, 0);
+    }
+
     #[test]
     fn dealloc_rejects_pointers_outside_the_region() {
         let (mut heap, _region) = fresh_heap();
@@ -744,6 +780,43 @@ mod tests {
         let mut released = Vec::new();
         assert_eq!(heap.release_grown_pages(|s| released.push(s)), 0);
         assert!(released.is_empty());
+    }
+
+    // Catches keeping a bottom free block of exactly one page: it covers the
+    // whole grown page, so the page goes back to the frame pool.
+    #[test]
+    fn release_grown_pages_returns_a_free_block_of_exactly_one_page() {
+        let (mut heap, backing) = growable_page_heap();
+        let base = backing.0.as_ptr() as usize;
+        // 初期領域の先頭を使用中にし、成長分の空きと併合させない。
+        let _pinned = heap.alloc(layout(64)).unwrap();
+        heap.extend_down(base + 4096, 4096).unwrap();
+        assert_eq!(heap.stats().free_blocks, 2);
+
+        let mut released = Vec::new();
+        assert_eq!(heap.release_grown_pages(|s| released.push(s)), 1);
+        assert_eq!(released, [base + 4096]);
+        assert_eq!(heap.start(), base + 2 * 4096);
+        assert_eq!(heap.stats().total, 4096);
+    }
+
+    // Catches detaching a page whose bottom free block is shorter than the
+    // page: a live span sits above it in the same page.
+    #[test]
+    fn release_grown_pages_keeps_a_page_that_is_only_partly_free() {
+        let (mut heap, backing) = growable_page_heap();
+        let base = backing.0.as_ptr() as usize;
+        let _pinned = heap.alloc(layout(64)).unwrap();
+        heap.extend_down(base + 4096, 4096).unwrap();
+        // 成長分の下端から二つ切り出し、下側だけを空ける。
+        let low = heap.alloc(layout(1024)).unwrap();
+        let _high = heap.alloc(layout(1024)).unwrap();
+        unsafe { heap.dealloc(low) }.unwrap();
+
+        let mut released = Vec::new();
+        assert_eq!(heap.release_grown_pages(|s| released.push(s)), 0);
+        assert!(released.is_empty());
+        assert_eq!(heap.start(), base + 4096);
     }
 
     #[test]
