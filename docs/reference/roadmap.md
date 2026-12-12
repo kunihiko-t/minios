@@ -164,7 +164,7 @@ networkを扱うには、外部割り込みでdeviceの完了を受け取る基�
   requestは`in_flight`/`done`の状態機械で追跡し、retryが同じ完了をused ringから回収します（`cargo xtask test irq-blk`で検証）。
 - **virtio-net driver**（完了）：`kernel/src/net/virtio_net.rs`がrx/txの二つのvirtqueueでethernet frameを送受し、`-netdev user`のgateway 10.0.2.2へARP requestを送ってreplyを受け取ります（`cargo xtask test net-arp`で検証）。
   virtio-mmioのregister/queue共通部は`kernel/src/virtio.rs`へ集約してblockとnetの両driverが共有し、net deviceのused-buffer割り込みもblkと同じPLIC claim経路で受けます。
-  virtio_net_hdrは`VIRTIO_NET_F_MRG_RXBUF`をnegotiateした12 byte layoutで統一し、rx bufferは常時deviceへpostしたまま`drain_rx`が回収・再postします。
+  virtio_net_hdrはVERSION_1のdeviceが使う12 byte layoutで統一し（`VIRTIO_NET_F_MRG_RXBUF`は結ばない）、rx bufferは常時deviceへpostしたまま`drain_rx`が回収・再postします。
 - **最小のnetwork stack**（完了）：`net/stack.rs`が`Link` traitでdeviceを抽象化し、ARP cache・自分宛ARP requestへのreply・ICMP echoへのreply・4 socketのUDP tableと受信queueを持ちます（`net-ping`で検証）。
   guestへは`socket`、`sendto`、`recvfrom`の三つのsyscallで公開し、未受信の`recvfrom`は`BlockedOnIo`で巻き戻し待機してvirtio-netの受信割り込みで起きます（`net-udp`で検証）。
   socket indexは呼び出しprocessが所有し、終了時に自動回収されます（`net-sock`で検証）。

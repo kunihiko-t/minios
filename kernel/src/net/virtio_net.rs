@@ -25,14 +25,9 @@ const TX_QUEUE: u32 = 1;
 /// 読むためにnegotiationで必須とする。
 const FEATURE_MAC_LO: u32 = 1 << 5;
 
-/// VIRTIO_NET_F_MRG_RXBUF。features low wordのbit 15。rx bufferが常に
-/// MTUを収める大きさなのでmergeableでも1 packet=1 descのまま処理でき、
-/// virtio_net_hdrの長さがdeviceとdriverで12 byte (num_buffers付き) に
-/// 一致するようnegotiateする。
-const FEATURE_MRG_RXBUF_LO: u32 = 1 << 15;
-
-/// virtio_net_hdrの長さ。MRG_RXBUFをnegotiateするためnum_buffers付きの
-/// 12 byte固定。
+/// virtio_net_hdrの長さ。`VIRTIO_F_VERSION_1`をnegotiateしたdeviceでは、
+/// `VIRTIO_NET_F_MRG_RXBUF`の有無によらず`num_buffers`付きの12 byte固定。
+/// 10 byteになるのはlegacy interfaceだけである。
 pub const NET_HDR_LEN: usize = 12;
 /// ethernet MTU 1500 + header 14。FCS/VLAN tagはdriverが触れない。
 pub const ETH_FRAME_MAX: usize = 1514;
@@ -64,11 +59,11 @@ impl NetQueueRegion {
 }
 
 /// rx buffer 2個分の1 page。descがbufferの物理アドレスを個別に指す
-/// ため、page同士が連続している必要はない。
+/// ため、page同士が連続している必要はない。page末尾の余りは
+/// `align(4096)`が埋める。
 #[repr(C, align(4096))]
 pub struct NetRxBufPage {
     bufs: [[u8; RX_BUF_LEN]; RX_BUFS_PER_PAGE],
-    _reserved: [u8; 4096 - RX_BUFS_PER_PAGE * RX_BUF_LEN],
 }
 
 impl NetRxBufPage {
@@ -77,6 +72,11 @@ impl NetRxBufPage {
         self as *const Self as usize
     }
 }
+
+// kernelは各regionをframe poolの1 pageへ置く。4 KiBを超えると隣の
+// frameを壊すため、buildの時点で止める。
+const _: () = assert!(core::mem::size_of::<NetQueueRegion>() == 4096);
+const _: () = assert!(core::mem::size_of::<NetRxBufPage>() == 4096);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetError {
@@ -128,9 +128,10 @@ pub struct VirtioNet<
 impl<M: Mmio, R: DerefMut<Target = NetQueueRegion>, B: DerefMut<Target = NetRxBufPage>>
     VirtioNet<M, R, B>
 {
-    /// virtio v2の初期化手順を実行し、rx queueへ全bufferをpostして
-    /// DRIVER_OKでdeviceを起こす。失敗時は`region`と`rx_pages`をdropし、
-    /// 呼び出し側の所有権型 (frame wrapper等) が供給元へ返す。
+    /// virtio v2の初期化手順を実行し、rx queueへ全bufferを積んでから
+    /// DRIVER_OKを立て、rx queueをnotifyする。失敗時は`region`と
+    /// `rx_pages`をdropし、呼び出し側の所有権型 (frame wrapper等) が
+    /// 供給元へ返す。
     pub fn init(mut mmio: M, region: R, rx_pages: [B; RX_BUF_PAGES]) -> Result<Self, NetError> {
         if !region.base().is_multiple_of(4096)
             || rx_pages
@@ -141,7 +142,9 @@ impl<M: Mmio, R: DerefMut<Target = NetQueueRegion>, B: DerefMut<Target = NetRxBu
         }
         virtio::begin_init(&mut mmio, DEVICE_ID_NET)?;
 
-        // feature negotiation: F_MAC + F_MRG_RXBUF + VERSION_1を要求する。
+        // feature negotiation: VERSION_1とF_MACだけを受け取り、deviceが示す
+        // ほかのfeatureは断る。rx bufferは常に1 frameを収めるため、
+        // F_MRG_RXBUFが無くても1 packet=1 descで受信できる。
         mmio.write32(reg::DEVICE_FEATURES_SEL, 0);
         let features_lo = mmio.read32(reg::DEVICE_FEATURES);
         mmio.write32(reg::DEVICE_FEATURES_SEL, 1);
@@ -149,13 +152,11 @@ impl<M: Mmio, R: DerefMut<Target = NetQueueRegion>, B: DerefMut<Target = NetRxBu
         if features_hi & FEATURE_VERSION_1_HI == 0 {
             return Err(NetError::FeatureRejected);
         }
-        if features_lo & (FEATURE_MAC_LO | FEATURE_MRG_RXBUF_LO)
-            != FEATURE_MAC_LO | FEATURE_MRG_RXBUF_LO
-        {
+        if features_lo & FEATURE_MAC_LO == 0 {
             return Err(NetError::NoMac);
         }
         mmio.write32(reg::DRIVER_FEATURES_SEL, 0);
-        mmio.write32(reg::DRIVER_FEATURES, FEATURE_MAC_LO | FEATURE_MRG_RXBUF_LO);
+        mmio.write32(reg::DRIVER_FEATURES, FEATURE_MAC_LO);
         mmio.write32(reg::DRIVER_FEATURES_SEL, 1);
         mmio.write32(reg::DRIVER_FEATURES, FEATURE_VERSION_1_HI);
         mmio.write32(reg::STATUS, STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK);
@@ -207,6 +208,9 @@ impl<M: Mmio, R: DerefMut<Target = NetQueueRegion>, B: DerefMut<Target = NetRxBu
             reg::STATUS,
             STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
         );
+        // virtioはDRIVER_OKより前のnotifyを禁じる (3.1.1)。queueへの積み込み
+        // はDRIVER_OKの前に済ませ、deviceへの通知だけを後に回す。
+        device.mmio.write32(reg::QUEUE_NOTIFY, RX_QUEUE);
         Ok(device)
     }
 
@@ -241,7 +245,8 @@ impl<M: Mmio, R: DerefMut<Target = NetQueueRegion>, B: DerefMut<Target = NetRxBu
         };
     }
 
-    /// 初期post。queue長までのbufferをavail ringへ並べてnotifyする。
+    /// 初期post。queue長までのbufferをavail ringへ並べる。notifyは
+    /// DRIVER_OKの後に`init`が送る。
     fn post_all_rx_buffers(&mut self) {
         let posted = RX_BUFS.min(self.queue_len as usize);
         for index in 0..posted {
@@ -254,9 +259,9 @@ impl<M: Mmio, R: DerefMut<Target = NetQueueRegion>, B: DerefMut<Target = NetRxBu
         unsafe {
             core::ptr::write_volatile(&raw mut self.region.rx.avail.idx, self.rx_avail_idx);
         }
-        // MMIO notifyがavail更新より先にdeviceへ届かないようにする。
+        // 続くDRIVER_OKとnotifyのMMIO書き込みが、avail更新より先に
+        // deviceへ届かないようにする。
         fence(Ordering::SeqCst);
-        self.mmio.write32(reg::QUEUE_NOTIFY, RX_QUEUE);
     }
 
     /// rxのused ringから完了分を回収し、各frame (virtio_net_hdrを除く
@@ -405,7 +410,7 @@ mod tests {
     extern crate std;
 
     use super::*;
-    use crate::virtio::{MMIO_MAGIC, MMIO_VERSION, QUEUE_LEN, UsedElem, UsedRing};
+    use crate::virtio::{AvailRing, MMIO_MAGIC, MMIO_VERSION, QUEUE_LEN, UsedElem, UsedRing};
     use std::alloc::{Layout, alloc_zeroed, dealloc};
     use std::vec::Vec;
 
@@ -478,8 +483,11 @@ mod tests {
         }
     }
 
-    /// virtio-netの最小device応答を真似るmock。txのQUEUE_NOTIFYでは
-    /// used entryを進め、rxは`inject_rx`でbuffer書き込み+used登録する。
+    /// virtio-netの最小device応答を真似るmock。txのQUEUE_NOTIFYでは、avail
+    /// ringに積まれたdescを順に消費してusedへ完了を書く。rxは`inject_rx`で
+    /// buffer書き込み+used登録する。driverが書いたfeature、status、notifyを
+    /// 記録し、FEATURES_OKの後のfeature書き込みとDRIVER_OKより前のnotifyは、
+    /// virtioの規則 (3.1.1) に反するためpanicする。
     struct FakeNet {
         regs: [u32; 64],
         config: [u8; 64],
@@ -491,12 +499,26 @@ mod tests {
         queue_num_max: u32,
         accept_features_ok: bool,
         device_features_sel: u32,
+        driver_features_sel: u32,
+        /// driverが受け取ったfeature。indexは`DRIVER_FEATURES_SEL`の値。
+        driver_features: [u32; 2],
+        /// STATUSへ書かれた値の履歴。
+        status_writes: Vec<u32>,
+        /// queueごとのQUEUE_NOTIFYの回数。
+        notifies: [usize; 2],
+        /// queueごとに`QUEUE_NUM`へ書かれたqueue長。
+        queue_num: [usize; 2],
         // queue indexごとのdesc/driver/device領域アドレス。
         desc_addr: [usize; 2],
         driver_addr: [usize; 2],
         device_addr: [usize; 2],
         queue_sel: usize,
-        used_id: u32,
+        /// tx availのうち、deviceが次に読む位置。
+        tx_next_avail: u16,
+        /// 設定すると、tx完了のused idをdesc headではなくこの値にする。
+        bad_tx_id: Option<u32>,
+        /// txで受け取ったframe（virtio_net_hdrを除く）。
+        sent: Vec<Vec<u8>>,
         never_complete: bool,
     }
 
@@ -508,16 +530,24 @@ mod tests {
                 magic: MMIO_MAGIC,
                 version: MMIO_VERSION,
                 device_id: DEVICE_ID_NET,
-                features_lo: FEATURE_MAC_LO | FEATURE_MRG_RXBUF_LO,
+                // driverが必要とする最小の組。QEMUはほかにも多くを示す。
+                features_lo: FEATURE_MAC_LO,
                 features_hi: FEATURE_VERSION_1_HI,
                 queue_num_max: QUEUE_LEN as u32,
                 accept_features_ok: true,
                 device_features_sel: 0,
+                driver_features_sel: 0,
+                driver_features: [0; 2],
+                status_writes: Vec::new(),
+                notifies: [0; 2],
+                queue_num: [0; 2],
                 desc_addr: [0; 2],
                 driver_addr: [0; 2],
                 device_addr: [0; 2],
                 queue_sel: 0,
-                used_id: 0,
+                tx_next_avail: 0,
+                bad_tx_id: None,
+                sent: Vec::new(),
                 never_complete: false,
             };
             // QEMUの既定guest MACに相当する値をconfig領域へ置く。
@@ -525,34 +555,50 @@ mod tests {
             device
         }
 
-        /// tx queueのavailを1件消費し、virtio_net_hdrとframe長を検査して
-        /// usedへ完了を書く。
+        /// tx queueのavailに積まれたdescを順に消費する。virtio_net_hdrと
+        /// frame長を検査し、frameを`sent`へ写してusedへ完了を書く。
         fn complete_tx(&mut self) {
             if self.never_complete {
                 return;
             }
+            let queue_len = self.queue_num[1];
             unsafe {
+                let avail = &*(self.driver_addr[1] as *const AvailRing);
                 let used = &mut *(self.device_addr[1] as *mut UsedRing);
                 let descs = &*(self.desc_addr[1] as *const [Desc; QUEUE_LEN]);
-                assert_eq!(descs[0].flags, 0);
-                assert!(descs[0].len as usize >= NET_HDR_LEN);
-                // virtio_net_hdrは10 byteすべて0を要求する。
-                let hdr = &*(descs[0].addr as *const [u8; NET_HDR_LEN]);
-                assert_eq!(hdr, &[0; NET_HDR_LEN]);
+                while self.tx_next_avail != avail.idx {
+                    let slot = self.tx_next_avail as usize % queue_len;
+                    let head = avail.ring[slot];
+                    // driverが書かないまま公開したslotは、desc tableの外を指す。
+                    assert!(
+                        (head as usize) < queue_len,
+                        "avail slot {slot} holds desc {head}"
+                    );
+                    let desc = descs[head as usize];
+                    assert_eq!(desc.flags, 0);
+                    let len = desc.len as usize;
+                    assert!(len >= NET_HDR_LEN);
+                    let packet = core::slice::from_raw_parts(desc.addr as *const u8, len);
+                    // virtio_net_hdrはすべて0を要求する。
+                    assert_eq!(&packet[..NET_HDR_LEN], &[0; NET_HDR_LEN]);
+                    self.sent.push(packet[NET_HDR_LEN..].to_vec());
 
-                let slot = (used.idx % QUEUE_LEN as u16) as usize;
-                used.elems[slot] = UsedElem {
-                    id: self.used_id,
-                    len: descs[0].len,
-                };
-                used.idx = used.idx.wrapping_add(1);
-                self.regs[reg::INTERRUPT_STATUS / 4] = 1;
+                    let used_slot = used.idx as usize % queue_len;
+                    used.elems[used_slot] = UsedElem {
+                        id: self.bad_tx_id.unwrap_or(u32::from(head)),
+                        len: desc.len,
+                    };
+                    used.idx = used.idx.wrapping_add(1);
+                    self.tx_next_avail = self.tx_next_avail.wrapping_add(1);
+                    self.regs[reg::INTERRUPT_STATUS / 4] = 1;
+                }
             }
         }
 
         /// rx queueのposted buffer `id`へ`frame`を書き込み、usedへ
         /// 完了を登録する。
         fn inject_rx(&mut self, id: u32, frame: &[u8]) {
+            let queue_len = self.queue_num[0];
             unsafe {
                 let descs = &*(self.desc_addr[0] as *const [Desc; QUEUE_LEN]);
                 assert_eq!(descs[id as usize].flags, DESC_WRITE);
@@ -561,7 +607,7 @@ mod tests {
                 core::ptr::copy_nonoverlapping(frame.as_ptr(), buf.add(NET_HDR_LEN), frame.len());
 
                 let used = &mut *(self.device_addr[0] as *mut UsedRing);
-                let slot = (used.idx % QUEUE_LEN as u16) as usize;
+                let slot = used.idx as usize % queue_len;
                 used.elems[slot] = UsedElem {
                     id,
                     len: (NET_HDR_LEN + frame.len()) as u32,
@@ -600,6 +646,7 @@ mod tests {
         fn write32(&mut self, offset: usize, value: u32) {
             match offset {
                 reg::STATUS => {
+                    self.status_writes.push(value);
                     let mut stored = value;
                     if value & STATUS_FEATURES_OK != 0 && !self.accept_features_ok {
                         stored &= !STATUS_FEATURES_OK;
@@ -607,8 +654,15 @@ mod tests {
                     self.regs[reg::STATUS / 4] = stored;
                 }
                 reg::DEVICE_FEATURES_SEL => self.device_features_sel = value,
-                reg::DRIVER_FEATURES_SEL => {}
-                reg::DRIVER_FEATURES => {}
+                reg::DRIVER_FEATURES_SEL => self.driver_features_sel = value,
+                reg::DRIVER_FEATURES => {
+                    assert_eq!(
+                        self.regs[reg::STATUS / 4] & STATUS_FEATURES_OK,
+                        0,
+                        "features were written after FEATURES_OK"
+                    );
+                    self.driver_features[self.driver_features_sel as usize] = value;
+                }
                 reg::QUEUE_SEL => self.queue_sel = value as usize,
                 reg::QUEUE_DESC_LO => {
                     self.desc_addr[self.queue_sel] =
@@ -634,11 +688,20 @@ mod tests {
                     self.device_addr[self.queue_sel] =
                         (self.device_addr[self.queue_sel] & 0xffff_ffff) | (value as usize) << 32;
                 }
-                reg::QUEUE_NUM => {}
+                reg::QUEUE_NUM => self.queue_num[self.queue_sel] = value as usize,
                 reg::QUEUE_READY => {}
                 reg::INTERRUPT_ACK => self.regs[reg::INTERRUPT_STATUS / 4] &= !value,
-                reg::QUEUE_NOTIFY if value == TX_QUEUE => self.complete_tx(),
-                reg::QUEUE_NOTIFY => {}
+                reg::QUEUE_NOTIFY => {
+                    assert_ne!(
+                        self.regs[reg::STATUS / 4] & STATUS_DRIVER_OK,
+                        0,
+                        "queue {value} was notified before DRIVER_OK"
+                    );
+                    self.notifies[value as usize] += 1;
+                    if value == TX_QUEUE {
+                        self.complete_tx();
+                    }
+                }
                 _ => {}
             }
         }
@@ -652,22 +715,57 @@ mod tests {
         )
     }
 
-    // Catches a skipped handshake step, the MAC not being read from config,
-    // or the rx buffers not being posted before DRIVER_OK.
+    // Catches the MAC not being read from config, or the rx queue not being
+    // filled before DRIVER_OK: every avail slot is written even when the
+    // region holds stale entries, each descriptor points at its own
+    // device-writable buffer, and the rx queue is notified once.
     #[test]
-    fn init_negotiates_features_reads_mac_and_posts_rx_buffers() {
-        let (device, region, rx_pages) = device_and_region();
+    fn init_reads_the_mac_and_posts_a_buffer_in_every_rx_slot() {
+        let (device, mut region, rx_pages) = device_and_region();
+        // 前の利用者が残した値に見立てて、avail ringを埋めておく。
+        region.rx.avail.ring = [u16::MAX; QUEUE_LEN];
         let net = VirtioNet::init(device, region, rx_pages).unwrap();
         assert_eq!(net.mac(), [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
         let avail_idx = unsafe { core::ptr::read_volatile(&raw const net.region.rx.avail.idx) };
-        assert_eq!(avail_idx, RX_BUFS as u16);
-        // 全descがdevice-writableで対応bufferを指している。
-        for index in 0..RX_BUFS {
+        assert_eq!(avail_idx, QUEUE_LEN as u16);
+        assert_eq!(net.mmio.notifies, [1, 0]);
+        // 全slotが順にdescを指し、全descがdevice-writableで対応bufferを指す。
+        for index in 0..QUEUE_LEN {
+            assert_eq!(net.region.rx.avail.ring[index], index as u16);
             assert_eq!(net.region.rx.desc[index].flags, DESC_WRITE);
+            assert_eq!(net.region.rx.desc[index].len, RX_BUF_LEN as u32);
             let expected =
                 net.rx_pages[index / RX_BUFS_PER_PAGE].bufs[index % RX_BUFS_PER_PAGE].as_ptr();
             assert_eq!(net.region.rx.desc[index].addr, expected as u64);
         }
+    }
+
+    // Catches a skipped or merged status step, or the driver accepting
+    // features it does not use: against a device that offers every feature
+    // bit, init walks reset, ACKNOWLEDGE, DRIVER, FEATURES_OK and DRIVER_OK
+    // in order and accepts only MAC and VERSION_1.
+    #[test]
+    fn init_steps_through_status_and_accepts_only_mac_and_version_1() {
+        let (mut device, region, rx_pages) = device_and_region();
+        device.features_lo = u32::MAX;
+        device.features_hi = u32::MAX;
+        let net = VirtioNet::init(device, region, rx_pages).unwrap();
+        let ack_driver = STATUS_ACK | STATUS_DRIVER;
+        assert_eq!(
+            net.mmio.status_writes,
+            [
+                0,
+                STATUS_ACK,
+                ack_driver,
+                ack_driver | STATUS_FEATURES_OK,
+                ack_driver | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+            ]
+        );
+        assert_eq!(
+            net.mmio.driver_features,
+            [FEATURE_MAC_LO, FEATURE_VERSION_1_HI]
+        );
+        assert_eq!(net.mmio.queue_num, [QUEUE_LEN; 2]);
     }
 
     // Catches accepting a device with a corrupt register file or no MAC.
@@ -687,11 +785,32 @@ mod tests {
             NetError::NotNetDevice(2)
         );
 
+        // MAC以外のfeatureを全て示しても、MACが無ければ使えない。
         let (mut device, region, rx_pages) = device_and_region();
-        device.features_lo = 0;
+        device.features_lo = !FEATURE_MAC_LO;
         assert_eq!(
             VirtioNet::init(device, region, rx_pages).err().unwrap(),
             NetError::NoMac
+        );
+    }
+
+    // Catches the driver going on with a device it cannot drive: one that
+    // lacks VERSION_1, or that clears FEATURES_OK after reading the accepted
+    // features, is refused.
+    #[test]
+    fn init_rejects_devices_without_version_1_or_refusing_features_ok() {
+        let (mut device, region, rx_pages) = device_and_region();
+        device.features_hi = !FEATURE_VERSION_1_HI;
+        assert_eq!(
+            VirtioNet::init(device, region, rx_pages).err().unwrap(),
+            NetError::FeatureRejected
+        );
+
+        let (mut device, region, rx_pages) = device_and_region();
+        device.accept_features_ok = false;
+        assert_eq!(
+            VirtioNet::init(device, region, rx_pages).err().unwrap(),
+            NetError::FeatureRejected
         );
     }
 
@@ -704,19 +823,25 @@ mod tests {
         net.transmit(&frame).unwrap();
         // desc0がhdr+frameを差し、deviceがusedを進めたこと。
         assert_eq!(net.region.tx.desc[0].len, (NET_HDR_LEN + 60) as u32);
-        assert_eq!(&net.region.tx_frame[..60], &frame);
+        assert_eq!(net.mmio.sent, [frame.to_vec()]);
+        assert_eq!(net.mmio.notifies, [1, 1]);
         assert!(!net.tx_in_flight);
         let used_idx = unsafe { core::ptr::read_volatile(&raw const net.region.tx.used.idx) };
         assert_eq!(used_idx, 1);
     }
 
-    // Catches oversized frames reaching the device or missing poll bounds.
+    // Catches oversized frames reaching the device, a full-size frame being
+    // refused, or missing poll bounds.
     #[test]
     fn transmit_bounds_frame_size_and_times_out() {
         let (device, region, rx_pages) = device_and_region();
         let mut net = VirtioNet::init(device, region, rx_pages).unwrap();
         let big = [0u8; ETH_FRAME_MAX + 1];
         assert_eq!(net.transmit(&big), Err(NetError::FrameTooLarge));
+        // ちょうどETH_FRAME_MAXのframeは送れる。
+        let full = [0x5au8; ETH_FRAME_MAX];
+        assert_eq!(net.transmit(&full), Ok(()));
+        assert_eq!(net.mmio.sent, [full.to_vec()]);
 
         let (mut device, region, rx_pages) = device_and_region();
         device.never_complete = true;
@@ -728,10 +853,49 @@ mod tests {
         net.mmio.never_complete = false;
         net.mmio.complete_tx();
         assert_eq!(net.transmit(&frame), Ok(()));
+        assert_eq!(net.mmio.sent, [frame.to_vec(), frame.to_vec()]);
     }
 
-    // Catches drain losing a frame, failing to repost the buffer, or
-    // passing the virtio_net_hdr to the sink.
+    // Catches transmit publishing an avail slot it did not write: with stale
+    // entries in the tx avail ring, every frame over two laps of the ring
+    // reaches the device in order.
+    #[test]
+    fn transmit_writes_each_avail_slot_it_publishes() {
+        let (device, mut region, rx_pages) = device_and_region();
+        // 前の利用者が残した値に見立てて、avail ringを埋めておく。
+        region.tx.avail.ring = [u16::MAX; QUEUE_LEN];
+        let mut net = VirtioNet::init(device, region, rx_pages).unwrap();
+        let mut expected = Vec::new();
+        for round in 0..2 * QUEUE_LEN + 1 {
+            let frame = std::vec![round as u8; 60 + round];
+            net.transmit(&frame).unwrap();
+            expected.push(frame);
+        }
+        assert_eq!(net.mmio.sent, expected);
+        assert_eq!(net.mmio.notifies, [1, 2 * QUEUE_LEN + 1]);
+    }
+
+    // Catches the tx completion being read from a used slot other than the
+    // next one: a bad id that the device writes into the second used slot is
+    // reported by the second transmit, and the driver goes on once the
+    // device behaves again.
+    #[test]
+    fn transmit_reports_a_bad_used_id_from_the_next_used_slot() {
+        let (device, region, rx_pages) = device_and_region();
+        let mut net = VirtioNet::init(device, region, rx_pages).unwrap();
+        let frame = [0x33u8; 60];
+        assert_eq!(net.transmit(&frame), Ok(()));
+        net.mmio.bad_tx_id = Some(7);
+        assert_eq!(net.transmit(&frame), Err(NetError::BadUsedId(7)));
+        // 壊れた完了も回収済みなので、次の送信は前の完了を待たずに進む。
+        net.mmio.bad_tx_id = None;
+        assert_eq!(net.transmit(&frame), Ok(()));
+        assert_eq!(net.mmio.sent.len(), 3);
+    }
+
+    // Catches drain losing a frame, reposting a buffer to the wrong avail
+    // slot, notifying when nothing was reposted, or passing the
+    // virtio_net_hdr to the sink.
     #[test]
     fn drain_rx_delivers_frames_and_reposts_buffers() {
         let (device, region, rx_pages) = device_and_region();
@@ -748,11 +912,42 @@ mod tests {
         assert_eq!(drained, 2);
         assert_eq!(seen[0], frame0.to_vec());
         assert_eq!(seen[1], frame1.to_vec());
-        // 2件分がavailへ再postされたこと。
+        // 2件分が、使われた順に続くavail slotへ再postされ、notifyは1回。
         let avail_idx = unsafe { core::ptr::read_volatile(&raw const net.region.rx.avail.idx) };
-        assert_eq!(avail_idx, RX_BUFS as u16 + 2);
-        // 完了の無いときは0を返す。
+        assert_eq!(avail_idx, QUEUE_LEN as u16 + 2);
+        assert_eq!(&net.region.rx.avail.ring[..2], &[3, 5]);
+        assert_eq!(net.mmio.notifies, [2, 0]);
+        // 完了の無いときは0を返し、notifyもしない。
         assert_eq!(net.drain_rx(&mut |_| {}).unwrap(), 0);
+        assert_eq!(net.mmio.notifies, [2, 0]);
+    }
+
+    // Catches the stack's Link impl not reaching the driver: mac, transmit
+    // and drain_rx called through the trait act on the device.
+    #[test]
+    fn the_link_impl_forwards_to_the_driver() {
+        use crate::net::stack::Link;
+
+        let (device, region, rx_pages) = device_and_region();
+        let mut net = VirtioNet::init(device, region, rx_pages).unwrap();
+        assert_eq!(Link::mac(&net), [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+
+        let frame = [0x44u8; 60];
+        assert_eq!(Link::transmit(&mut net, &frame), Ok(()));
+        assert_eq!(net.mmio.sent, [frame.to_vec()]);
+        assert_eq!(
+            Link::transmit(&mut net, &[0; ETH_FRAME_MAX + 1]),
+            Err(NetError::FrameTooLarge)
+        );
+
+        net.mmio.inject_rx(0, &[0x55; 60]);
+        net.mmio.inject_rx(1, &[0x66; 60]);
+        let mut seen = Vec::new();
+        assert_eq!(
+            Link::drain_rx(&mut net, &mut |rx: &[u8]| seen.push(rx[0])),
+            Ok(2)
+        );
+        assert_eq!(seen, [0x55, 0x66]);
     }
 
     // Catches accepting a corrupt used id instead of rejecting it.

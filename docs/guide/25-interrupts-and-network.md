@@ -131,15 +131,15 @@ boot hartがU-modeでprocessを実行中に外部割り込みが入ると、`Tra
 
 [`kernel/src/net/virtio_net.rs`](../../kernel/src/net/virtio_net.rs)は、device id 1のvirtio-mmio network deviceを扱います。
 reset、ACK、DRIVERまでの共通手順は、第20章のvirtio-blkと同じ`virtio::begin_init`を使います。
-feature negotiationでは、`VIRTIO_F_VERSION_1`に加えて次の二つを要求します。
-
-- `VIRTIO_NET_F_MAC`（bit 5）：device configの先頭6 byteからMAC addressを読む。
-- `VIRTIO_NET_F_MRG_RXBUF`（bit 15）：deviceとdriverの両方が、`num_buffers`付き12 byteの`virtio_net_hdr`を使う。
+feature negotiationで受け取るのは、`VIRTIO_F_VERSION_1`と`VIRTIO_NET_F_MAC`（bit 5）の二つだけです。
+MACのfeatureがあれば、device configの先頭6 byteからMAC addressを読めます。
+deviceが示すほかのfeatureは断ります。
 
 各frameの前には`virtio_net_hdr`が付きます。
-legacyのdeviceでは、この長さがMRG_RXBUFの有無で10 byteと12 byteに分かれました。
-MiniOSはMRG_RXBUFをnegotiateして12 byteに揃えます。
-rx bufferは常にMTUの1,500 byteを収めるため、mergeableでも1 frameは1 descriptorに収まります。
+legacyのdeviceでは、この長さが`VIRTIO_NET_F_MRG_RXBUF`の有無で10 byteと12 byteに分かれました。
+VERSION_1を結んだdeviceでは`num_buffers`欄が常にあり、MRG_RXBUFの有無によらず12 byteです。
+MRG_RXBUFは、1 frameを複数のbufferへ分けて受け取るためのfeatureです。
+rx bufferは常に1 frameを収める長さなので、MiniOSはこれを結ばず、deviceは1 frameを1 descriptorへ書きます。
 
 queueは二つで、queue 0がrx、queue 1がtxです。
 両queueのdescriptor table、avail ring、used ringは、txの送信bufferと一緒に4 KiB整列の`NetQueueRegion`一枚へ置きます。
@@ -148,6 +148,8 @@ kernelはmanaged RAMを恒等写像しているため、bufferの仮想address�
 
 受信では、初期化時に8個のbufferを全てrx queueへpostしておきます。
 descriptorには、deviceが書き込む領域であることを示す`DESC_WRITE`を立てます。
+bufferはDRIVER_OKより前にavail ringへ積みますが、rx queueへのnotifyはDRIVER_OKを立てた後に送ります。
+virtioは、DRIVER_OKより前のnotifyを禁じているためです。
 `drain_rx`は`used.idx`が進んだ分だけused要素を読み、bufferの先頭12 byteを除いたframeを呼び出し側へ渡してから、同じdescriptorをavail ringへ戻します。
 descriptorとbufferの対応は初期化時から変わらないため、戻すのはdescriptorの番号だけです。
 
