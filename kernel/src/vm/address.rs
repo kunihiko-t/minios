@@ -181,4 +181,17 @@ mod tests {
             Err(AddressError::PpnOutOfRange)
         );
     }
+
+    // Catches a physical-address limit below 2^56 (for example 4 GiB), which
+    // would refuse RAM whose page number still fits the 44-bit PPN field.
+    #[test]
+    fn physical_addresses_reach_the_last_page_the_pte_can_name() {
+        assert_eq!(
+            PhysAddr::try_new(0x00ff_ffff_ffff_ffff).unwrap().as_u64(),
+            0x00ff_ffff_ffff_ffff
+        );
+        let last = PhysPageNum::from_start(0x00ff_ffff_ffff_f000).unwrap();
+        assert_eq!(last.as_u64(), 0x0000_0fff_ffff_ffff);
+        assert_eq!(last.start().as_u64(), 0x00ff_ffff_ffff_f000);
+    }
 }
